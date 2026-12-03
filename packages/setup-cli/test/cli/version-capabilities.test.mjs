@@ -34,7 +34,7 @@ it("capability discovery works in a dependency-free checkout without installing 
     mkdirSync(path.join(checkout, "bin"), { recursive: true });
     mkdirSync(path.join(checkout, "lib/system"), { recursive: true });
     mkdirSync(home);
-    for (const file of ["bin/nexus.mjs", "lib/system/ensure-cli-deps.mjs", "lib/system/win-command.mjs", "lib/system/version.mjs", "lib/system/legacy-env.mjs"]) {
+    for (const file of ["bin/nexus.mjs", "lib/system/ensure-cli-deps.mjs", "lib/system/win-command.mjs", "lib/system/version.mjs", "lib/system/legacy-env.mjs", "lib/system/network-tuning.mjs"]) {
       copyFileSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), path.join(checkout, file));
     }
     writeFileSync(path.join(checkout, "package.json"), JSON.stringify({ type: "module", version: "0.0.0", dependencies: { "never-install-test-dependency": "0" } }));

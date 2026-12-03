@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 
 import "../lib/system/legacy-env.mjs";
+// Node abandons each connection attempt after 250ms by default, which fails
+// every request on a slow link or on a host that has AAAA records but no IPv6
+// route (`AggregateError (ETIMEDOUT)`). Widen it before any network call.
+import "../lib/system/network-tuning.mjs";
 import process from "node:process";
 
 import {
