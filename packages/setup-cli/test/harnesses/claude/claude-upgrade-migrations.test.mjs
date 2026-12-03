@@ -38,7 +38,7 @@ import {
   WEBSEARCH_MCP_SERVER_NAME,
   claudeJsonPath,
 } from "../../../lib/system/websearch-state.mjs";
-import { withTempHome } from "../../helpers.mjs";
+import { IS_WINDOWS, withTempHome } from "../../helpers.mjs";
 
 async function seedSettings(home, settings, { enabled = true } = {}) {
   await writeGlobalConfig(home, {
@@ -71,7 +71,8 @@ describe("migrateClaudeToolSearchOnUpgrade", () => {
       assert.equal(settings.env.ANTHROPIC_CUSTOM_HEADERS, "X-Fireworks-Api-Key: fw_test_key_12345");
       assert.deepEqual(settings.permissions.deny, ["WebSearch"]);
       // The rewrite must not widen the mode: the file holds the Fireworks key.
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
     });
   });
 
@@ -140,7 +141,8 @@ describe("migrateClaudeRetiredAutoModeServerPinOnUpgrade", () => {
       assert.equal(settings.env.MY_CUSTOM_VAR, "keep-me");
       assert.equal(settings.env.ANTHROPIC_CUSTOM_HEADERS, "X-Fireworks-Api-Key: fw_test_key_12345");
       // The rewrite must not widen the mode: the file holds the Fireworks key.
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
     });
   });
 
@@ -261,7 +263,8 @@ describe("migrateClaudeRetiredAutoUpdatePinOnUpgrade", () => {
       const settings = JSON.parse(await readFile(settingsPath, "utf8"));
       assert.equal(Object.hasOwn(settings.env, "CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE"), false);
       assert.equal(settings.env.MY_CUSTOM_VAR, "keep-me");
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
     });
   });
 
@@ -346,7 +349,8 @@ describe("migrateClaudeTelemetryOptOutsOnUpgrade", () => {
         assert.equal(Object.hasOwn(settings.env, key), false, key);
       }
       assert.equal(settings.env.MY_CUSTOM_VAR, "keep-me");
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
     });
   });
 
@@ -462,7 +466,8 @@ describe("migrateClaudeExploreInheritCapOnUpgrade", () => {
       const settings = JSON.parse(await readFile(settingsPath, "utf8"));
       assert.equal(settings.env.CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP, "1");
       assert.equal(settings.env.MY_CUSTOM_VAR, "keep-me");
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
     });
   });
 
@@ -634,7 +639,8 @@ describe("migrateClaudeModelPickerOnUpgrade", () => {
       assert.equal(byModel["firerouter[1m]"], undefined);
       assert.ok(!options.some((row) => row.model.startsWith("firerouter")));
       // The rewrite must not widen the mode: the file holds the Fireworks key.
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
     });
   });
 
@@ -808,7 +814,8 @@ describe("migrateClaudeFirerouterOnUpgrade", () => {
       assert.notEqual(settings.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "FireRouter · Opus");
       assert.equal(settings.env.ANTHROPIC_DEFAULT_SONNET_MODEL, "glm-latest[1m]", "concrete pins stay");
       assert.equal(settings.env.CLAUDE_CODE_SUBAGENT_MODEL, "auto[1m]");
-      assert.equal((await stat(settingsPath)).mode & 0o077, 0);
+      // POSIX modes only: Windows reports 0o666 for every writable file.
+      if (!IS_WINDOWS) assert.equal((await stat(settingsPath)).mode & 0o077, 0);
 
       assert.equal(await migrateClaudeFirerouterOnUpgrade(home), false, "second run is a no-op");
     });

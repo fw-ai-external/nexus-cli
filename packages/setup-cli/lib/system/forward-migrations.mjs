@@ -33,8 +33,13 @@ import {
   migrateClaudeDesktopFirerouterOnUpgrade,
   restartClaudeDesktopShimOnUpgrade,
 } from "../harnesses/claude-desktop/upgrade-migrations.mjs";
-import { migrateVscodeFirerouterOnUpgrade } from "../harnesses/vscode/upgrade-migrations.mjs";
-import { migrateVscodeResponsesApiType } from "../harnesses/vscode/upgrade-migrations.mjs";
+import {
+  migrateVscodeFirerouterOnUpgrade,
+  migrateVscodeResponsesApiType,
+  migrateVscodeThinkingOnUpgrade,
+  vscodeThinkingMigrationNote,
+  vscodeThinkingSkippedNote,
+} from "../harnesses/vscode/upgrade-migrations.mjs";
 import { HARNESS } from "../harness/id.mjs";
 import { isMigrationSkipped } from "./migration-skip.mjs";
 import { ensureAutoCatalogEntry } from "../harness/auto-catalog.mjs";
@@ -228,6 +233,12 @@ const HARNESS_FORWARD_MIGRATIONS = [
     skipped: "Didn't remove the FireRouter rows from VS Code while it's open — the update continues; quit VS Code, then run `nexus vscode` to remove them.",
   },
   {
+    run: migrateVscodeThinkingOnUpgrade,
+    success: vscodeThinkingMigrationNote,
+    failure: "Couldn't update VS Code's Fireworks models to send earlier reasoning back. Quit VS Code, then re-run nexus vscode.",
+    skipped: vscodeThinkingSkippedNote,
+  },
+  {
     run: migrateCopilotAppFirerouterOnUpgrade,
     success: "FireRouter is now Nexus Auto: removed the FireRouter rows from the Copilot app's model list. Use `auto` instead. Restart the Copilot app to pick it up.",
     failure: "Couldn't remove the FireRouter rows from the Copilot app. Quit it, then re-run nexus update.",
@@ -340,7 +351,7 @@ async function migrationNote({ run, success, failure, skipped }, home) {
     return typeof success === "function" ? success(result) : success;
   } catch (error) {
     if (skipped && isMigrationSkipped(error)) {
-      return skipped;
+      return typeof skipped === "function" ? skipped(error) : skipped;
     }
     return failure;
   }

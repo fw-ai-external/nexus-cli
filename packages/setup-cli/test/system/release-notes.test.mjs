@@ -11,7 +11,7 @@ import {
   RELEASE_NOTES_STATE_RELATIVE_PATH,
   releaseNotesForRange,
 } from "../../lib/system/release-notes.mjs";
-import { runCli } from "../helpers.mjs";
+import { IS_WINDOWS, runCli } from "../helpers.mjs";
 
 function captureOutput() {
   let text = "";
@@ -114,11 +114,47 @@ describe("release notes", () => {
     assert.doesNotMatch(formatted, /\u2014/);
   });
 
+  it("formats the v0.12.5 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.5");
+    assert.ok(release);
+    assert.equal(releases[0].version, "0.12.5");
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.5/);
+    assert.match(formatted, /Also improved:/);
+    // Keep the entry limited to the approved public summary.
+    assert.deepEqual(release, {
+      version: "0.12.5",
+      highlights: [
+        "VS Code Copilot: Fireworks models get their earlier reasoning back on every turn, which stops reasoning models from looping or repeating tool calls. Nexus updates your VS Code setup when it updates. If VS Code was open, quit it and run the command the update showed (`nexus vscode`, with `--vscode-path` for a profile elsewhere).",
+        "Codex on Windows: Nexus reads the ChatGPT app's model list, so the picker can show every GPT version your account can use, not just the newest of each family.",
+      ],
+      improvements: [
+        "Windows: `on` commands no longer show a false key self-check warning on Git Bash installs, and Nexus ignores relative folders in PATH when it looks for harness programs.",
+        "Sign-in: Nexus ignores a browser callback that arrives after `nexus login` stops waiting.",
+      ],
+    });
+    const heading = formatted.indexOf("\nAlso improved:\n");
+    assert.ok(heading > 0, "rendered notes have an Also improved heading");
+    for (const item of release.highlights) {
+      const at = formatted.indexOf(`\u2022 ${item}`);
+      assert.ok(at > 0 && at < heading, `highlight renders above Also improved: ${item}`);
+    }
+    for (const item of release.improvements) {
+      assert.ok(formatted.indexOf(`\u2022 ${item}`) > heading, `improvement renders below Also improved: ${item}`);
+    }
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.4", "0.12.5").map((entry) => entry.version), ["0.12.5"]);
+    // Keep the notes simple: no placeholder harness commands or internals.
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.4 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.4");
     assert.ok(release);
-    assert.equal(releases[0].version, "0.12.4");
 
     const formatted = formatReleaseNotes(release);
     assert.match(formatted, /What's new in Nexus CLI v0\.12\.4/);
@@ -356,7 +392,10 @@ describe("release notes", () => {
     const statePath = path.join(home, RELEASE_NOTES_STATE_RELATIVE_PATH);
     const state = JSON.parse(await readFile(statePath, "utf8"));
     assert.equal(state.lastShownVersion, "0.9.0");
-    assert.equal((await stat(statePath)).mode & 0o777, 0o600);
+    // Windows has no POSIX modes (stat reports 0o666); check privacy elsewhere.
+    if (!IS_WINDOWS) {
+      assert.equal((await stat(statePath)).mode & 0o777, 0o600);
+    }
 
     assert.equal(await printReleaseNotesAfterUpgrade({
       home,

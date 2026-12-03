@@ -28,6 +28,7 @@ import { readKeyStorageCache, writeKeyStorageCache } from "../../lib/keys/storag
 import { plaintextSecretPath, writePlaintextSecret } from "../../lib/keys/plaintext-secret-store.mjs";
 import { exportFireworksApiKey, keyStoreUnreadableError, resolveFireworksKeyWithSource } from "../../lib/keys/api-key.mjs";
 import { resolveHarnessOnApiKey } from "../../lib/keys/harness-api-key.mjs";
+import { IS_WINDOWS, windowsAppData } from "../platform.mjs";
 import { FIREWORKS_API_KEY_KEYCHAIN_REF, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 
 const MASTER_A = "a".repeat(64);
@@ -311,6 +312,9 @@ describe("commands that read the stored key under the wrong master key", () => {
       XDG_DATA_HOME: path.join(home, "data"),
       XDG_CONFIG_HOME: path.join(home, "cfg"),
       [KEY_STORAGE_ENV]: "file",
+      // Windows harnesses write under %APPDATA%; keep that in the temp home
+      // too, so the "writes nothing" checks below look where a write would land.
+      ...(IS_WINDOWS ? windowsAppData(home) : {}),
     };
     const login = runCli(home, ["login", "--with-token"], { ...base, KEYRING_FILE_MASTER_KEY: MASTER_A }, `${KEY_ONE}\n`);
     assert.equal(login.code, 0, login.stderr);
@@ -335,10 +339,18 @@ describe("commands that read the stored key under the wrong master key", () => {
 
   for (const [harness, untouched] of [
     ["claude", [".claude/settings.json", ".claude.json"]],
-    ["vscode", [".config/Code/User/globalStorage/state.vscdb", ".config/Code/User/settings.json"]],
+    ["vscode", [
+      ".config/Code/User/globalStorage/state.vscdb",
+      ".config/Code/User/settings.json",
+      // Where VS Code's user data lives on Windows (windowsAppData).
+      "AppData/Roaming/Code/User/globalStorage/state.vscdb",
+      "AppData/Roaming/Code/User/chatLanguageModels.json",
+    ]],
     ["claude-desktop", [".config/Claude/claude_desktop_config.json", ".nexus/claude-desktop"]],
   ]) {
-    it(`${harness} on explains the undecryptable store and writes nothing`, async () => {
+    // `claude-desktop` refuses up front on Windows ("requires macOS or Linux"), before any key read.
+    const skip = harness === "claude-desktop" && process.platform === "win32" && "Claude Desktop support is macOS/Linux only";
+    it(`${harness} on explains the undecryptable store and writes nothing`, { skip }, async () => {
       const result = runCli(home, [harness, "on", "--skip-install-check"], { ...base, KEYRING_FILE_MASTER_KEY: MASTER_B });
       await assertNothingLeaked(result);
       for (const rel of untouched) {
@@ -376,6 +388,9 @@ describe("an OS keychain that refuses the key, with an undecryptable encrypted-f
   /** Run `code` as its own process against the fake keychain. */
   function runFake(home, keychain, masterKey, code) {
     const env = { ...process.env, HOME: home, FAKE_KEYCHAIN: keychain, KEYRING_FILE_MASTER_KEY: masterKey };
+    // With XDG unset, Windows stores under %LOCALAPPDATA%/%APPDATA% instead of HOME:
+    // keep those inside the temp home so the spec never touches the real profile.
+    if (process.platform === "win32") Object.assign(env, windowsAppData(home));
     for (const key of ["XDG_DATA_HOME", "XDG_CONFIG_HOME", KEY_STORAGE_ENV, "NEXUS_SECRET_STORE", "NEXUS_TEST", "SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "TS_KEYRING_BACKEND"]) {
       delete env[key];
     }
@@ -407,7 +422,9 @@ describe("an OS keychain that refuses the key, with an undecryptable encrypted-f
     const home = await mkdtemp(path.join(os.tmpdir(), "nexus-key-mismatch-fake-"));
     try {
       runFake(home, "broken", MASTER_A, `await s.setSecret(${JSON.stringify(KEY_ONE)}, home);`);
-      const storeFile = path.join(home, ".local", "share", "keyring", "secrets.json");
+      const storeFile = process.platform === "win32"
+        ? path.join(windowsAppData(home).LOCALAPPDATA, "Keyring", "secrets.json")
+        : path.join(home, ".local", "share", "keyring", "secrets.json");
       const before = await readFile(storeFile);
       const outcome = runFake(home, "broken", MASTER_B, `
         try { await s.setSecret(${JSON.stringify(KEY_TWO)}, home); console.log("stored"); }

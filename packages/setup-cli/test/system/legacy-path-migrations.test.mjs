@@ -8,8 +8,14 @@ import {
   migrateDesktopShimAgentOnUpgrade,
   restartClaudeDesktopShimOnUpgrade,
 } from "../../lib/harnesses/claude-desktop/upgrade-migrations.mjs";
+import { claudeRateHookCommand } from "../../lib/harnesses/claude/rate-hook.mjs";
+import { recordHarnessCustomPath } from "../../lib/config/global-config.mjs";
+import { HARNESS } from "../../lib/harness/id.mjs";
 import { claudeStatusLineCommand } from "../../lib/harnesses/claude/statusline.mjs";
-import { migrateClaudeStatusLinePathOnUpgrade } from "../../lib/harnesses/claude/upgrade-migrations.mjs";
+import {
+  migrateClaudeRateHookPathOnUpgrade,
+  migrateClaudeStatusLinePathOnUpgrade,
+} from "../../lib/harnesses/claude/upgrade-migrations.mjs";
 import { withTempHome } from "../helpers.mjs";
 
 async function seedMigratedHome(home) {
@@ -59,6 +65,74 @@ describe("migrateClaudeStatusLinePathOnUpgrade", () => {
       await writeClaudeSettings(home, { theme: "dark" });
       assert.equal(await migrateClaudeStatusLinePathOnUpgrade(home), false);
       assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { theme: "dark" });
+    });
+  });
+});
+
+describe("migrateClaudeRateHookPathOnUpgrade", () => {
+  it("refreshes a stale managed /rate hook while keeping user and sibling hooks intact", async () => {
+    await withTempHome("rate-hook-path-", async (home) => {
+      const staleCmd = `/usr/bin/node ${home}/.fireconnect/cli/packages/setup-cli/bin/claude-rate-hook.mjs`;
+      const userEntry = { hooks: [{ type: "command", command: `${home}/.fireconnect/my-hook.sh` }] };
+      const sibling = { type: "command", command: "echo sibling" };
+      const file = await writeClaudeSettings(home, {
+        theme: "dark",
+        hooks: {
+          UserPromptSubmit: [
+            userEntry,
+            { matcher: "*", hooks: [sibling, { type: "command", command: staleCmd, timeout: 5 }] },
+          ],
+        },
+      });
+
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), true);
+      const settings = JSON.parse(await readFile(file, "utf8"));
+      assert.equal(settings.theme, "dark");
+      assert.deepEqual(settings.hooks.UserPromptSubmit[0], userEntry);
+      assert.equal(settings.hooks.UserPromptSubmit[1].matcher, "*");
+      assert.deepEqual(settings.hooks.UserPromptSubmit[1].hooks[0], sibling);
+      assert.equal(settings.hooks.UserPromptSubmit[1].hooks[1].command, claudeRateHookCommand());
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), false, "idempotent");
+    });
+  });
+
+  it("refreshes stale managed /rate hooks in recorded custom --settings-path profiles", async () => {
+    await withTempHome("rate-hook-path-custom-", async (home) => {
+      const defaultFile = await writeClaudeSettings(home, {
+        hooks: {
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: `/usr/bin/node ${home}/.fireconnect/cli/packages/setup-cli/bin/claude-rate-hook.mjs`, timeout: 5 }] }],
+        },
+      });
+      const customFile = path.join(home, "work-profile", "settings.json");
+      await mkdir(path.dirname(customFile), { recursive: true });
+      await writeFile(customFile, `${JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: `/usr/bin/node ${home}/.fireconnect/cli/packages/setup-cli/bin/claude-rate-hook.mjs --settings-path ${customFile}`, timeout: 5 }] }],
+        },
+      }, null, 2)}\n`);
+      await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: customFile }, true);
+
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), true);
+      const nextDefault = JSON.parse(await readFile(defaultFile, "utf8"));
+      const nextCustom = JSON.parse(await readFile(customFile, "utf8"));
+      assert.equal(nextDefault.hooks.UserPromptSubmit[0].hooks[0].command, claudeRateHookCommand());
+      assert.equal(
+        nextCustom.hooks.UserPromptSubmit[0].hooks[0].command,
+        claudeRateHookCommand({ settingsPath: customFile }),
+      );
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), false, "idempotent");
+    });
+  });
+
+  it("leaves unrelated user hooks or missing hooks alone", async () => {
+    await withTempHome("rate-hook-path-user-", async (home) => {
+      const own = { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo own" }] }] } };
+      const file = await writeClaudeSettings(home, own);
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), false);
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), own);
+
+      await writeClaudeSettings(home, { theme: "dark" });
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), false);
     });
   });
 });
@@ -125,10 +199,15 @@ describe("migrateDesktopShimAgentOnUpgrade", () => {
       const ran = [];
       const prev = process.env.NEXUS_TEST;
       delete process.env.NEXUS_TEST;
+      // The simulated macOS launchctl call addresses `gui/<uid>`; Windows has
+      // no process.getuid, so stand one in there.
+      const stubUid = typeof process.getuid !== "function";
+      if (stubUid) process.getuid = () => 501;
       try {
         await retireLegacyShimAgent(home, { allowSystemChanges: true, platform: "darwin", run: async (cmd, args) => { ran.push(args); } });
       } finally {
         process.env.NEXUS_TEST = prev;
+        if (stubUid) delete process.getuid;
       }
       assert.equal(ran.length, 1);
       assert.equal(ran[0][0], "bootout");

@@ -27,11 +27,15 @@ describe("builtin-file-secret-store", () => {
 
   beforeEach(async () => {
     savedHome = process.env.HOME;
-    savedEnv = Object.fromEntries(["XDG_DATA_HOME", "XDG_CONFIG_HOME", "KEYRING_FILE_MASTER_KEY"].map((key) => [key, process.env[key]]));
+    savedEnv = Object.fromEntries(["XDG_DATA_HOME", "XDG_CONFIG_HOME", "KEYRING_FILE_MASTER_KEY", "LOCALAPPDATA", "APPDATA"].map((key) => [key, process.env[key]]));
     home = await mkdtemp(path.join(os.tmpdir(), "fc-builtin-file-"));
     process.env.HOME = home;
     process.env.XDG_DATA_HOME = path.join(home, "data");
     process.env.XDG_CONFIG_HOME = path.join(home, "cfg");
+    // Windows falls back to %LOCALAPPDATA%/%APPDATA% (not HOME) when XDG is unset;
+    // keep that fallback inside the temp home too.
+    process.env.LOCALAPPDATA = path.join(home, "AppData", "Local");
+    process.env.APPDATA = path.join(home, "AppData", "Roaming");
     delete process.env.KEYRING_FILE_MASTER_KEY;
   });
 
@@ -62,8 +66,15 @@ describe("builtin-file-secret-store", () => {
     const altHome = await mkdtemp(path.join(os.tmpdir(), "fc-builtin-alt-home-"));
     try {
       process.env.HOME = altHome;
+      // On Windows the fallback is the per-user %LOCALAPPDATA%, not HOME.
+      if (process.platform === "win32") {
+        process.env.LOCALAPPDATA = path.join(altHome, "AppData", "Local");
+        process.env.APPDATA = path.join(altHome, "AppData", "Roaming");
+      }
       await builtinSetPassword(SERVICE, ACCOUNT, "fw_home_aligned_key");
-      assert.equal(fileDataRoot(), path.join(altHome, ".local", "share", "keyring"));
+      assert.equal(fileDataRoot(), process.platform === "win32"
+        ? path.join(altHome, "AppData", "Local", "Keyring")
+        : path.join(altHome, ".local", "share", "keyring"));
       assert.equal(await builtinGetPassword(SERVICE, ACCOUNT), "fw_home_aligned_key");
       const secrets = secretsFilePath();
       assert.ok(secrets?.startsWith(altHome));

@@ -28,7 +28,7 @@ import {
   readItemTableValue,
   writeItemTableValue,
 } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
-import { itIfSqlite, runCli, withTempHome } from "../helpers.mjs";
+import { IS_WINDOWS, itIfSqlite, runCli, withTempHome } from "../helpers.mjs";
 
 const NEW_KEY = "fw_fresh_key_000000000000000000000";
 
@@ -164,7 +164,8 @@ describe("syncBakedKeysAfterStore", () => {
         assert.equal(result.code, 0, `stderr: ${result.stderr}`);
         assert.match(result.stdout, /Updated Claude Desktop's Fireworks settings with this key — restart Claude Desktop/);
         assert.deepEqual(await readJson(profile.path), { ...profile.data, inferenceGatewayApiKey: NEW_KEY });
-        assert.equal((await stat(profile.path)).mode & 0o777, 0o600);
+        // POSIX permission bits; Windows reports every writable file as 0o666.
+        if (!IS_WINDOWS) assert.equal((await stat(profile.path)).mode & 0o777, 0o600);
 
         const again = await runCli(["login", "--api-key", NEW_KEY], { home, env });
         assert.equal(again.code, 0, `stderr: ${again.stderr}`);
@@ -261,7 +262,7 @@ describe("syncBakedKeysAfterStore", () => {
         await ensureItemTable(stateDbPath);
         await writeItemTableValue(stateDbPath, `secret://${secretId}`, "fw_stale_gateway_00000000000000000");
         await writeProvider([buildModelEntry("accounts/fireworks/models/test-model")]);
-        assert.equal((await stat(vscodePath)).mode & 0o077, 0, "key-bearing VS Code config is owner-only");
+        if (!IS_WINDOWS) assert.equal((await stat(vscodePath)).mode & 0o077, 0, "key-bearing VS Code config is owner-only");
 
         const notes = await syncBakedKeysAfterStore(home, NEW_KEY);
         assert.equal(notes.length, 1, notes.join("\n"));

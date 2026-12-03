@@ -863,7 +863,7 @@ export default defineHarnessProfile({
     const overrides = claudeCustomPathOverrides(ctx);
     const recordedBefore = await hasHarnessCustomPath(ctx.home, HARNESS.CLAUDE, overrides);
     await recordHarnessCustomPath(ctx.home, HARNESS.CLAUDE, overrides, true);
-    const { settings: enabledSettings } = await enableFireworksProvider({
+    const { settings: enabledSettings, rateCommandInstallFailed } = await enableFireworksProvider({
       settingsPath,
       dataDir,
       effectiveApiKey: fireworksKey,
@@ -880,6 +880,7 @@ export default defineHarnessProfile({
       firerouterHeaders: bareFirerouter,
       catalogServed,
       claudeMods,
+      rateHookSettingsPath: overrides.settingsPath ?? "",
     }).catch(async (error) => {
       // Nothing routed there after all: drop the new record; see engineOn.
       if (!recordedBefore && !await claudeSettingsRouted(ctx)) {
@@ -920,6 +921,9 @@ export default defineHarnessProfile({
     const pickerVersionNote = claudeCodeModelPickerNote(claudeCodeVersion);
     if (pickerVersionNote) {
       footnotes.push(() => printNote(pickerVersionNote));
+    }
+    if (rateCommandInstallFailed) {
+      footnotes.push(() => printNote("Could not install /rate command autocomplete in commands/rate.md; fix its permissions and re-run `nexus claude on` for interactive /rate."));
     }
     await reconcileServerToolDenials(settingsPath, preserveDeniedServerTools);
     await approveStrayAnthropicApiKey(ctx.home);

@@ -15,7 +15,7 @@ import { RENAME_KEY_MESSAGE, renameHeadline } from "../../lib/system/data-dir.mj
 const RENAME_HEADLINE = renameHeadline();
 import { runRenameMigration } from "../../lib/system/rename-migration.mjs";
 import { telemetryReferer } from "../../lib/telemetry/request-headers.mjs";
-import { itIfSqlite, runFireconnect, withTempHome } from "../helpers.mjs";
+import { IS_WINDOWS, itIfSqlite, runFireconnect, withTempHome } from "../helpers.mjs";
 import { createCopilotDb } from "../fixtures/copilot-db.mjs";
 
 async function exists(file) {
@@ -54,7 +54,7 @@ describe("runRenameMigration", () => {
       ]);
       const opencode = JSON.parse(await readFile(path.join(home, ".config/opencode/opencode.json"), "utf8"));
       assert.equal(opencode.provider["fireworks-ai"].options.headers["HTTP-Referer"], telemetryReferer());
-      assert.equal(await readlink(path.join(home, ".fireconnect")), ".nexus");
+      assert.equal(await readlink(path.join(home, ".fireconnect")), IS_WINDOWS ? path.join(home, ".nexus") : ".nexus");
       assert.equal(await exists(path.join(home, ".local/bin/fireconnect")), false);
       assert.match(await readFile(path.join(home, ".local/bin/nexus"), "utf8"), /\.nexus\/cli\/packages\/setup-cli\/bin\/nexus\.mjs/);
       assert.doesNotMatch(await readFile(path.join(home, ".bashrc"), "utf8"), /fireconnect/);
@@ -256,7 +256,7 @@ describe("runRenameMigration", () => {
       assert.match(result.stderr, /Replaced the `fireconnect` command with `nexus`\./);
       assert.equal(await exists(path.join(home, ".local/bin/fireconnect")), false);
       assert.equal(await exists(path.join(home, ".local/bin/nexus")), true);
-      assert.equal(await readlink(path.join(home, ".fireconnect")), ".nexus");
+      assert.equal(await readlink(path.join(home, ".fireconnect")), IS_WINDOWS ? path.join(home, ".nexus") : ".nexus");
 
       const again = await runFireconnect(["status"], { HOME: home });
       assert.doesNotMatch(again.stderr, /FireConnect is now Nexus/);
@@ -322,7 +322,8 @@ describe("runRenameMigration", () => {
     await withTempHome("rename-migration-headline-installer-", async (home) => {
       await mkdir(path.join(home, ".nexus"), { recursive: true });
       await writeFile(path.join(home, ".nexus/config.json"), "{}\n");
-      await symlink(".nexus", path.join(home, ".fireconnect"));
+      // The link the installer leaves: relative elsewhere, an absolute junction on Windows.
+      await (IS_WINDOWS ? symlink(path.join(home, ".nexus"), path.join(home, ".fireconnect"), "junction") : symlink(".nexus", path.join(home, ".fireconnect")));
 
       const result = await runFireconnect(["finalize-install"], { HOME: home });
 

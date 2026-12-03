@@ -21,11 +21,12 @@ import {
   removeFireconnectProvider,
   readVscodeBackup,
   vscodeDataDir,
+  withVscodeThinking,
   writeVscodeBackup,
 } from "../../../lib/harnesses/vscode/core.mjs";
 import { detectVscodeInstall } from "../../../lib/harnesses/vscode/install.mjs";
 import vscode from "../../../lib/harnesses/vscode/index.mjs";
-import { FIRECONNECT_REFERER, isolatedProfileEnv, runCli, runCliJson, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome, itIfSqlite, mockServerlessModelRows } from "../../helpers.mjs";
+import { FIRECONNECT_REFERER, isolatedProfileEnv, runCli, runCliJson, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome, withTempHomeEnv, itIfSqlite, mockServerlessModelRows } from "../../helpers.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
 import { setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { ensureItemTable, readItemTableValue, writeItemTableValue } from "../../../lib/harnesses/vscode/vscdb-sqlite.mjs";
@@ -149,6 +150,89 @@ describe("vscode-core pure transforms", () => {
     assert.equal(other.vision, false);
     assert.equal("maxInputTokens" in other, false);
     assert.equal("maxOutputTokens" in other, false);
+  });
+
+  it("buildModelEntry marks every Fireworks gateway row thinking: true", async () => {
+    // VS Code Copilot only echoes earlier reasoning (`reasoning_content`) on
+    // Chat Completions when the row says `thinking: true`.
+    await withTempHomeEnv("vscode-thinking-rows-", () => {
+      for (const ref of [
+        "accounts/fireworks/models/deepseek-v4-flash",
+        "accounts/fireworks/models/example-model",
+        "accounts/fireworks/routers/glm-latest",
+        "accounts/fireworks/routers/example-router-latest",
+        "accounts/fireworks/routers/firerouter",
+        "firerouter/opus",
+        "auto",
+      ]) {
+        assert.equal(buildModelEntry(ref).thinking, true, ref);
+      }
+    });
+  });
+
+  it("buildAzureModelEntry leaves Microsoft Foundry rows without the thinking flag", () => {
+    const m = buildAzureModelEntry("test-deployment", "https://example-resource.services.ai.azure.com/openai/v1");
+    assert.equal("thinking" in m, false);
+  });
+
+  it("withVscodeThinking sets the flag without dropping other fields", () => {
+    const row = { id: "glm-latest", name: "GLM", requestHeaders: { "X-Title": "VS Code Chat" } };
+    assert.deepEqual(withVscodeThinking(row), { ...row, thinking: true });
+    const marked = { ...row, thinking: true };
+    assert.equal(withVscodeThinking(marked), marked);
+    assert.equal(withVscodeThinking({ ...row, thinking: false }).thinking, true);
+  });
+
+  it("computeVscodeModels backfills thinking only on Fireworks rows it keeps verbatim when offline", () => {
+    const legacy = { id: "glm-latest", name: "GLM Latest", url: VSCODE_FIREWORKS_MODEL_URL, toolCalling: true, vision: false };
+    assert.deepEqual(
+      computeVscodeModels({ models: [legacy] }, "glm-latest", [], false),
+      [{ ...legacy, thinking: true }],
+    );
+    // An explicit value is the row's own choice.
+    const optedOut = { ...legacy, thinking: false };
+    assert.deepEqual(computeVscodeModels({ models: [optedOut] }, "glm-latest", [], false), [optedOut]);
+    // A row still pointing at Microsoft Foundry (switching off Azure with no
+    // catalog) never gains the flag.
+    const foundry = { ...legacy, id: "test-deployment", url: "https://example-resource.services.ai.azure.com/openai/v1" };
+    const kept = computeVscodeModels({ models: [foundry] }, "test-deployment", [], false);
+    assert.deepEqual(kept, [foundry]);
+  });
+
+  it("computeVscodeModels keeps an explicit thinking value when the catalog re-renders a row", async () => {
+    await withTempHomeEnv("vscode-thinking-optout-refresh-", () => {
+      const optedOut = { id: "glm-latest", name: "old", url: VSCODE_FIREWORKS_MODEL_URL, toolCalling: true, vision: false, thinking: false };
+      const models = computeVscodeModels(
+        { models: [optedOut] },
+        "glm-latest",
+        ["accounts/fireworks/routers/glm-latest"],
+        true,
+      );
+      assert.equal(models[0].thinking, false);
+      assert.notEqual(models[0].name, "old");
+    });
+  });
+
+  it("computeVscodeModels re-renders kept rows with thinking when the catalog is available", async () => {
+    await withTempHomeEnv("vscode-thinking-refresh-", () => {
+      const legacy = {
+        id: "glm-latest",
+        name: "old",
+        url: VSCODE_FIREWORKS_MODEL_URL,
+        toolCalling: true,
+        vision: false,
+        requestHeaders: { "X-Title": "VS Code Chat" },
+      };
+      const models = computeVscodeModels(
+        { models: [legacy] },
+        "glm-latest",
+        ["accounts/fireworks/routers/glm-latest"],
+        true,
+      );
+      assert.equal(models.length, 1);
+      assert.equal(models[0].thinking, true);
+      assert.deepEqual(models[0].requestHeaders, legacy.requestHeaders);
+    });
   });
 
   it("computeVscodeModels drops retired rows even when the catalog is unavailable", () => {
@@ -456,6 +540,30 @@ describe("vscode harness integration", () => {
       );
       assert.equal(off.code, 0, off.stderr);
       assert.equal(await readFile(vscodePath, "utf8"), original);
+    });
+  });
+
+  itIfSqlite("re-running on marks rows an older Nexus wrote without thinking", async () => {
+    await withTempHome("vscode-on-thinking-", async (home) => {
+      const vscodePath = path.join(home, "chatLanguageModels.json");
+      const login = await runCli(["login", "--api-key", "fw_test_key_12345"], { home, env: secretEnv() });
+      assert.equal(login.code, 0, login.stderr);
+      const first = await runCli(["vscode", "on", "--model", "glm-latest", "--vscode-path", vscodePath, "--force"], { home, env: secretEnv() });
+      assert.equal(first.code, 0, first.stderr);
+      // Simulate an install written before the flag existed.
+      const legacy = (await readJson(vscodePath)).map((p) => (isFireconnectProvider(p)
+        ? { ...p, models: p.models.map(({ thinking, ...rest }) => rest) }
+        : p));
+      await writeFile(vscodePath, `${JSON.stringify(legacy)}\n`);
+
+      const again = await runCli(["vscode", "on", "--vscode-path", vscodePath, "--force"], { home, env: secretEnv() });
+      assert.equal(again.code, 0, again.stderr);
+      const provider = (await readJson(vscodePath)).find(isFireconnectProvider);
+      assert.equal(provider.apiType, "chat-completions");
+      assert.ok(provider.models.length > 0);
+      for (const model of provider.models) {
+        assert.equal(model.thinking, true, model.id);
+      }
     });
   });
 

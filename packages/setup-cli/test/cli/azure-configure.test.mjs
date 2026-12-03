@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { globalConfigPath } from "../../lib/config/global-config.mjs";
 import { OPENCODE_AZURE_PROVIDER_ID, opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { PI_AZURE_PROVIDER, piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
-import { harnessTestArgs, isolatedChildHome, seedOnCommandCatalog } from "../helpers.mjs";
+import { IS_WINDOWS, harnessTestArgs, isolatedChildHome, seedOnCommandCatalog } from "../helpers.mjs";
 
 const CLI = path.join(import.meta.dirname, "..", "..", "bin", "nexus.mjs");
 const AZURE_ENDPOINT = "https://example-resource.services.ai.azure.com/openai/v1/chat/completions";
@@ -60,7 +60,8 @@ describe("configure azure endpoint (top-level provider)", () => {
       assert.equal(config.provider, "azure");
       assert.equal(config.azure.baseUrl, AZURE_BASE_URL);
       assert.equal(config.azure.apiKey, AZURE_KEY);
-      assert.equal((await stat(globalConfigPath(home))).mode & 0o777, 0o600);
+      // POSIX permission bits; Windows reports every writable file as 0o666.
+      if (!IS_WINDOWS) assert.equal((await stat(globalConfigPath(home))).mode & 0o777, 0o600);
     });
   });
 

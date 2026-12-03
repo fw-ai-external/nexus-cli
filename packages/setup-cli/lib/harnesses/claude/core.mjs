@@ -52,6 +52,16 @@ import {
 import { stripClaudeStatusLine, withClaudeStatusLine } from "./statusline.mjs";
 import { stripClaudeMods, withClaudeMods } from "./mods.mjs";
 import {
+  claudeRateCommandPath,
+  claudeRateHookCommand,
+  hasNexusRateHook,
+  hasUserOwnedClaudeRateCommand,
+  installClaudeRateCommand,
+  removeClaudeRateCommand,
+  stripClaudeRateHook,
+  withClaudeRateHook,
+} from "./rate-hook.mjs";
+import {
   buildFireconnectModelPickerOptions,
   isFireconnectModelPicker,
   stripFireconnectModelPicker,
@@ -353,6 +363,14 @@ export async function writeSettingsSnapshotBackup({ settingsPath, backupPath }) 
   return backup;
 }
 
+function assertSnapshotBackupMatchesPath({ settingsPath, backupPath, backup }) {
+  if (backup?.configPath !== undefined && backup.configPath !== path.resolve(settingsPath)) {
+    throw new Error(
+      `Backup at ${backupPath} was taken for ${backup.configPath}, not ${settingsPath}; refusing to restore.`,
+    );
+  }
+}
+
 /**
  * Restore a raw settings snapshot byte-for-byte (or delete the file when it
  * didn't exist), then remove the backup. Returns false when `backup` isn't a
@@ -365,11 +383,7 @@ export async function restoreSettingsSnapshotBackup({ settingsPath, backupPath, 
   if (!backup || backup.snapshot === undefined) {
     return false;
   }
-  if (backup.configPath !== undefined && backup.configPath !== path.resolve(settingsPath)) {
-    throw new Error(
-      `Backup at ${backupPath} was taken for ${backup.configPath}, not ${settingsPath}; refusing to restore.`,
-    );
-  }
+  assertSnapshotBackupMatchesPath({ settingsPath, backupPath, backup });
   if (backup.snapshot.existed) {
     await mkdir(path.dirname(settingsPath), { recursive: true });
     await writeFileAtomic(settingsPath, backup.snapshot.raw);
@@ -452,6 +466,7 @@ export function stripFireconnectManagedClaudeSettings(settings, state = {}) {
   nextSettings = clearFireworksTopLevelWithoutBackup(nextSettings);
   nextSettings = stripClaudeStatusLine(nextSettings).settings;
   nextSettings = stripClaudeMods(nextSettings).settings;
+  nextSettings = stripClaudeRateHook(nextSettings).settings;
   ({ settings: nextSettings } = stripFireconnectModelPicker(nextSettings));
   return stripManagedApiKeyHelper(nextSettings, state).settings;
 }
@@ -938,6 +953,8 @@ export function buildFireworksSettings(settings, {
   firerouterHeaders = false,
   catalogServed = false,
   claudeMods = false,
+  rateHookSettingsPath = "",
+  skipRateHook = false,
 } = {}) {
   const env = settings.env ?? {};
   const token = apiKey || claudeFireworksKeyFrom({ env }) || "";
@@ -1001,7 +1018,14 @@ export function buildFireworksSettings(settings, {
     // transcript at Fireworks rates. A user's existing statusLine is left as-is.
     // The Ultra-fast banner mod draws above the prompt on Claude Code
     // releases that load mods; `claudeMods` is false on older ones.
-    return { settings: withClaudeMods(withClaudeStatusLine(next), { enabled: claudeMods }), token };
+    const rateHookCommand = claudeRateHookCommand({ settingsPath: rateHookSettingsPath });
+    return {
+      settings: withClaudeRateHook(
+        withClaudeMods(withClaudeStatusLine(next), { enabled: claudeMods }),
+        { command: rateHookCommand, skipIfExternal: skipRateHook },
+      ),
+      token,
+    };
   }
   return { settings: next, token };
 }
@@ -1024,6 +1048,7 @@ export async function enableFireworksProvider({
   firerouterHeaders = false,
   catalogServed = false,
   claudeMods = false,
+  rateHookSettingsPath = "",
 }) {
  const backupPath = providerBackupPath(dataDir);
  const settings = await readJsonIfExists(settingsPath);
@@ -1044,6 +1069,7 @@ export async function enableFireworksProvider({
     : existingBackup;
 
   await ensureCatalogForClaudeCodeContext({ apiKey: effectiveApiKey });
+  const skipRateHook = await hasUserOwnedClaudeRateCommand(settingsPath);
 
   const built = buildFireworksSettings(settings, {
     apiKey: effectiveApiKey,
@@ -1060,6 +1086,8 @@ export async function enableFireworksProvider({
     firerouterHeaders,
     catalogServed,
     claudeMods,
+    rateHookSettingsPath,
+    skipRateHook,
   });
   const token = built.token;
   const routed = nativeApiKeyHelper === null
@@ -1078,6 +1106,14 @@ export async function enableFireworksProvider({
   const { settings: next } = retireTelemetryOptOutsOnce(withoutAutoUpdatePin, backup, state);
 
   await writeJson(settingsPath, next, { mode: 0o600 });
+  let rateCommandInstallFailed = false;
+  if (hasNexusRateHook(next)) {
+    try {
+      await installClaudeRateCommand(settingsPath);
+    } catch {
+      rateCommandInstallFailed = true;
+    }
+  }
   await writeJson(statePath, {
     ...state,
     retiredTelemetryOptOuts: true,
@@ -1086,7 +1122,7 @@ export async function enableFireworksProvider({
     managedApiKeyHelper: undefined,
     fireworksApiKey: undefined,
   });
-  return { token, settings: next };
+  return { token, settings: next, rateCommandInstallFailed };
 }
 
 export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabled = false }) {
@@ -1102,6 +1138,27 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
 
   if (!wasEnabled && !hasBackup && !hasSnapshot && status !== "fireworks") {
     return;
+  }
+
+  // Validate snapshot ownership before removing shared directory assets so a
+  // rejected disconnect never deletes another profile's managed `/rate` file.
+  if (hasSnapshot) {
+    assertSnapshotBackupMatchesPath({ settingsPath, backupPath, backup });
+  }
+
+  // Remove the managed `/rate` slash-command asset before restoring settings
+  // so an interrupted `off` never strands it on an unrouted profile. Propagate
+  // unlink failures so settings remain routed and retryable instead of silently
+  // stranding the managed file.
+  try {
+    await removeClaudeRateCommand(settingsPath, {
+      requireManagedRead: hasNexusRateHook(settings),
+    });
+  } catch (error) {
+    throw new Error(
+      `Could not remove ${claudeRateCommandPath(settingsPath)}; fix its permissions and re-run nexus claude off.`,
+      { cause: error },
+    );
   }
 
   // Preferred path: restore the raw settings snapshot byte-for-byte.
@@ -1155,6 +1212,7 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
     // statusLine / modelPicker is untouched).
     nextSettings = stripClaudeStatusLine(nextSettings).settings;
     nextSettings = stripClaudeMods(nextSettings).settings;
+    nextSettings = stripClaudeRateHook(nextSettings).settings;
     nextSettings = stripFireconnectModelPicker(nextSettings).settings;
 
     await writeJson(settingsPath, nextSettings);
@@ -1183,10 +1241,12 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
   nextSettings = withoutStatusLine;
   const { settings: withoutMods, changed: modsChanged } = stripClaudeMods(nextSettings);
   nextSettings = withoutMods;
+  const { settings: withoutRateHook, changed: rateHookChanged } = stripClaudeRateHook(nextSettings);
+  nextSettings = withoutRateHook;
   const { settings: withoutPicker, changed: pickerChanged } = stripFireconnectModelPicker(nextSettings);
   nextSettings = withoutPicker;
 
-  if (envChanged || clearedTopLevel || helperChanged || statusLineChanged || modsChanged || pickerChanged) {
+  if (envChanged || clearedTopLevel || helperChanged || statusLineChanged || modsChanged || rateHookChanged || pickerChanged) {
     await writeJson(settingsPath, nextSettings);
   }
 

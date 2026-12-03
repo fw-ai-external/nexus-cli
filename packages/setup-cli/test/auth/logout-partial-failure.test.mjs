@@ -7,7 +7,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { withTempHome } from "../helpers.mjs";
+import { importSpecifier, withTempHome } from "../helpers.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(__dirname, "../../bin/nexus.mjs");
@@ -67,7 +67,7 @@ describe("logout when removing the stored key fails", () => {
     try {
       await withTempHome("logout-delete-fails", async (home) => {
         const seed = spawnSync(process.execPath, ["--input-type=module", "-e",
-          `const m = await import(${JSON.stringify(API_KEY_MODULE)}); await m.persistApiKeyToKeychain(process.env.HOME, "fw_logout_test_key_0000000000000");`,
+          `const m = await import(${JSON.stringify(importSpecifier(API_KEY_MODULE))}); await m.persistApiKeyToKeychain(process.env.HOME, "fw_logout_test_key_0000000000000");`,
         ], { env: fileStoreEnv(home), encoding: "utf8", timeout: 30_000 });
         assert.equal(seed.status, 0, seed.stderr);
         await writeFile(path.join(home, ".nexus", "minted-key.json"), JSON.stringify({

@@ -57,7 +57,7 @@ import {
   spawnCreditStandingRefresh,
 } from "../../lib/harnesses/claude/statusline-refresh.mjs";
 import { mintedKeyStatePath, writeMintedKeyState } from "../../lib/keys/mint-api-key.mjs";
-import { withTempHome } from "../helpers.mjs";
+import { slashes, withTempHome } from "../helpers.mjs";
 
 const EXAMPLE_KEY = "fw_example_credit_key_000000000000";
 const EXAMPLE_USER = "accounts/example-account/users/example-user";
@@ -445,7 +445,7 @@ describe("credit standing cache, locking, and refresh", () => {
       assert.equal(spawns.length, 1);
       const [cmd, argv, opts] = spawns[0];
       assert.equal(cmd, process.execPath);
-      assert.ok(argv[0].endsWith("bin/claude-credit-refresh.mjs"), argv[0]);
+      assert.ok(slashes(argv[0]).endsWith("bin/claude-credit-refresh.mjs"), argv[0]);
       assert.equal(argv[1], "--lock-token");
       assert.equal(argv[2], readCreditStandingLockToken(home, { keyFingerprint: fp }));
       assert.equal(argv[3], "--lock-scope");

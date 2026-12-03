@@ -8,7 +8,7 @@ import { globalConfigPath, setHarnessEnabled } from "../../lib/config/global-con
 import { assertHarnessInstalled } from "../../lib/cli/commands/harness.mjs";
 import { checkHarnessInstall } from "../../lib/harness/detect.mjs";
 import { codexConfigPath } from "../../lib/harnesses/codex/core.mjs";
-import { runCli, seedKeychainConfig, withTempHome } from "../helpers.mjs";
+import { IS_WINDOWS, runCli, seedKeychainConfig, withTempHome } from "../helpers.mjs";
 
 /**
  * Child env whose PATH is one empty dir under `home`, so the host's own
@@ -28,7 +28,16 @@ async function gateEnvSignedIn(home) {
   return { bin, env };
 }
 
+/**
+ * A stand-in command the way the platform installs one: an executable script
+ * on POSIX; on Windows a `.cmd` shim (what npm puts on PATH), since the
+ * command lookup there goes by PATHEXT, not an execute bit.
+ */
 async function installFakeCommand(bin, name) {
+  if (IS_WINDOWS) {
+    await writeFile(path.join(bin, `${name}.cmd`), "@exit /b 0\r\n");
+    return;
+  }
   const file = path.join(bin, name);
   await writeFile(file, "#!/bin/sh\nexit 0\n");
   await chmod(file, 0o755);

@@ -210,6 +210,7 @@ export async function supportsVscodeSqlite() {
   return HAS_SQLITE || Boolean(await loadNodeSqlite());
 }
 export const itIfNpm = HAS_NPM ? it : it.skip;
+export { CAN_SYMLINK, IS_WINDOWS, importSpecifier, itIfPosix, itIfSymlinks, slashes } from "./platform.mjs";
 
 /** Expected OpenCode provider.models entry for a latest router alias. */
 export function expectedOpencodeLatestRouterEntry(label, context = 1_048_575, output = 131_072) {

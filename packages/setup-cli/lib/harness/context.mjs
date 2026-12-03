@@ -202,7 +202,7 @@ export function withoutPathOverrides(ctx, harnessId) {
 }
 
 /** Shell-quote a path for a copy-paste hint: single quotes, so nothing in it expands. */
-function shellQuote(value) {
+export function shellQuote(value) {
   return /^[\w@%+=:,./~-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 

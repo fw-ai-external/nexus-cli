@@ -8,8 +8,15 @@ import { codexModelRef, isCodexOpenaiModelSlug } from "../../lib/harnesses/codex
 import { OPENCODE_FIREWORKS_PROVIDER_ID, opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { copilotProvidersPath } from "../../lib/harnesses/copilot-cli/config.mjs";
 import { deepseekSettingsPath, readDeepseekSettingsIfExists } from "../../lib/harnesses/deepseek/core.mjs";
-import { hermesConfigPath, readHermesConfigIfExists } from "../../lib/harnesses/hermes/core.mjs";
-import { runFireconnect, withTempHome } from "../helpers.mjs";
+import { hermesConfigPath, hermesHomePath, readHermesConfigIfExists } from "../../lib/harnesses/hermes/core.mjs";
+import { isolatedProfileEnv, runFireconnect, withTempHome } from "../helpers.mjs";
+
+/**
+ * The config the spawned CLI writes: on Windows Hermes lives under
+ * `%LOCALAPPDATA%`, which runFireconnect points into `home`, not this
+ * process's (the real profile's).
+ */
+const hermesConfigIn = (home) => hermesConfigPath(home, path.join(hermesHomePath(home, { ...process.env, ...isolatedProfileEnv(home) }), "config.yaml"));
 
 // Two accounts the mock gateway serves different catalogs to: the "Pro" key
 // runs under a plan limited to `auto`, the "Enterprise" key gets v2's list.
@@ -52,7 +59,7 @@ const LISTS = {
   hermes: {
     dir: ".hermes",
     // Hermes lists the auto mix as `nexus-auto`.
-    read: async (home) => Object.keys((await readHermesConfigIfExists(hermesConfigPath(home)))
+    read: async (home) => Object.keys((await readHermesConfigIfExists(hermesConfigIn(home)))
       .config.providers.fireworks.models).map((id) => (id === "nexus-auto" ? "auto" : id)),
   },
 };

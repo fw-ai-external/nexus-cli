@@ -21,7 +21,16 @@ import {
   removeHermesSavedProviderKeys,
 } from "../../../lib/harnesses/hermes/core.mjs";
 import hermesAdapter from "../../../lib/harnesses/hermes/index.mjs";
-import { runFireconnect, withTempHome } from "../../helpers.mjs";
+import { IS_WINDOWS, itIfSymlinks, runFireconnect, withIsolatedProfileEnv, withTempHome as withBareTempHome } from "../../helpers.mjs";
+
+/**
+ * A temp home with the profile env (LOCALAPPDATA and friends) pointed into it:
+ * on Windows Hermes lives in `%LOCALAPPDATA%\hermes`, not under `home`, so
+ * in-process calls would otherwise read and write the real profile.
+ */
+function withTempHome(prefix, fn) {
+  return withBareTempHome(prefix, (home) => withIsolatedProfileEnv(home, () => fn(home)));
+}
 
 const KEY = "fw_test_key_12345";
 const TELEMETRY = { "X-Title": "Hermes Agent", "HTTP-Referer": "nexus/v0.11.1" };
@@ -125,14 +134,14 @@ describe("Hermes Agent core", () => {
       const plugin = pluginPaths(paths.configPath);
       assert.match(await readFile(plugin.init, "utf8"), /NEXUS_AUTO_ID = "nexus-auto"/);
       assert.match(await readFile(plugin.manifest, "utf8"), /^kind: model-provider$/m);
-      assert.equal((await stat(plugin.init)).mode & 0o777, 0o600);
+      if (!IS_WINDOWS) assert.equal((await stat(plugin.init)).mode & 0o777, 0o600); // no POSIX modes on Windows
 
       const env = await readFile(paths.envPath, "utf8");
       assert.match(env, /^OPENROUTER_API_KEY=sk-or$/m);
       assert.match(env, new RegExp(`^FIREWORKS_API_KEY=${KEY}$`, "m"));
       const backupPath = hermesBackupPath(paths.dataDir, paths.configPath);
-      assert.equal((await stat(backupPath)).mode & 0o777, 0o600);
-      assert.equal((await stat(paths.envPath)).mode & 0o777, 0o600);
+      if (!IS_WINDOWS) assert.equal((await stat(backupPath)).mode & 0o777, 0o600); // no POSIX modes on Windows
+      if (!IS_WINDOWS) assert.equal((await stat(paths.envPath)).mode & 0o777, 0o600); // no POSIX modes on Windows
 
       // Hermes's import leaves a bytecode cache beside the plugin.
       await mkdir(path.join(plugin.dir, "__pycache__"));
@@ -141,7 +150,7 @@ describe("Hermes Agent core", () => {
       assert.equal(await disableHermesFireworks(paths), "restored");
       assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
       assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
-      assert.equal((await stat(paths.configPath)).mode & 0o777, 0o644);
+      if (!IS_WINDOWS) assert.equal((await stat(paths.configPath)).mode & 0o777, 0o644); // no POSIX modes on Windows
       assert.equal(await exists(plugin.dir), false);
       assert.equal(await exists(path.join(path.dirname(paths.configPath), "plugins")), false);
       assert.equal(await exists(backupPath), false);
@@ -218,7 +227,7 @@ describe("Hermes Agent core", () => {
     });
   });
 
-  it("on refuses to write the backup through a symlinked data directory", async () => {
+  itIfSymlinks("on refuses to write the backup through a symlinked data directory", async () => {
     await withTempHome("hermes-symlinked-data-", async (home) => {
       const paths = await seed(home);
       const target = path.join(home, "elsewhere");
@@ -343,7 +352,7 @@ describe("Hermes Agent core", () => {
     await withTempHome("hermes-fresh-", async (home) => {
       const paths = pathsIn(home);
       await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
-      assert.equal((await stat(paths.configPath)).mode & 0o777, 0o600);
+      if (!IS_WINDOWS) assert.equal((await stat(paths.configPath)).mode & 0o777, 0o600); // no POSIX modes on Windows
       assert.equal(await disableHermesFireworks(paths), "restored");
       assert.equal(await exists(paths.configPath), false);
       assert.equal(await exists(paths.envPath), false);

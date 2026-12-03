@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { itIfPosix } from "../platform.mjs";
 
 import { writeFileAtomic } from "../../lib/io/atomic-write.mjs";
 
@@ -28,7 +29,8 @@ test("replaces existing file", async () => {
   assert.equal(await readFile(target, "utf8"), "new");
 });
 
-test("applies mode", async () => {
+// POSIX permission bits: Windows reports every writable file as 0o666.
+itIfPosix("applies mode", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
   const target = path.join(dir, "secret");
   await writeFileAtomic(target, "s3cret", { mode: 0o600 });
@@ -36,7 +38,7 @@ test("applies mode", async () => {
   assert.equal(mode & 0o777, 0o600);
 });
 
-test("preserves an existing target's mode when mode is omitted", async () => {
+itIfPosix("preserves an existing target's mode when mode is omitted", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
   const target = path.join(dir, "secret");
   await writeFile(target, "old", { mode: 0o600 });

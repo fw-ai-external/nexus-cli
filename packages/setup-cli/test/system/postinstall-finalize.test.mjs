@@ -10,11 +10,13 @@ import {
 
 describe("postinstall finalize bootstrap", () => {
   it("derives HOME only from the durable curl-installer layout", () => {
+    // The lib resolves its input, so expectations are resolved too
+    // (`C:\home\alice` on Windows, unchanged on POSIX).
     assert.deepEqual(
       durableInstallContext("/home/alice/.nexus/cli/packages/setup-cli"),
       {
-        home: "/home/alice",
-        installDir: "/home/alice/.nexus/cli",
+        home: path.resolve("/home/alice"),
+        installDir: path.resolve("/home/alice/.nexus/cli"),
       },
     );
     assert.equal(
@@ -36,8 +38,8 @@ describe("postinstall finalize bootstrap", () => {
       finalize: async (...args) => calls.push(args),
     }), true);
     assert.deepEqual(calls, [[
-      "/home/alice",
-      "/home/alice/.nexus/cli",
+      path.resolve("/home/alice"),
+      path.resolve("/home/alice/.nexus/cli"),
     ]]);
   });
 

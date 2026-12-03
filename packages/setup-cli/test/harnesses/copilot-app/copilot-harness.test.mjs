@@ -115,7 +115,8 @@ describe("copilot-app core", () => {
       copilotDataDbPath({ home }),
       path.join(home, ".copilot", "data.db"),
     );
-    assert.equal(copilotDataDbPath({ home, dbPath: "/custom/db.sqlite" }), "/custom/db.sqlite");
+    // Explicit paths come back resolved (`C:\custom\db.sqlite` on Windows).
+    assert.equal(copilotDataDbPath({ home, dbPath: "/custom/db.sqlite" }), path.resolve("/custom/db.sqlite"));
   });
 
   it("uses ~/.copilot on every platform and honors COPILOT_HOME", () => {
@@ -134,7 +135,7 @@ describe("copilot-app core", () => {
     const previousHome = process.env.COPILOT_HOME;
     process.env.COPILOT_HOME = "/tmp/relocated-copilot";
     try {
-      assert.equal(copilotDataDbPath({ home }), path.join("/tmp/relocated-copilot", "data.db"));
+      assert.equal(copilotDataDbPath({ home }), path.resolve("/tmp/relocated-copilot", "data.db"));
     } finally {
       if (previousHome === undefined) delete process.env.COPILOT_HOME;
       else process.env.COPILOT_HOME = previousHome;
@@ -440,7 +441,7 @@ describe("copilot-app CLI config (providers.json)", () => {
     const previous = process.env.COPILOT_HOME;
     process.env.COPILOT_HOME = "/tmp/relocated";
     try {
-      assert.equal(copilotProvidersPath({ home }), path.join("/tmp/relocated", "providers.json"));
+      assert.equal(copilotProvidersPath({ home }), path.resolve("/tmp/relocated", "providers.json"));
     } finally {
       if (previous === undefined) delete process.env.COPILOT_HOME;
       else process.env.COPILOT_HOME = previous;

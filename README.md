@@ -286,7 +286,8 @@ GPT turns are paid by, in order:
 
 With neither, GPT models fail but `auto` keeps working on open models. The `/model` picker
 lists stock Codex's GPT models first (read with `codex debug models`, so new ones appear as
-Codex offers them), then the Fireworks catalog. A re-run keeps the model you're on.
+Codex offers them; `NEXUS_CODEX_MODEL_PROBE=0` skips that and keeps the last list), then the
+Fireworks catalog. A re-run keeps the model you're on.
 
 **Notes that matter:**
 

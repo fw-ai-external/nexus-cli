@@ -15,7 +15,7 @@ import {
 } from "../../lib/harness/detect.mjs";
 import { HARNESSES } from "../../lib/harness/id.mjs";
 import { detectVscodeInstall } from "../../lib/harnesses/vscode/install.mjs";
-import { withTempHome } from "../helpers.mjs";
+import { itIfPosix, slashes, withTempHome } from "../helpers.mjs";
 
 const ALL = HARNESSES;
 
@@ -53,7 +53,8 @@ async function fakeDir(dir) {
 const detected = (home, options) => new Set(detectInstalledHarnesses(home, options));
 
 describe("findCommand", () => {
-  it("finds an executable on PATH and skips non-executables", async () => {
+  // POSIX host only: a `:`-separated PATH can't hold a drive-letter dir, and Windows has no execute bit (X_OK).
+  itIfPosix("finds an executable on PATH and skips non-executables", async () => {
     await withTempHome("detect-cmd-", async (home) => {
       const bin = path.join(home, "bin");
       await fakeFile(path.join(bin, "pi"));
@@ -443,7 +444,8 @@ describe("commands off PATH", () => {
     });
   });
 
-  it("unix: a non-executable file in a fallback dir doesn't count", async () => {
+  // POSIX host only: Windows has no execute bit, so X_OK passes for any file.
+  itIfPosix("unix: a non-executable file in a fallback dir doesn't count", async () => {
     await withTempHome("detect-fallback-noexec-", async (home) => {
       const { options } = sandbox(home, "linux");
       await fakeFile(path.join(home, ".bun", "bin", "pi"), { executable: false });
@@ -466,7 +468,8 @@ describe("commands off PATH", () => {
   it("lists the fallback dirs under `root` so specs never see the host's", () => {
     const dirs = commandFallbackDirs("/home/test", { platform: "linux", env: {}, root: "/sandbox" });
     for (const dir of dirs) {
-      assert.ok(dir.startsWith("/home/test") || dir.startsWith("/sandbox"), dir);
+      // On a Windows host `path.join` gives backslashed paths.
+      assert.ok(slashes(dir).startsWith("/home/test") || slashes(dir).startsWith("/sandbox"), dir);
     }
   });
 

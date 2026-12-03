@@ -16,6 +16,14 @@ import {
 } from "../../lib/system/upgrade.mjs";
 import { runUpgradeFinalize } from "../../lib/system/upgrade-finalize.mjs";
 
+// On Windows the upgrader spawns git by its absolute PATH location
+// (safeCommand) and npm as `node.exe …\npm-cli.js` (npmCommand).
+function isGit(file) {
+  return /(^|[\\/])git(\.exe)?$/i.test(file);
+}
+const NPM_INSTALL = /npm(\.cmd|-cli\.js)? install/;
+const NPM_INSTALL_DEPS = /npm(\.cmd|-cli\.js)? install --omit=dev/;
+
 function managedClaudeEvidence() {
   return {
     settings: {
@@ -454,7 +462,7 @@ describe("upgrade fetch, compare, and reset ordering", () => {
     await runUpgradeCommand(upgradeDependencies({
       infoFn: (message) => output.push(message),
       execFile: (file, args) => {
-        if (file === "git") {
+        if (isGit(file)) {
           const command = args.slice(2);
           events.push(command.join(" "));
           if (command[0] === "rev-parse" && command[1] === "HEAD") {
@@ -472,7 +480,7 @@ describe("upgrade fetch, compare, and reset ordering", () => {
     }));
 
     assert.ok(
-      events.some((event) => /npm(\.cmd)? install --omit=dev/.test(event)),
+      events.some((event) => NPM_INSTALL_DEPS.test(event)),
       `expected npm install, got: ${events.join(" | ")}`,
     );
     assert.ok(output.includes("Installing dependencies..."), `expected the install step, got: ${output.join(" | ")}`);
@@ -502,7 +510,7 @@ describe("upgrade fetch, compare, and reset ordering", () => {
     const events = [];
     await runUpgradeCommand(upgradeDependencies({
       execFile: (file, args) => {
-        if (file === "git") {
+        if (isGit(file)) {
           const command = args.slice(2);
           events.push(command.join(" "));
           if (command[0] === "rev-parse" && command[1] === "HEAD") {
@@ -526,7 +534,7 @@ describe("upgrade fetch, compare, and reset ordering", () => {
     assert.ok(events.includes("reset --hard new"));
     assert.ok(events.includes("diff --quiet old new -- packages/setup-cli/package-lock.json"));
     assert.ok(
-      events.some((event) => /npm(\.cmd)? install --omit=dev/.test(event)),
+      events.some((event) => NPM_INSTALL_DEPS.test(event)),
       `expected npm install, got: ${events.join(" | ")}`,
     );
   });
@@ -605,7 +613,7 @@ describe("tarball update (no .git install)", () => {
       assert.equal(existsSync(`${installDir}.download`), false, "staging directory is removed");
       assert.equal(existsSync(`${installDir}.previous`), false, "the previous install is removed once the new one is in");
       assert.ok(
-        events.some((event) => /npm(\.cmd)? install --omit=dev/.test(event)),
+        events.some((event) => NPM_INSTALL_DEPS.test(event)),
         `expected npm install, got: ${events.join(" | ")}`,
       );
       assert.equal(events.at(-1), "finalize");
@@ -644,7 +652,7 @@ describe("tarball update (no .git install)", () => {
       }));
 
       assert.equal(
-        events.some((event) => /npm(\.cmd)? install/.test(event)),
+        events.some((event) => NPM_INSTALL.test(event)),
         false,
         `unexpected npm install: ${events.join(" | ")}`,
       );
@@ -975,7 +983,7 @@ describe("upgrade finalize process", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].file, process.execPath);
     assert.deepEqual(calls[0].args, [
-      `${installDir}/packages/setup-cli/bin/nexus.mjs`,
+      path.join(installDir, "packages/setup-cli/bin/nexus.mjs"),
       "finalize-install",
     ]);
     assert.equal(calls[0].options.env.HOME, home);

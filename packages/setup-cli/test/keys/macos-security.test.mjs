@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import { MAC_SECRET_UNREAD, MacKeychainAccessError, deleteMacSecret, readMacSecret, runSecurity, securityQuote, writeMacSecret } from "../../lib/keys/macos-security.mjs";
 import { buildLaunchAgentPlist, stableNodeExec } from "../../lib/harnesses/claude-desktop/platform.mjs";
@@ -193,7 +194,7 @@ it("keeps getSecret's return shape and reports its access error through Firework
 it("login --with-token replaces an unmarked macOS item without a native read", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "nexus-login-overwrite-"));
   const loader = new URL("./fixtures/fake-cross-keychain.mjs", import.meta.url).href;
-  const cli = new URL("../../bin/nexus.mjs", import.meta.url).pathname;
+  const cli = fileURLToPath(new URL("../../bin/nexus.mjs", import.meta.url));
   const log = path.join(home, "calls.log");
   try {
     await writeFile(path.join(home, "fake-keychain.json"), JSON.stringify({ "FireworksAI/fireworks-api-key": "old-dummy-key" }));

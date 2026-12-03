@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { PI_AZURE_PROVIDER, piSettingsPath, piModelsPath } from "../../../lib/harnesses/pi/core.mjs";
 import { lookupAzureFoundryModelLimits } from "../../../lib/fireworks/azure-core.mjs";
-import { harnessTestArgs, isolatedChildHome, seedOnCommandCatalog, splitAzureKeyArgs } from "../../helpers.mjs";
+import { IS_WINDOWS, harnessTestArgs, isolatedChildHome, seedOnCommandCatalog, splitAzureKeyArgs } from "../../helpers.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 
 const CLI = path.join(import.meta.dirname, "..", "..", "..", "bin", "nexus.mjs");
@@ -109,7 +109,8 @@ describe("pi azure harness", () => {
       // A literal key is stored in models.json, so it must be owner-only (0600):
       // no group/other access bits.
       const st = await stat(piModelsPath(home));
-      assert.equal(st.mode & 0o077, 0o000, "models.json should be owner-only (0600) with a literal key");
+      // Windows has no POSIX modes (files always read back 0o666).
+      if (!IS_WINDOWS) assert.equal(st.mode & 0o077, 0o000, "models.json should be owner-only (0600) with a literal key");
     });
   });
 

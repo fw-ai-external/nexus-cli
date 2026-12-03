@@ -178,7 +178,8 @@ describe("credential entry via login --api-key", () => {
     }
   });
 
-  it("refuses to bake a saved key the gateway rejects (claude-desktop)", async () => {
+  // `claude-desktop` refuses up front on Windows ("requires macOS or Linux"), before validating the key.
+  it("refuses to bake a saved key the gateway rejects (claude-desktop)", { skip: process.platform === "win32" && "Claude Desktop support is macOS/Linux only" }, async () => {
     const { server, url } = await startMockGateway();
     try {
       await withTempHome("on-validate-desktop-reject-", async (home) => {

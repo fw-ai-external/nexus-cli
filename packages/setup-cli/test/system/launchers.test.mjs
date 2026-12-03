@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import { migrateLegacyLaunchers, ownedLaunchers } from "../../lib/system/launchers.mjs";
-import { withTempHome } from "../helpers.mjs";
+import { itIfSymlinks, withTempHome } from "../helpers.mjs";
 
 async function writeBin(home, name, content) {
   const bin = path.join(home, ".local/bin");
@@ -70,7 +70,8 @@ describe("migrateLegacyLaunchers", () => {
     });
   });
 
-  it("never writes through a symlinked nexus that isn't ours", async () => {
+  // Planting the symlink needs a Windows privilege (Developer Mode/elevation).
+  itIfSymlinks("never writes through a symlinked nexus that isn't ours", async () => {
     await withTempHome("launchers-foreign-link-", async (home) => {
       await installNexus(home);
       const other = path.join(home, "other-tool");

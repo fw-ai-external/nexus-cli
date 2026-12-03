@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { spawnSync } from "node:child_process";
 import { it } from "node:test";
 import { harnessCommandEnv, resetHarnessCommandPathForTests, resolveHarnessCommand, resolveHarnessCommandAsync } from "../../lib/harness/detect.mjs";
@@ -36,6 +37,52 @@ it("skips Windows shell shims and keeps searching for native executables", async
     assert.equal(resolveHarnessCommand("example-harness", home, options), "");
     await writeFile(path.join(fallback, "example-harness.EXE"), "");
     assert.equal(resolveHarnessCommand("example-harness", home, options), path.join(fallback, "example-harness.EXE"));
+  });
+});
+
+it("never resolves a Windows command from a relative PATH entry or APPDATA", async () => {
+  await withTempHome("resolve-windows-relative-", async (home) => {
+    // A planted program in a directory named relatively to the current
+    // directory must not be picked, since callers run it. The test runs from
+    // `home` so the entry is relative even when the checkout and the temp
+    // directory sit on different drives.
+    const planted = path.join(home, "planted");
+    await mkdir(planted);
+    await writeFile(path.join(planted, "example-harness.EXE"), "", { mode: 0o755 });
+    await mkdir(path.join(planted, "npm"));
+    await writeFile(path.join(planted, "npm", "example-harness.EXE"), "", { mode: 0o755 });
+    const cwd = process.cwd();
+    process.chdir(home);
+    try {
+      const env = { PATH: "planted", PATHEXT: ".EXE", APPDATA: "planted", NEXUS_TEST: "1" };
+      assert.equal(resolveHarnessCommand("example-harness", home, { env, platform: "win32", root: home }), "");
+      // Other platforms keep their usual PATH search.
+      await writeFile(path.join(planted, "example-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      assert.equal(
+        resolveHarnessCommand("example-harness", home, { env, platform: "linux", root: home }),
+        // The match resolves against the current directory, which macOS reports
+        // through its /private alias.
+        path.join(await realpath(planted), "example-harness"),
+      );
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+});
+
+// Only a real Windows path is a drive-letter PATH entry, so this needs Windows.
+it("resolves a Windows command from an absolute PATH entry, quoted or not", {
+  skip: process.platform !== "win32" && "needs drive-letter paths",
+}, async () => {
+  await withTempHome("resolve-windows-absolute-", async (home) => {
+    const dir = path.join(home, "tools dir");
+    await mkdir(dir);
+    // The match is spelled with PATHEXT's extension, as Windows looks it up.
+    await writeFile(path.join(dir, "example-harness.EXE"), "");
+    for (const entry of [dir, `"${dir}"`]) {
+      const env = { PATH: `${entry};C:\\nonexistent`, PATHEXT: ".EXE", NEXUS_TEST: "1" };
+      assert.equal(resolveHarnessCommand("example-harness", home, { env, platform: "win32" }), path.join(dir, "example-harness.EXE"), entry);
+    }
   });
 });
 

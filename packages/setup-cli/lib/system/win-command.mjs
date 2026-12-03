@@ -28,7 +28,11 @@ function envValue(env, name) {
   return key === undefined ? undefined : env[key];
 }
 
-function windowsPathEntries(env) {
+/**
+ * PATH's entries as Windows reads them: trimmed, unquoted, `%VAR%` expanded.
+ * @param {NodeJS.ProcessEnv} env
+ */
+export function windowsPathEntries(env) {
   return String(envValue(env, "PATH") ?? "").split(";")
     .map((dir) => dir.trim()
       .replace(/^"(.*)"$/, "$1")
@@ -36,7 +40,13 @@ function windowsPathEntries(env) {
     .filter(Boolean);
 }
 
-function isAbsoluteWindowsPath(dir) {
+/**
+ * Whether a Windows PATH entry names a fixed directory: a drive-letter or UNC
+ * path. A relative entry (`.`, `bin`) or a root-relative one (`\tools`)
+ * resolves against whatever directory or drive Nexus runs from.
+ * @param {string} dir
+ */
+export function isAbsoluteWindowsPath(dir) {
   return /^(?:[a-z]:\\|\\\\)/i.test(dir.replace(/\//g, "\\"));
 }
 

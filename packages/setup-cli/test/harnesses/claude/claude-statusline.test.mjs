@@ -1797,4 +1797,252 @@ describe("claude status line credit visibility", () => {
       assert.doesNotMatch(stripAnsi(await renderClaudeStatusLine({ model: { id: "auto" } }, { home, env: headerEnv })), /credits used up/);
     });
   });
+
+  it("auto-blinds status line when server masks transcript model to auto or nexus/auto without needing local blind state", async () => {
+    await withTempHome("statusline-server-masked-blind", async (home) => {
+      const maskedTranscript = path.join(home, "masked.jsonl");
+      await writeFile(maskedTranscript, [
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-01-01T00:00:00.500Z",
+          thinkingDurationMs: 500,
+          message: {
+            id: "msg_blind_1",
+            model: "auto",
+            content: [{ type: "thinking", thinking: "plan" }],
+            usage: { input_tokens: 10, output_tokens: 0 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-01-01T00:00:02.500Z",
+          message: {
+            id: "msg_blind_1",
+            model: "auto",
+            content: [{ type: "text", text: "done" }],
+            usage: { input_tokens: 10, output_tokens: 1_000 },
+          },
+        }),
+      ].join("\n"));
+
+      const blindLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: maskedTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(blindLine, "Nexus (blind)");
+      assert.doesNotMatch(blindLine, /\$|TPS|━|cost/);
+
+      // `nexus/auto` server mask also blinds cleanly.
+      const nexusAutoTranscript = path.join(home, "nexus-auto.jsonl");
+      await writeFile(nexusAutoTranscript, assistantLine({
+        id: "msg_blind_nexus_auto",
+        model: "nexus/auto",
+        input: 100,
+        output: 50,
+      }));
+      const nexusAutoLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: nexusAutoTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(nexusAutoLine, "Nexus (blind)");
+
+      // First masked response with zero tokens still renders blind.
+      const zeroTokenMasked = path.join(home, "zero-token-masked.jsonl");
+      await writeFile(zeroTokenMasked, JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-01-01T00:00:00.500Z",
+        message: {
+          id: "msg_blind_zero",
+          model: "auto",
+          content: [{ type: "text", text: "" }],
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      }));
+      const zeroTokenLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: zeroTokenMasked,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(zeroTokenLine, "Nexus (blind)");
+
+      // Credit-standing warnings stay visible alongside Nexus (blind).
+      const KEY = "fw_blind_credit_key_00000000000000";
+      writeCreditStandingCache(home, {
+        fetchedAt: Date.now(),
+        keyFingerprint: creditKeyFingerprint(KEY),
+        status: "ok",
+        monthlyUsedPercent: 100,
+        sessionUsedPercent: 0,
+        overageStatus: "OVERAGE_STATUS_ACTIVE",
+        suspendState: "CREDIT_DEPLETED",
+        ownsWallet: true,
+      });
+      const blindWithCredit = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: maskedTranscript,
+      }, {
+        home,
+        env: {
+          ...CLEAN_ENV,
+          NEXUS_TEST: "1",
+          ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${KEY}`,
+        },
+      }));
+      assert.match(blindWithCredit, /Nexus \(blind\)/);
+      assert.match(blindWithCredit, /credits used up/);
+      assert.doesNotMatch(blindWithCredit, /\$|TPS|━|cost/);
+
+      // Retired `auto-instant` and unmasked concrete served models do NOT falsely blind.
+      const retiredTranscript = path.join(home, "auto-instant.jsonl");
+      await writeFile(retiredTranscript, assistantLine({
+        id: "msg_retired_1",
+        model: "auto-instant",
+        input: 1000,
+        output: 500,
+      }));
+      const retiredLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: retiredTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.doesNotMatch(retiredLine, /Nexus \(blind\)/);
+
+      const unmaskedTranscript = path.join(home, "unmasked.jsonl");
+      await writeFile(unmaskedTranscript, assistantLine({
+        id: "msg_open_1",
+        model: "accounts/fireworks/models/glm-5p2",
+        input: 1000,
+        output: 500,
+      }));
+      const normalLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: unmaskedTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.doesNotMatch(normalLine, /Nexus \(blind\)/);
+      assert.match(normalLine, /GLM 5\.2|glm-5p2/i);
+
+      // `firerouter` server mask also blinds cleanly.
+      const firerouterTranscript = path.join(home, "firerouter-masked.jsonl");
+      await writeFile(firerouterTranscript, assistantLine({
+        id: "msg_blind_fr",
+        model: "firerouter",
+        input: 100,
+        output: 50,
+      }));
+      const firerouterLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: firerouterTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(firerouterLine, "Nexus (blind)");
+
+      // Mixed concrete -> masked session stays blind while waiting on a new user prompt.
+      const mixedThenPrompt = path.join(home, "mixed-then-prompt.jsonl");
+      await writeFile(mixedThenPrompt, [
+        assistantLine({ id: "msg_old_concrete", model: "accounts/fireworks/models/glm-5p2", input: 100, output: 50 }),
+        assistantLine({ id: "msg_now_masked", model: "auto", input: 100, output: 50 }),
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-01-01T00:01:00.000Z",
+          message: { role: "user", content: "next turn" },
+        }),
+      ].join("\n"));
+      const mixedPromptLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: mixedThenPrompt,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(mixedPromptLine, "Nexus (blind)");
+      assert.doesNotMatch(mixedPromptLine, /GLM|glm|\$|TPS|━/);
+
+      // A trailing zero-usage concrete response unblinds on the next user prompt
+      // (does not fall back to the earlier billed `auto` row).
+      const unblindedAfterZero = path.join(home, "unblinded-after-zero.jsonl");
+      await writeFile(unblindedAfterZero, [
+        assistantLine({ id: "msg_old_glm", model: "accounts/fireworks/models/glm-5p2", input: 100, output: 50 }),
+        assistantLine({ id: "msg_mid_auto", model: "auto", input: 100, output: 50 }),
+        assistantLine({ id: "msg_zero_concrete", model: "accounts/fireworks/models/glm-5p2", input: 0, output: 0 }),
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-01-01T00:02:00.000Z",
+          message: { role: "user", content: "next turn" },
+        }),
+      ].join("\n"));
+      const unblindedZeroLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: unblindedAfterZero,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.doesNotMatch(unblindedZeroLine, /Nexus \(blind\)/);
+      assert.match(unblindedZeroLine, /GLM 5\.2|glm-5p2/i);
+
+      // A zero-usage masked response followed by a user prompt stays blind.
+      const zeroAutoThenPrompt = path.join(home, "zero-auto-then-prompt.jsonl");
+      await writeFile(zeroAutoThenPrompt, [
+        assistantLine({ id: "msg_zero_auto_only", model: "auto", input: 0, output: 0 }),
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-01-01T00:02:00.000Z",
+          message: { role: "user", content: "next turn" },
+        }),
+      ].join("\n"));
+      const zeroAutoPromptLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: zeroAutoThenPrompt,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(zeroAutoPromptLine, "Nexus (blind)");
+
+      // Masked `auto` history followed by a zero-usage assistant record with no `model`
+      // falls back to `usage.models.every(isMaskedResponseModel)` and stays blind.
+      const modelLessTailTranscript = path.join(home, "model-less-tail.jsonl");
+      await writeFile(modelLessTailTranscript, [
+        assistantLine({ id: "msg_masked_before_modelless", model: "auto", input: 100, output: 50 }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-01-01T00:03:00.000Z",
+          message: {
+            id: "msg_no_model_zero",
+            content: [{ type: "text", text: "" }],
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        }),
+      ].join("\n"));
+      const modelLessTailLine = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: modelLessTailTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1" } }));
+      assert.equal(modelLessTailLine, "Nexus (blind)");
+      assert.doesNotMatch(modelLessTailLine, /\$|TPS|━|cost/);
+    });
+  });
+
+  it("forces Nexus (blind) via NEXUS_BLIND=1 even when server returns unmasked models or before first turn", async () => {
+    await withTempHome("statusline-env-blind", async (home) => {
+      const unmaskedTranscript = path.join(home, "unmasked.jsonl");
+      await writeFile(unmaskedTranscript, assistantLine({
+        id: "msg_open_env",
+        model: "claude-opus-5",
+        input: 1_000,
+        output: 500,
+      }));
+
+      for (const value of ["1", "true", "YES"]) {
+        const line = stripAnsi(await renderClaudeStatusLine({
+          model: { id: "auto[1m]" },
+          transcript_path: unmaskedTranscript,
+        }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1", NEXUS_BLIND: value } }));
+        assert.equal(line, "Nexus (blind)");
+        assert.doesNotMatch(line, /Opus|\$|TPS|━|cost/i);
+      }
+
+      // Works before any transcript exists (turn 0).
+      const preTurn = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "claude-opus-5" },
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1", NEXUS_BLIND: "1" } }));
+      assert.equal(preTurn, "Nexus (blind)");
+
+      // Unset / 0 keeps normal unmasked rendering.
+      const normal = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "auto[1m]" },
+        transcript_path: unmaskedTranscript,
+      }, { home, env: { ...CLEAN_ENV, NEXUS_TEST: "1", NEXUS_BLIND: "0" } }));
+      assert.doesNotMatch(normal, /Nexus \(blind\)/);
+      assert.match(normal, /Opus/i);
+    });
+  });
 });

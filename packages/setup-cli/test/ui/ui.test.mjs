@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { importSpecifier } from "../platform.mjs";
 
 import { loadBannerArt, printBanner } from "../../lib/ui/index.mjs";
 import { stripBannerMarkup } from "../../lib/ui/banner-render.mjs";
@@ -224,7 +225,7 @@ describe("color guide", () => {
 
   it("downsamples the shared palette on Terminal.app", () => {
     const palette = path.join(__dirname, "../../lib/ui/palette.mjs");
-    const script = `const { ANSI, DATA, METER } = await import(${JSON.stringify(palette)});
+    const script = `const { ANSI, DATA, METER } = await import(${JSON.stringify(importSpecifier(palette))});
       console.log(JSON.stringify([ANSI.primary, ANSI.accent, ...Object.values(DATA), ...METER.modelPalette]));`;
     const read = (env) => {
       // Same `undefined`-deletes convention as runBannerScript, so an

@@ -5,10 +5,13 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
+import { connect } from "node:net";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { after, before, beforeEach, describe, it } from "node:test";
+import { after, before, beforeEach, describe, it, mock } from "node:test";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 
 import {
@@ -31,10 +34,16 @@ import {
   resetKeysUrlNoteForTests,
 } from "../../lib/auth/web-authorize.mjs";
 import { waitForCallback } from "../../lib/auth/browser-auth.mjs";
+import { runBrowserFlow } from "../../lib/auth/login/flows.mjs";
+import { resolveFireworksApiKeyValue } from "../../lib/keys/api-key.mjs";
+import { detectSecretBackend, resetSecretStoreForTests } from "../../lib/keys/secret-store.mjs";
 import { loopbackHostHeaders } from "../../lib/system/loopback.mjs";
 import { pbDecode, pbStringAt } from "../../lib/auth/grpc-web.mjs";
 import { BROWSER_SSO_UNSUPPORTED_HINT, apiKeyFingerprint, parseKeyExpireTime, planCliKeyAction, settleCliKey } from "../../lib/keys/mint-api-key.mjs";
-import { withTempHome } from "../helpers.mjs";
+import { TEST_SECRET_STORE_ENV, withTempHome, withTempHomeEnv } from "../helpers.mjs";
+
+/** Windows has no SIGTERM: `child.kill("SIGTERM")` terminates the process outright, so no handler runs. */
+const NO_SIGTERM = process.platform === "win32" && "Windows cannot deliver SIGTERM to a handler";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(__dirname, "../../bin/nexus.mjs");
@@ -455,6 +464,222 @@ describe("web-app sign-in (redeem → key)", () => {
     assert.deepEqual(refused, [403, 403, 403, 403], "refused, and the sign-in kept waiting");
     assert.equal(result.ok, true, result.failure);
     assert.deepEqual(tokenCalls.map((call) => call.code), ["my-code"], "the other browser's code is never redeemed");
+  });
+
+  it("does not redeem or store a valid callback completed after timeout", { timeout: 8000 }, async (t) => {
+    const port = await freePort();
+    let socket;
+    let activeCredential = "example-original";
+    const result = await signInViaWebApp({
+      baseUrl: web.url, port, host: "example-host", keyName: "example-key",
+      // Room for the browser and the half-sent callback to be in place before
+      // the wait ends, even on a stalled runner.
+      timeoutMs: 1500,
+      // The test's own browser opener, whether or not this shell is remote.
+      openBrowser: true,
+      open: async (page) => {
+        // The owner-bound page sends this browser on to the authorize URL and
+        // sets the cookie the callback needs; without it the callback would be
+        // refused (403) before it could start a completion.
+        const { code, state, redirectUri } = approve(await browse(page));
+        const callback = new URL(redirectUri);
+        const cookie = cookieJar.get(callback.origin) ?? "";
+        socket = connect(port, "127.0.0.1");
+        socket.on("error", () => {});
+        t.after(() => socket.destroy());
+        await once(socket, "connect");
+        await new Promise((resolve) => socket.write(`GET ${callback.pathname}?code=${code}&state=${state} HTTP/1.1\r\nHost: localhost:${port}\r\nCookie: ${cookie}\r\n`, resolve));
+        return true;
+      },
+      finish: async () => { activeCredential = "example-replacement"; return { ok: true }; },
+    });
+    assert.ok(socket, "the half-sent callback was in place before the wait ended");
+    assert.equal(result.error, "timeout");
+    let response = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => { response += chunk; });
+    const closed = once(socket, "end");
+    socket.write("Connection: close\r\n\r\n");
+    await closed;
+    // Allow any erroneously started asynchronous exchange to finish as well.
+    await delay(100);
+    assert.deepEqual(tokenCalls, []);
+    assert.equal(activeCredential, "example-original");
+    assert.match(response, /^HTTP\/1.1 410/);
+  });
+
+  it("a second browser's page load that completes after the browser deadline, while the key is still being stored, undoes the store", { timeout: 8000 }, async (t) => {
+    const port = await freePort();
+    let second;
+    let landed;
+    const secondLanded = new Promise((resolve) => { landed = resolve; });
+    let contestedAtEnd;
+    let secondResponse = "";
+    const result = await signInViaWebApp({
+      baseUrl: web.url, port, host: "example-host", keyName: "example-key",
+      timeoutMs: 5000,
+      // The browser is told it took too long while the store is still running.
+      completeTimeoutMs: 300,
+      openBrowser: true,
+      // Once the wait has ended, the other browser's half-sent page load
+      // finishes on its socket from before.
+      onStatus: (line) => {
+        if (!/Still finishing/.test(line)) return;
+        second.setEncoding("utf8");
+        second.on("data", (chunk) => { secondResponse += chunk; });
+        second.once("end", landed);
+        second.write("Connection: close\r\n\r\n");
+      },
+      open: async (page) => {
+        const { code, state, redirectUri } = approve(await browse(page));
+        const callback = new URL(redirectUri);
+        const cookie = cookieJar.get(callback.origin) ?? "";
+        second = connect(port, "127.0.0.1");
+        second.on("error", () => {});
+        t.after(() => second.destroy());
+        await once(second, "connect");
+        await new Promise((resolve) => second.write(`GET ${new URL(page).pathname} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`, resolve));
+        await delay(20);
+        fetch(`${callback.origin}${callback.pathname}?code=${code}&state=${state}`, { headers: { cookie }, redirect: "manual" }).catch(() => {});
+        return true;
+      },
+      finish: async (_signedIn, { contested }) => {
+        await secondLanded;
+        contestedAtEnd = contested();
+        return { ok: !contestedAtEnd };
+      },
+    });
+    assert.match(secondResponse, /^HTTP\/1.1 410/);
+    assert.equal(contestedAtEnd, true, "the store saw the contest");
+    assert.equal(result.error, "contested");
+  });
+
+  it("through the real sign-in, a second browser's page load that completes after the browser deadline puts the previous key and record back", { timeout: 15_000 }, async (t) => {
+    // HOME is the temp home: the key store only refetches the catalog for it.
+    await withTempHomeEnv("web-login-late-contest", async (home) => {
+      // The real storing step (completeMintedSignIn), run in this process: the
+      // web app, the key check and the catalog refetch are this suite's fakes.
+      // The in-memory secret store is forced here, not inherited: the helpers
+      // only default it, so a shell that asks for the OS keychain would send
+      // this sign-in's keys to the developer's real one. The same goes for
+      // the cache directory: a NEXUS_CACHE_DIR from the shell is only scoped
+      // by home, so the catalog cache would still land in it.
+      const env = {
+        ...TEST_SECRET_STORE_ENV,
+        NEXUS_WEB_AUTH: "on",
+        NEXUS_GATEWAY_URL: web.url,
+        NEXUS_CACHE_DIR: path.join(home, ".nexus-cache"),
+      };
+      const saved = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+      Object.assign(process.env, env);
+      const exitCodeBefore = process.exitCode;
+      resetSecretStoreForTests();
+      mock.method(console, "log", () => {});
+      mock.method(console, "error", () => {});
+      t.after(() => mock.restoreAll());
+      try {
+        // Fails before any key is written if a native backend would be used.
+        assert.equal((await detectSecretBackend(home)).backend, "memory", "this test only runs on the in-memory secret store, never the OS keychain");
+        const signIn = async (webOptions) => {
+          const report = {};
+          const handled = await runBrowserFlow(home, {
+            accountType: "nexus", nextHint: false, report,
+            web: { baseUrl: web.url, port: await freePort(), host: "example-host", openBrowser: true, ...webOptions },
+          });
+          return { handled, report };
+        };
+        const record = async () => JSON.parse(await readFile(path.join(home, ".nexus", "minted-key.json"), "utf8"));
+
+        // A first sign-in: this machine holds key-1.
+        const first = await signIn({
+          open: async (page) => {
+            const { code, state, redirectUri } = approve(await browse(page), "first-code");
+            setImmediate(() => land(`${redirectUri}?code=${code}&state=${state}`, { redirect: "manual" }).catch(() => {}));
+            return true;
+          },
+        });
+        assert.ok(first.report.signedIn, first.report.error?.message);
+        const before = await record();
+        assert.equal(before.keyId, "key-1");
+        assert.equal(await resolveFireworksApiKeyValue({ home }), keyFor(1).key);
+
+        // Signing in to another account is a plain sign-in that replaces it.
+        const port = await freePort();
+        let second;
+        let landed;
+        const secondLanded = new Promise((resolve) => { landed = resolve; });
+        let secondResponse = "";
+        // The new key is being stored (its catalog refetch is held) until the
+        // other browser's request, still half-sent when the browser deadline
+        // ends the wait, has finished and been answered. The refetch comes
+        // after the key and its record are written, so what the hook reads
+        // shows the new key is already saved when the contest arrives.
+        const storeChecks = [];
+        let markSaved;
+        const keySaved = new Promise((resolve) => { markSaved = resolve; });
+        duringStore = async () => {
+          try {
+            storeChecks.push({ record: await record(), key: await resolveFireworksApiKeyValue({ home }) });
+          } catch (error) {
+            storeChecks.push({ error });
+          }
+          markSaved();
+          return secondLanded;
+        };
+        const late = await signIn({
+          port,
+          selectAccount: "example-account-2",
+          timeoutMs: 5000,
+          completeTimeoutMs: 400,
+          onStatus: (line) => {
+            if (!/Still finishing/.test(line)) return;
+            second.setEncoding("utf8");
+            second.on("data", (chunk) => { secondResponse += chunk; });
+            second.once("end", landed);
+            // The request completes only once the new key is saved. If it
+            // never is, the request is never completed and nothing waits for
+            // it: the sign-in ends on its own deadline and the checks below
+            // fail on the missing save.
+            keySaved.then(() => second.write("Connection: close\r\n\r\n"));
+          },
+          open: async (page) => {
+            const { code, state, redirectUri } = approve(await browse(page), "late-contest-code");
+            const callback = new URL(redirectUri);
+            const cookie = cookieJar.get(callback.origin) ?? "";
+            second = connect(port, "127.0.0.1");
+            second.on("error", () => {});
+            t.after(() => second.destroy());
+            await once(second, "connect");
+            await new Promise((resolve) => second.write(`GET ${new URL(page).pathname} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`, resolve));
+            await delay(20);
+            fetch(`${callback.origin}${callback.pathname}?code=${code}&state=${state}`, { headers: { cookie }, redirect: "manual" }).catch(() => {});
+            return true;
+          },
+        });
+        // The contest came after the new key was saved, so what follows is a
+        // rollback, not a store that never ran.
+        assert.ok(storeChecks.length > 0, "the new key was saved (the store reached its catalog refetch) before the other browser's request completed");
+        assert.equal(storeChecks[0].error, undefined, storeChecks[0].error?.message);
+        assert.equal(storeChecks[0].record.keyId, "key-2", "the new key's record was written before the contest");
+        assert.equal(storeChecks[0].key, keyFor(2).key, "and the new key itself");
+        assert.match(secondResponse, /^HTTP\/1.1 410/, "the other browser's late page load was answered");
+        assert.ok(tokenCalls.some((call) => call.code === "late-contest-code"), "the late code was redeemed");
+        assert.equal(late.handled, true);
+        assert.equal(late.report.signedIn, undefined);
+        assert.equal(late.report.error?.code, "contested");
+        const after = await record();
+        assert.equal(after.keyId, before.keyId, "the previous record is back");
+        assert.equal(after.keyFingerprint, before.keyFingerprint);
+        assert.equal(await resolveFireworksApiKeyValue({ home, fresh: true }), keyFor(1).key, "and the previous key itself, not the one just minted");
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        process.exitCode = exitCodeBefore;
+        resetSecretStoreForTests();
+      }
+    });
   });
 
   it("redeems the code with the key's name and gets this machine's key back", async () => {
@@ -1162,7 +1387,7 @@ describe("web-app sign-in (redeem → key)", () => {
     });
   });
 
-  it("a cancelled login --browser --json writes nothing after its result, even if the approval lands during the exit", async () => {
+  it("a cancelled login --browser --json writes nothing after its result, even if the approval lands during the exit", { skip: NO_SIGTERM }, async () => {
     await withTempHome("web-login-cancel-late", async (home) => {
       let signalled = false;
       const { code, stdout } = await runLogin(home, ["login", "--browser", "--json"], {
@@ -1235,7 +1460,8 @@ describe("web-app sign-in (redeem → key)", () => {
       // The new key can't be stored here: never confirmed, so the server deletes
       // it and keeps the old one, which this machine still points at. A
       // read-only folder only fails writes for a non-root user.
-      if (process.getuid?.() === 0) return;
+      // Nor on Windows, where a directory's mode bits don't block writes.
+      if (process.getuid?.() === 0 || process.platform === "win32") return;
       confirmReply = null;
       events = [];
       // Reads still work; every write under ~/.nexus fails.
@@ -1354,7 +1580,7 @@ describe("web-app sign-in (redeem → key)", () => {
     });
   });
 
-  it("nexus login --browser --json exits 130 with a cancelled result on SIGTERM", async () => {
+  it("nexus login --browser --json exits 130 with a cancelled result on SIGTERM", { skip: NO_SIGTERM }, async () => {
     await withTempHome("web-login-json-sigterm", async (home) => {
       let signalled = false;
       const started = Date.now();
@@ -1750,7 +1976,7 @@ describe("web-app sign-in (redeem → key)", () => {
     });
   });
 
-  it("nexus logout --json answers a SIGTERM while it waits on the browser: exit 130, a cancelled result, still signed in", async () => {
+  it("nexus logout --json answers a SIGTERM while it waits on the browser: exit 130, a cancelled result, still signed in", { skip: NO_SIGTERM }, async () => {
     await withTempHome("web-logout-json-sigterm", async (home) => {
       assert.equal((await runLogin(home, ["login", "--browser", "--json"])).code, 0);
       tokenCalls = [];

@@ -4,6 +4,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { CAN_SYMLINK, itIfSymlinks, slashes } from "../helpers.mjs";
+
 import { CODEX_PROVIDER_TABLE as CORE_PROVIDER_TABLE } from "../../lib/harnesses/codex/core.mjs";
 import { decodePng } from "../../scripts/png.mjs";
 import { parseToml } from "../../lib/harnesses/codex/toml.mjs";
@@ -263,10 +265,11 @@ function harness({ env = {}, files = {}, statusBody = null, statusCode = 404, no
       if (url.includes("/v1/accounts/") && !url.includes("?") && statusBody) return { status: 200, ok: true, headers: {}, text: JSON.stringify(statusBody(clock)) };
       return { status: statusCode, ok: false, headers: {}, text: "" };
     },
-    readText: async (file) => (Object.hasOwn(files, file) ? files[file] : null),
+    // The server joins paths with `path`, so on Windows `/h/x` comes back as `\h\x`: key the fake disk by `/`.
+    readText: async (file) => (Object.hasOwn(files, slashes(file)) ? files[slashes(file)] : null),
     writeAtomic: async (file, text) => {
-      written[file] = text;
-      files[file] = text;
+      written[slashes(file)] = text;
+      files[slashes(file)] = text;
     },
     parseToml,
     probeColumns: async () => columns,
@@ -482,7 +485,7 @@ describe("Codex Ultra-fast server", () => {
 });
 
 describe("Codex Ultra-fast server files", () => {
-  it("writes all at once and never through a symlink planted at the temp path", async () => {
+  itIfSymlinks("writes all at once and never through a symlink planted at the temp path", async () => {
     const { mkdtemp, readFile: read, rm, symlink, writeFile: write, readdir } = await import("node:fs/promises");
     const os = await import("node:os");
     const { writeAtomic } = await import("../../mods/codex-ultrafast/files.mjs");
@@ -512,8 +515,11 @@ describe("Codex Ultra-fast server files", () => {
       assert.equal(await readText(path.join(dir, "small"), 100), "ok");
       await write(path.join(dir, "big"), "x".repeat(200));
       await assert.rejects(readText(path.join(dir, "big"), 100), { code: "EFBIG" });
-      await symlink(dir, path.join(dir, "folder-link"));
-      await assert.rejects(readText(path.join(dir, "folder-link"), 100), { code: "ENOTFILE" });
+      await assert.rejects(readText(dir, 100), { code: "ENOTFILE" });
+      if (CAN_SYMLINK) {
+        await symlink(dir, path.join(dir, "folder-link"));
+        await assert.rejects(readText(path.join(dir, "folder-link"), 100), { code: "ENOTFILE" });
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

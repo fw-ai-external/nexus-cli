@@ -16,7 +16,14 @@ import desktop from "../../../lib/harnesses/claude-desktop/index.mjs";
 import { persistApiKeyToKeychain } from "../../../lib/keys/api-key.mjs";
 import { getSecret } from "../../../lib/keys/secret-store.mjs";
 import { cacheServerlessCatalogSnapshot, readCatalogCache } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
-import { seedKeychainConfig, seedServerlessCatalogCache, withoutEnvFireworksKey } from "../../helpers.mjs";
+import { IS_WINDOWS, seedKeychainConfig, seedServerlessCatalogCache, withoutEnvFireworksKey } from "../../helpers.mjs";
+
+// `on` refuses Windows by design (profile-lane SUPPORTED_PLATFORMS), so specs that
+// drive the real enable flow only run where Claude Desktop is supported.
+const DESKTOP_FLOW = { skip: IS_WINDOWS && "Claude Desktop support requires macOS or Linux" };
+// The shim service reads the key with the macOS/Linux key-store layout
+// (~/.local/share/keyring, Linux file-backend preference); it never runs on Windows.
+const SHIM_KEY_STORE = { skip: IS_WINDOWS && "the Claude Desktop shim service runs only on macOS or Linux" };
 
 const key = "fw_example_stored_key";
 async function fixture(fn) {
@@ -96,7 +103,7 @@ test("concurrent credential creation has one winner and keeps only a private key
   });
 });
 
-test("repeat enable keeps the token; off revokes it and the next enable and key refresh issue fresh tokens", async () => {
+test("repeat enable keeps the token; off revokes it and the next enable and key refresh issue fresh tokens", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     let currentKey = key;
@@ -175,7 +182,7 @@ test("off without profile state revokes orphaned credentials and remains idempot
 });
 
 for (const catalogState of ["cold", "loaded", "other-key"]) {
-  test(`explicit Desktop model rejection reports the cause with a ${catalogState} catalog`, async (t) => {
+  test(`explicit Desktop model rejection reports the cause with a ${catalogState} catalog`, DESKTOP_FLOW, async (t) => {
     await fixture(async (home, dataDir) => {
       await seedKeychainConfig(home, key);
       if (catalogState !== "cold") seedServerlessCatalogCache(home, []);
@@ -202,7 +209,7 @@ for (const catalogState of ["cold", "loaded", "other-key"]) {
   });
 }
 
-test("an invalid repeat enable leaves the original profile and token authenticated", async () => {
+test("an invalid repeat enable leaves the original profile and token authenticated", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     const upstream = http.createServer((req, res) => { req.resume(); res.end("{}"); });
@@ -274,7 +281,7 @@ test("failed profile writes never publish a candidate token and failed credentia
   });
 });
 
-test("service key reads use the service environment, not shell storage overrides or its key cache", async () => {
+test("service key reads use the service environment, not shell storage overrides or its key cache", SHIM_KEY_STORE, async () => {
   await fixture(async (home) => {
     const env = shimKeyEnvironment(home, { env: { KEYRING_FILE_MASTER_KEY: "a".repeat(64), NEXUS_KEY_STORAGE: "null", NEXUS_SECRET_STORE: "memory", XDG_DATA_HOME: "/example/data" } });
     for (const name of ["KEYRING_FILE_MASTER_KEY", "NEXUS_KEY_STORAGE", "NEXUS_SECRET_STORE", "XDG_DATA_HOME"]) assert.equal(env[name], undefined);
@@ -495,7 +502,7 @@ test("stored key reads normalize empty and retired credentials and recover from 
   });
 });
 
-test("enable and refresh switch token and literal modes cleanly; status resolves the stored key and off restores bytes", async () => {
+test("enable and refresh switch token and literal modes cleanly; status resolves the stored key and off restores bytes", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     const lib = path.join(thirdPartyDir(home), "configLibrary");
@@ -536,7 +543,7 @@ test("enable and refresh switch token and literal modes cleanly; status resolves
   });
 });
 
-test("a fake listener in place of the shim receives only the Desktop token", async () => {
+test("a fake listener in place of the shim receives only the Desktop token", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     const seen = [];
@@ -595,7 +602,7 @@ test("shim exchanges either token header for the stored key, retains provider at
 // A crash between the profile write and the token
 // file leaves a token the shim rejects; restarting the shim does not heal it,
 // the next `on` or key refresh (key sync, upgrade migration) does.
-test("a crash between credential writes is rejected until the next on or key refresh heals it", async () => {
+test("a crash between credential writes is rejected until the next on or key refresh heals it", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     const upstream = http.createServer((req, res) => { req.resume(); res.end("{}"); });
@@ -670,7 +677,7 @@ test("two processes selecting a credential at once can leave a rejected token un
 
 // ensureDesktopToken creates the file and then writes it; dying in between, or a
 // failed write, leaves it empty (DesktopCredentialEmptyFile).
-test("an empty token file left by an interrupted first create is replaced on the next on", async () => {
+test("an empty token file left by an interrupted first create is replaced on the next on", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     const upstream = http.createServer((req, res) => { req.resume(); res.end("{}"); });
@@ -704,7 +711,7 @@ test("an empty token file left by an interrupted first create is replaced on the
   });
 });
 
-test("a failed Desktop on puts back the residency the running shim was started with", async () => {
+test("a failed Desktop on puts back the residency the running shim was started with", DESKTOP_FLOW, async () => {
   const { recordedHarnessResidency, forgetAccountResidency } = await import("../../../lib/fireworks/residency.mjs");
   const priorResidency = process.env.NEXUS_TEST_RESIDENCY;
   await fixture(async (home) => {
@@ -736,7 +743,7 @@ test("a failed Desktop on puts back the residency the running shim was started w
   });
 });
 
-test("a Desktop token from before an account switch is refused until it is rotated for the new key", async () => {
+test("a Desktop token from before an account switch is refused until it is rotated for the new key", DESKTOP_FLOW, async () => {
   await fixture(async (home, dataDir) => {
     await seedKeychainConfig(home, key);
     let currentKey = key;

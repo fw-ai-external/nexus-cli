@@ -9,8 +9,14 @@ const LEGACY_COMMAND = "fireconnect";
 
 const LAUNCHER_SUFFIXES = ["", ".cmd"];
 
+/**
+ * The entry point every launcher this CLI wrote runs, current or pre-rename,
+ * as a RegExp source. install.sh's `foreign_launcher` keeps a shell copy.
+ */
+export const LAUNCHER_ENTRY_SOURCE = String.raw`packages[\\/]setup-cli[\\/]bin[\\/](?:nexus|fireconnect)\.mjs`;
+
 /** Launchers this CLI wrote, current or pre-rename; foreign files never match. */
-const OWNED_LAUNCHER = /packages[\\/]setup-cli[\\/]bin[\\/](?:nexus|fireconnect)\.mjs/;
+const OWNED_LAUNCHER = new RegExp(LAUNCHER_ENTRY_SOURCE);
 
 /**
  * @param {string} home

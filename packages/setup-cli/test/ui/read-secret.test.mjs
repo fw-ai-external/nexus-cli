@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
+import { importSpecifier } from "../platform.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const readSecretPath = path.join(__dirname, "../../lib/ui/read-secret.mjs");
 
 function runReadSecret(input, { allowEmpty = false } = {}) {
   const script = `
-    import { readSecret } from ${JSON.stringify(readSecretPath)};
+    import { readSecret } from ${JSON.stringify(importSpecifier(readSecretPath))};
     const value = await readSecret("Key: ", { allowEmpty: ${allowEmpty} });
     process.stdout.write("RESULT:" + JSON.stringify(value));
   `;

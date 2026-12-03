@@ -182,6 +182,25 @@ export function waitForCallback(authorizeUrl, state, onListening, { timeoutMs = 
     // through a contested page.
     let contested = false;
     const hosts = loopbackHostHeaders(port);
+    // A load of the claimed page that stops the sign-in. The redirecting page
+    // (web-app flow) is single-use: a cookie isn't scoped by port, so another
+    // local service could replay it, and its browser never needs the page
+    // twice. Any second load stops the sign-in, even with the owner's cookie.
+    // The Cognito page allows the owner's reloads (its sign-in choices live
+    // on it).
+    const reusesPage = (req) => {
+      if (!servePage || !pageClaimed) {
+        return false;
+      }
+      try {
+        if (new URL(req.url ?? "/", CALLBACK_URI).pathname !== pagePath) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+      return pageRedirect || cookieValue(req.headers.cookie, PAGE_OWNER_COOKIE) !== pageOwner;
+    };
     const handle = (req, res) => {
       // "Connection: close" everywhere: a lingering keep-alive socket would
       // otherwise outlive server.close() and hold the process open after
@@ -195,6 +214,20 @@ export function waitForCallback(authorizeUrl, state, onListening, { timeoutMs = 
         res.end();
         return;
       }
+      // Used sockets can finish their headers during the shutdown linger.
+      // Once the wait has ended, none may start sign-in side effects. A
+      // second browser's page load still counts as a contest though: a store
+      // the ended wait left running checks it before it keeps the key.
+      if (settled) {
+        if (reusesPage(req)) {
+          contested = true;
+        }
+        // Like every other answer here, never cached: the request line can
+        // carry the callback's code and state.
+        res.writeHead(410, { ...PAGE_HEADERS, "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+        res.end("This authorization has ended. Return to the terminal and run the command again.\n");
+        return;
+      }
       // Any page the user visits can send a request here (an <img> tag), so
       // a target that doesn't parse is answered, never thrown.
       let url;
@@ -206,13 +239,7 @@ export function waitForCallback(authorizeUrl, state, onListening, { timeoutMs = 
         return;
       }
       if (servePage && url.pathname === pagePath) {
-        const owner = cookieValue(req.headers.cookie, PAGE_OWNER_COOKIE);
-        // The redirecting page (web-app flow) is single-use: a cookie isn't
-        // scoped by port, so another local service could replay it, and its
-        // browser never needs the page twice. Any second load stops the
-        // sign-in, even with the owner's cookie. The Cognito page allows
-        // the owner's reloads (its sign-in choices live on it).
-        if (pageClaimed && (pageRedirect || owner !== pageOwner)) {
+        if (reusesPage(req)) {
           contested = true;
           res.writeHead(409, { ...PAGE_HEADERS, "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
           res.end("This sign-in link was opened in another browser, so this sign-in was stopped. Run nexus login again.\n");

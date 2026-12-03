@@ -30,7 +30,7 @@ import {
   CODEX_ULTRAFAST_NOTE,
   codexUltrafastReonReason,
 } from "../../../lib/harnesses/codex/upgrade-reon.mjs";
-import { withTempHomeEnv } from "../../helpers.mjs";
+import { slashes, withTempHomeEnv } from "../../helpers.mjs";
 
 const OPTIONS = {
   nodePath: "/opt/node/bin/node",
@@ -132,7 +132,7 @@ describe("Codex Ultra-fast install gate", () => {
   it("points Codex at this install's server, run by this Node", async () => {
     const install = await codexUltrafastInstall({ env: {}, version: async () => "0.171.0", execPath: "/opt/node/bin/node" });
     assert.deepEqual(install, { nodePath: "/opt/node/bin/node", serverPath: codexUltrafastServerPath() });
-    assert.match(install.serverPath, /mods\/codex-ultrafast\/statusline-server\.mjs$/);
+    assert.match(slashes(install.serverPath), /mods\/codex-ultrafast\/statusline-server\.mjs$/);
     assert.equal(await codexUltrafastInstall({ env: {}, version: async () => "0.170.0" }), null);
     assert.equal(await codexUltrafastInstall({ env: {}, version: async () => { throw new Error("no codex"); } }), null);
     assert.equal(await codexUltrafastInstall({ env: { NEXUS_CODEX_ULTRAFAST: "0" }, version: async () => "0.172.0" }), null);

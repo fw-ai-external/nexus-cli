@@ -14,9 +14,82 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-describe("installer commit pin", () => {
+import { CAN_SYMLINK, GIT_BASH_SKIP, IS_WINDOWS, gitBashDir } from "../platform.mjs";
+
+const BASH = IS_WINDOWS ? path.join(gitBashDir(), "bash.exe") : "/bin/bash";
+/** `bash` looked up on PATH off Windows, as these specs always did. */
+const PATH_BASH = IS_WINDOWS ? BASH : "bash";
+
+/** A PATH for spawned bash: `dirs`, then the system tools. */
+function bashPath(...dirs) {
+  return IS_WINDOWS ? [...dirs, gitBashDir()].join(";") : [...dirs, "/usr/bin", "/bin"].join(":");
+}
+
+/**
+ * A path as bash sees it (`C:\x` → `/c/x`); no-op on POSIX. The MSYS runtime
+ * converts only a fixed set of variables (PATH, HOME, TMP, TEMP, TMPDIR) to
+ * POSIX form when bash starts, so a Windows-form HOME is fine as is; any other
+ * variable a script hands to MSYS tools (the mock's FETCH_LOG, FIXTURE_STAGE,
+ * FIXTURE_ARCHIVE) arrives verbatim and needs this.
+ */
+function bashFile(p) {
+  return IS_WINDOWS ? p.replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`).replaceAll("\\", "/") : p;
+}
+
+// Git for Windows' system config sets core.autocrlf=true, which would check
+// the fixture repos out with CRLF; pin LF for every git these specs run.
+const GIT_LF_ENV = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.autocrlf", GIT_CONFIG_VALUE_0: "false" };
+
+/** `process.env` plus `overrides`, dropping Windows' case-variant `Path` so PATH overrides win. */
+function childEnv(overrides) {
+  const env = { ...process.env };
+  if ("PATH" in overrides) {
+    for (const name of Object.keys(env)) if (name.toUpperCase() === "PATH") delete env[name];
+  }
+  return { ...env, ...overrides };
+}
+
+/** `value` as one single-quoted bash word, whatever it contains. */
+function bashQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * The env for a bash that inherits this process's environment. On Windows,
+ * Git Bash's tool directory goes first on PATH: launched from PowerShell or
+ * cmd with only `<Git>\cmd` on PATH, bash would find no gzip, grep, or cat.
+ * `overrides` win, so a spec can still pin PATH.
+ */
+function bashEnv(overrides = {}) {
+  const inherited = process.env.PATH ?? process.env.Path ?? "";
+  return childEnv(IS_WINDOWS ? { PATH: [gitBashDir(), inherited].filter(Boolean).join(";"), ...overrides } : overrides);
+}
+
+/**
+ * Expose `resolved` (a bash `command -v` result) as `link`. On Windows that
+ * result is an MSYS path (`/usr/bin/gzip`) that only bash can follow, and
+ * symlinks need a privilege, so Windows always gets an exec wrapper.
+ */
+async function linkCommand(resolved, link) {
+  if (CAN_SYMLINK && !IS_WINDOWS) {
+    await symlink(resolved, link);
+    return;
+  }
+  await writeFile(link, `#!/bin/bash\nexec ${bashQuote(resolved)} "$@"\n`);
+  await chmod(link, 0o755);
+}
+
+/** GNU tar reads `C:` in `-f C:\...` as a remote host, so archive from `cwd` with relative names. */
+function tarCreate(archive, dir, entry) {
+  return spawnSync("tar", ["-czf", path.basename(archive), "-C", path.relative(path.dirname(archive), dir), entry], {
+    cwd: path.dirname(archive),
+    encoding: "utf8",
+  });
+}
+
+describe("installer commit pin", { skip: GIT_BASH_SKIP }, () => {
   for (const downloader of ["curl", "wget"]) {
     for (const scenario of ["pinned", "malformed", "newline", "failed", "norelease", "override"]) {
       it(`${downloader}: ${scenario}`, async () => {
@@ -31,10 +104,11 @@ describe("installer commit pin", () => {
           await mkdir(staging);
           await writeFile(path.join(source, "example", "fixture"), "downloaded");
           const archive = path.join(root, "archive.tar.gz");
-          assert.equal(spawnSync("tar", ["-czf", archive, "-C", source, "example"]).status, 0);
+          const tar = tarCreate(archive, source, "example");
+          assert.equal(tar.status, 0, tar.stderr);
           for (const command of ["tar", "gzip", "dirname", "grep", "cat"]) {
-            const resolved = spawnSync("/bin/bash", ["-c", `command -v ${command}`], { encoding: "utf8" }).stdout.trim();
-            await symlink(resolved, path.join(bin, command));
+            const resolved = spawnSync(BASH, ["-c", `command -v ${command}`], { encoding: "utf8", env: bashEnv() }).stdout.trim();
+            await linkCommand(resolved, path.join(bin, command));
           }
           const mock = path.join(bin, downloader);
           await writeFile(mock, `#!/bin/bash
@@ -55,16 +129,16 @@ fi
           const runner = path.join(root, "runner.sh");
           const script = await readFile(INSTALL_PATH, "utf8");
           await writeFile(runner, script.replace(/\nmain "\$@"\s*$/, '\ndownload_cli_tarball "$FIXTURE_STAGE"\n'));
-          const env = {
-            ...process.env, HOME: root, PATH: bin, FETCH_LOG: path.join(root, "requests"),
-            FIXTURE_SHA: scenario === "newline" ? `${sha}\n` : sha, FIXTURE_STAGE: staging, FIXTURE_ARCHIVE: archive, RESOLVE_MODE: scenario,
-          };
+          const env = childEnv({
+            HOME: bashFile(root), PATH: bin, FETCH_LOG: bashFile(path.join(root, "requests")),
+            FIXTURE_SHA: scenario === "newline" ? `${sha}\n` : sha, FIXTURE_STAGE: bashFile(staging), FIXTURE_ARCHIVE: bashFile(archive), RESOLVE_MODE: scenario,
+          });
           for (const name of Object.keys(env)) {
             if (name === "NEXUS_TARBALL_URL" || name === "FIRECONNECT_TARBALL_URL") delete env[name];
           }
           if (scenario === "override") env.NEXUS_TARBALL_URL = "http://127.0.0.1:12345/example.tar.gz";
-          const result = spawnSync("/bin/bash", [runner], { env, encoding: "utf8", timeout: 5000 });
-          const requests = await readFile(env.FETCH_LOG, "utf8");
+          const result = spawnSync(BASH, [runner], { env, encoding: "utf8", timeout: 5000 });
+          const requests = await readFile(path.join(root, "requests"), "utf8");
           assert.equal(result.status, ["malformed", "newline", "failed", "norelease"].includes(scenario) ? 1 : 0, result.stderr);
           if (scenario === "pinned") {
             assert.match(requests, /\/releases\/latest/);
@@ -94,7 +168,7 @@ const PROMPT = `Claude Code is currently connected through FireConnect.
 FireConnect must temporarily restore your original Claude settings before upgrading.
 
 Continue? [Y/n]`;
-const BASE_PATH = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
+const BASE_PATH = bashPath(path.dirname(process.execPath));
 const HAS_UTIL_LINUX_SCRIPT = spawnSync("script", ["--version"], {
   encoding: "utf8",
 }).status === 0;
@@ -164,16 +238,15 @@ async function withFixture(name, callback, { installed = true } = {}) {
 }
 
 function runPreflight({ home, logPath, runner }, env = {}) {
-  return spawnSync("bash", [runner], {
+  return spawnSync(PATH_BASH, [runner], {
     encoding: "utf8",
-    env: {
-      ...process.env,
+    env: childEnv({
       HOME: home,
       PATH: BASE_PATH,
       SHELL: "/bin/bash",
       NEXUS_FAKE_LOG: logPath,
       ...env,
-    },
+    }),
   });
 }
 
@@ -208,7 +281,7 @@ async function readIfExists(filePath) {
   }
 }
 
-describe("install.sh Claude upgrade preflight", () => {
+describe("install.sh Claude upgrade preflight", { skip: GIT_BASH_SKIP }, () => {
   it("skips Claude-off when the installed FireConnect is 0.9.0+", async () => {
     await withFixture("skip-modern", async (fixture) => {
       await writeJson(path.join(fixture.home, ".nexus/config.json"), {
@@ -495,7 +568,7 @@ describe("install.sh Claude upgrade preflight", () => {
   });
 });
 
-describe("install.sh finish screen", () => {
+describe("install.sh finish screen", { skip: GIT_BASH_SKIP }, () => {
   it("shows the banner once and prints quick help at the end", async () => {
     const installSource = await readFile(INSTALL_PATH, "utf8");
     assert.equal((installSource.match(/node "\$\{banner_script\}"/g) ?? []).length, 1);
@@ -532,7 +605,7 @@ echo notes-ok
       );
       await chmod(runner, 0o755);
 
-      const result = spawnSync("bash", [runner], { encoding: "utf8" });
+      const result = spawnSync(PATH_BASH, [runner], { encoding: "utf8", env: bashEnv() });
       assert.equal(
         result.status,
         0,
@@ -546,7 +619,7 @@ echo notes-ok
   });
 });
 
-describe("install.sh download", () => {
+describe("install.sh download", { skip: GIT_BASH_SKIP }, () => {
   async function runDownload(
     root,
     home,
@@ -569,9 +642,9 @@ describe("install.sh download", () => {
       ),
     );
     const sourceEnv = viaNexusSource ? { NEXUS_SOURCE: source } : { NEXUS_TEST_SOURCE: source };
-    return spawnSync("bash", [runner], {
+    return spawnSync(PATH_BASH, [runner], {
       encoding: "utf8",
-      env: { ...process.env, HOME: home, ...sourceEnv, ...extraEnv },
+      env: bashEnv({ HOME: home, ...GIT_LF_ENV, ...sourceEnv, ...extraEnv }),
     });
   }
 
@@ -605,7 +678,7 @@ describe("install.sh download", () => {
       await mkdir(path.join(source, "packages/setup-cli/bin"), { recursive: true });
       await writeFile(path.join(source, "packages/setup-cli/bin/nexus.mjs"), "// downloaded\n");
       await writeFile(path.join(source, "packages/setup-cli/package.json"), "{}\n");
-      const git = (...args) => spawnSync("git", ["-C", source, ...args], { encoding: "utf8" });
+      const git = (...args) => spawnSync("git", ["-C", source, ...args], { encoding: "utf8", env: childEnv(GIT_LF_ENV) });
       git("init", "-q");
       git("add", ".");
       git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "init");
@@ -614,14 +687,17 @@ describe("install.sh download", () => {
       const npmLog = path.join(root, "npm-calls.log");
       const npm = path.join(stubBin, "npm");
       await mkdir(stubBin);
-      await writeFile(npm, `#!/usr/bin/env bash\nprintf '%s\\n' "$PWD" >> '${npmLog}'\n`);
+      // Git Bash's $PWD reads `/tmp/...`; `pwd -W` gives the Windows path node sees.
+      const pwd = IS_WINDOWS ? "$(pwd -W)" : "$PWD";
+      await writeFile(npm, `#!/usr/bin/env bash\nprintf '%s\\n' "${pwd}" >> '${npmLog}'\n`);
       await chmod(npm, 0o755);
 
       const result = await runDownload(
         root,
         home,
         source,
-        { PATH: `${stubBin}:${process.env.PATH ?? ""}` },
+        // On Windows keep Git Bash's tools (rm, mkdir, mv, env) reachable too.
+        { PATH: [stubBin, ...(IS_WINDOWS ? [gitBashDir()] : []), process.env.PATH ?? process.env.Path ?? ""].filter(Boolean).join(path.delimiter) },
         { ensureDependencies: true },
       );
 
@@ -629,7 +705,7 @@ describe("install.sh download", () => {
       assert.match(result.stdout, /cli=.*\.nexus\/cli\/packages\/setup-cli\/bin\/nexus\.mjs/);
       assert.equal(await readFile(installed, "utf8"), "// downloaded\n");
       assert.deepEqual(
-        (await readFile(npmLog, "utf8")).trim().split("\n"),
+        (await readFile(npmLog, "utf8")).trim().split("\n").map((dir) => path.resolve(dir)),
         [path.join(home, ".nexus/cli.download/packages/setup-cli")],
         "npm runs exactly once in the staging checkout",
       );
@@ -645,11 +721,7 @@ describe("install.sh download", () => {
       await writeFile(target, content);
     }
     const archive = path.join(root, "archive.tar.gz");
-    const tar = spawnSync(
-      "tar",
-      ["-czf", archive, "-C", path.dirname(archiveRoot), path.basename(archiveRoot)],
-      { encoding: "utf8" },
-    );
+    const tar = tarCreate(archive, path.dirname(archiveRoot), path.basename(archiveRoot));
     assert.equal(tar.status, 0, tar.stderr);
     return archive;
   }
@@ -669,7 +741,7 @@ describe("install.sh download", () => {
       await writeFile(path.join(home, ".gitconfig"), "[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n");
 
       const result = await runDownload(root, home, DEFAULT_SOURCE_URL, {
-        NEXUS_TARBALL_URL: `file://${archive}`,
+        NEXUS_TARBALL_URL: pathToFileURL(archive).href,
         GIT_SSH_COMMAND: "/bin/false",
       });
 
@@ -692,7 +764,7 @@ describe("install.sh download", () => {
           root,
           home,
           former,
-          { NEXUS_TARBALL_URL: `file://${archive}`, GIT_SSH_COMMAND: "/bin/false" },
+          { NEXUS_TARBALL_URL: pathToFileURL(archive).href, GIT_SSH_COMMAND: "/bin/false" },
           { viaNexusSource: true },
         );
 
@@ -713,13 +785,13 @@ describe("install.sh download", () => {
       await mkdir(stubBin);
       // tar spawns gzip (its "grandchild") for -z, so gzip must be here too.
       for (const command of ["bash", "curl", "tar", "gzip", "rm", "mkdir", "dirname", "grep", "mv"]) {
-        const resolved = spawnSync("bash", ["-c", `command -v ${command}`], { encoding: "utf8" }).stdout.trim();
+        const resolved = spawnSync(PATH_BASH, ["-c", `command -v ${command}`], { encoding: "utf8", env: bashEnv() }).stdout.trim();
         assert.ok(resolved, `expected ${command} on PATH`);
-        await symlink(resolved, path.join(stubBin, command));
+        await linkCommand(resolved, path.join(stubBin, command));
       }
 
       const result = await runDownload(root, home, DEFAULT_SOURCE_URL, {
-        NEXUS_TARBALL_URL: `file://${archive}`,
+        NEXUS_TARBALL_URL: pathToFileURL(archive).href,
         PATH: stubBin,
       });
 
@@ -733,7 +805,7 @@ describe("install.sh download", () => {
       const source = path.join(root, "source");
       await mkdir(path.join(source, "packages/setup-cli/bin"), { recursive: true });
       await writeFile(path.join(source, "packages/setup-cli/bin/nexus.mjs"), "// cloned\n");
-      const git = (...args) => spawnSync("git", ["-C", source, ...args], { encoding: "utf8" });
+      const git = (...args) => spawnSync("git", ["-C", source, ...args], { encoding: "utf8", env: childEnv(GIT_LF_ENV) });
       git("init", "-q");
       git("add", ".");
       git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "init");
@@ -746,13 +818,13 @@ describe("install.sh download", () => {
   });
 });
 
-describe("install.sh names that belong to another program", () => {
+describe("install.sh names that belong to another program", { skip: GIT_BASH_SKIP }, () => {
   async function runCheck(home) {
     const source = await readFile(INSTALL_PATH, "utf8");
     const fn = (name) => source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}$`, "m"))?.[0];
     const runner = path.join(home, "..", "check-runner.sh");
     await writeFile(runner, [fn("foreign_launcher"), fn("foreign_data_dir"), fn("check_names_are_ours"), "check_names_are_ours"].join("\n"));
-    return spawnSync("bash", [runner], { encoding: "utf8", env: { ...process.env, HOME: home } });
+    return spawnSync(PATH_BASH, [runner], { encoding: "utf8", env: bashEnv({ HOME: home }) });
   }
 
   async function withHome(callback) {
@@ -843,13 +915,13 @@ describe("install.sh names that belong to another program", () => {
   });
 });
 
-describe("install.sh data directory move", () => {
+describe("install.sh data directory move", { skip: GIT_BASH_SKIP }, () => {
   async function runMove(home) {
     const source = await readFile(INSTALL_PATH, "utf8");
     const fn = source.match(/^migrate_legacy_data_dir\(\) \{[\s\S]*?^\}$/m)[0];
     const runner = path.join(home, "..", "move-runner.sh");
     await writeFile(runner, ['install_note() { echo "NOTE: $*"; }', fn, "migrate_legacy_data_dir"].join("\n"));
-    return spawnSync("bash", [runner], { encoding: "utf8", env: { ...process.env, HOME: home } });
+    return spawnSync(PATH_BASH, [runner], { encoding: "utf8", env: bashEnv({ HOME: home }) });
   }
 
   it("moves ~/.fireconnect to ~/.nexus and leaves a relative link behind", async () => {
@@ -861,7 +933,11 @@ describe("install.sh data directory move", () => {
       const result = await runMove(home);
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /NOTE: Moved ~\/\.fireconnect to ~\/\.nexus\.$/m);
-      assert.equal(await readlink(path.join(home, ".fireconnect")), ".nexus");
+      // Windows leaves a junction, whose target is absolute (see migrate_legacy_data_dir).
+      assert.equal(
+        await readlink(path.join(home, ".fireconnect")),
+        IS_WINDOWS ? path.join(home, ".nexus") : ".nexus",
+      );
       assert.equal(await readFile(path.join(home, ".fireconnect/config.json"), "utf8"), "{}\n");
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -869,7 +945,7 @@ describe("install.sh data directory move", () => {
   });
 });
 
-describe("install.sh shared finalize", () => {
+describe("install.sh shared finalize", { skip: GIT_BASH_SKIP }, () => {
   for (const terminal of [false, true]) {
     for (const status of [0, 9]) {
       it(`finalizes a piped install with terminal=${terminal}, preserving exit ${status}`, { skip: process.platform === "win32" || (terminal && !HAS_UTIL_LINUX_SCRIPT) }, async () => {

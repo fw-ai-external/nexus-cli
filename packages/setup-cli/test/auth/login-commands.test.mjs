@@ -7,7 +7,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, it } from "node:test";
-import { runCli, seedKeychainConfig, withTempHome } from "../helpers.mjs";
+import { importSpecifier, runCli, seedKeychainConfig, withTempHome } from "../helpers.mjs";
 import { readGlobalConfig, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { writeMintedKeyState } from "../../lib/keys/mint-api-key.mjs";
 import { pbDecode, pbStringAt } from "../../lib/auth/grpc-web.mjs";
@@ -751,7 +751,7 @@ describe("fireconnect login / logout", () => {
     function runSignIn(home, input, env = {}) {
       const flowsPath = path.join(__dirname, "../../lib/auth/login/flows.mjs");
       const script = `
-        import { runInteractiveSignIn } from ${JSON.stringify(flowsPath)};
+        import { runInteractiveSignIn } from ${JSON.stringify(importSpecifier(flowsPath))};
         const ok = await runInteractiveSignIn(${JSON.stringify(home)});
         process.stdout.write("RESULT:" + JSON.stringify(ok));
       `;
@@ -819,7 +819,7 @@ describe("fireconnect login / logout", () => {
     function runKindPrompt(input) {
       const promptsPath = path.join(__dirname, "../../lib/auth/login/prompts.mjs");
       const script = `
-        import { promptAccountKind } from ${JSON.stringify(promptsPath)};
+        import { promptAccountKind } from ${JSON.stringify(importSpecifier(promptsPath))};
         const kind = await promptAccountKind();
         process.stdout.write("RESULT:" + JSON.stringify(kind));
       `;
@@ -906,7 +906,7 @@ describe("fireconnect login / logout", () => {
     function runAccountPrompt(accountNames, input) {
       const loginPath = path.join(__dirname, "../../lib/cli/commands/login.mjs");
       const script = `
-        import { promptAccountChoice } from ${JSON.stringify(loginPath)};
+        import { promptAccountChoice } from ${JSON.stringify(importSpecifier(loginPath))};
         const idx = await promptAccountChoice(${JSON.stringify(accountNames)});
         process.stdout.write("RESULT:" + JSON.stringify(idx));
       `;
@@ -953,7 +953,7 @@ describe("fireconnect login / logout", () => {
     function runYesNo(input, runYesNoOptions = "{}") {
       const loginPath = path.join(__dirname, "../../lib/cli/commands/login.mjs");
       const script = `
-        import { promptYesNo } from ${JSON.stringify(loginPath)};
+        import { promptYesNo } from ${JSON.stringify(importSpecifier(loginPath))};
         const answer = await promptYesNo("Proceed?", ${runYesNoOptions});
         process.stdout.write("RESULT:" + JSON.stringify(answer));
       `;

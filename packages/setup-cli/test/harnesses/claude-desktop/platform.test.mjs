@@ -22,6 +22,11 @@ import {
   stopSystemdUnit,
 } from "../../../lib/harnesses/claude-desktop/platform.mjs";
 import { desktopDataDir, firstPartyDir, thirdPartyDir } from "../../../lib/harnesses/claude-desktop/lineup.mjs";
+import { IS_WINDOWS, slashes } from "../../platform.mjs";
+
+// launchd/systemd targets are addressed by POSIX uid (`gui/<uid>`, /run/user/<uid>);
+// Windows has no process.getuid and never runs the shim service.
+const NEEDS_UID = { skip: IS_WINDOWS && "launchctl/systemctl helpers need a POSIX uid (macOS/Linux only)" };
 
 /** Fake command runner: records invocations, replays scripted outputs. */
 function fakeRunner(script = {}) {
@@ -95,7 +100,7 @@ test("shim omits --use-system-ca on a Node that would reject it", () => {
   assert.deepEqual(shimTrustOptions({}, new Set()), { nodeArgs: [], env: {} });
 });
 
-test("startLaunchAgent reloads an already-loaded agent with the current plist", withoutTestGate(async () => {
+test("startLaunchAgent reloads an already-loaded agent with the current plist", NEEDS_UID, withoutTestGate(async () => {
   const already = new Error("bootstrap failed");
   already.stderr = "5: Input/output error (bootstrap already done)";
   const calls = [];
@@ -118,12 +123,12 @@ test("startLaunchAgent reloads an already-loaded agent with the current plist", 
   assert.ok(calls.some((c) => c.includes("kickstart") && c.includes(SHIM_AGENT_LABEL)));
 }));
 
-test("startLaunchAgent propagates real bootstrap failures", withoutTestGate(async () => {
+test("startLaunchAgent propagates real bootstrap failures", NEEDS_UID, withoutTestGate(async () => {
   const { run } = fakeRunner({ "/bin/launchctl bootstrap": new Error("bootstrap: no such file") });
   await assert.rejects(startLaunchAgent("/tmp/x.plist", { run, allowSystemChanges: true }), /no such file/);
 }));
 
-test("stopLaunchAgent treats an unloaded agent as success", withoutTestGate(async () => {
+test("stopLaunchAgent treats an unloaded agent as success", NEEDS_UID, withoutTestGate(async () => {
   const gone = new Error("bootout failed");
   gone.stderr = "No such process";
   const { run, calls } = fakeRunner({ "/bin/launchctl bootout": gone });
@@ -148,25 +153,25 @@ test("launchd helpers stay gated under NEXUS_TEST=1", async () => {
 
 test("desktop data dirs follow each platform's Electron userData layout", () => {
   const home = "/home/u";
-  assert.equal(firstPartyDir(home, { platform: "darwin" }), "/home/u/Library/Application Support/Claude");
-  assert.equal(thirdPartyDir(home, { platform: "darwin" }), "/home/u/Library/Application Support/Claude-3p");
-  assert.equal(firstPartyDir(home, { platform: "linux", env: {} }), "/home/u/.config/Claude");
-  assert.equal(thirdPartyDir(home, { platform: "linux", env: {} }), "/home/u/.config/Claude-3p");
+  assert.equal(slashes(firstPartyDir(home, { platform: "darwin" })), "/home/u/Library/Application Support/Claude");
+  assert.equal(slashes(thirdPartyDir(home, { platform: "darwin" })), "/home/u/Library/Application Support/Claude-3p");
+  assert.equal(slashes(firstPartyDir(home, { platform: "linux", env: {} })), "/home/u/.config/Claude");
+  assert.equal(slashes(thirdPartyDir(home, { platform: "linux", env: {} })), "/home/u/.config/Claude-3p");
   // XDG_CONFIG_HOME wins for the real home only; --home <dir> stays self-contained.
   const env = { XDG_CONFIG_HOME: "/xdg/cfg" };
-  assert.equal(thirdPartyDir(home, { platform: "linux", env, realHome: home }), "/xdg/cfg/Claude-3p");
-  assert.equal(thirdPartyDir("/tmp/other", { platform: "linux", env, realHome: home }), "/tmp/other/.config/Claude-3p");
+  assert.equal(slashes(thirdPartyDir(home, { platform: "linux", env, realHome: home })), "/xdg/cfg/Claude-3p");
+  assert.equal(slashes(thirdPartyDir("/tmp/other", { platform: "linux", env, realHome: home })), "/tmp/other/.config/Claude-3p");
   // A relative XDG value is ignored (the spec requires absolute paths).
-  assert.equal(desktopDataDir(home, "Claude", { platform: "linux", env: { XDG_CONFIG_HOME: "rel" }, realHome: home }), "/home/u/.config/Claude");
+  assert.equal(slashes(desktopDataDir(home, "Claude", { platform: "linux", env: { XDG_CONFIG_HOME: "rel" }, realHome: home })), "/home/u/.config/Claude");
 });
 
 test("shim service file lives in LaunchAgents on macOS and systemd/user on Linux", () => {
-  assert.equal(shimServiceFilePath("/home/u", { platform: "darwin" }), `/home/u/Library/LaunchAgents/${SHIM_AGENT_LABEL}.plist`);
-  assert.equal(shimServiceFilePath("/home/u", { platform: "linux" }), `/home/u/.config/systemd/user/${SHIM_AGENT_LABEL}.service`);
+  assert.equal(slashes(shimServiceFilePath("/home/u", { platform: "darwin" })), `/home/u/Library/LaunchAgents/${SHIM_AGENT_LABEL}.plist`);
+  assert.equal(slashes(shimServiceFilePath("/home/u", { platform: "linux" })), `/home/u/.config/systemd/user/${SHIM_AGENT_LABEL}.service`);
   // Same config-dir rule as Desktop's own data: XDG_CONFIG_HOME for the real home only.
   const xdg = { XDG_CONFIG_HOME: "/xdg/cfg" };
-  assert.equal(shimServiceFilePath("/home/u", { platform: "linux", env: xdg, realHome: "/home/u" }), `/xdg/cfg/systemd/user/${SHIM_AGENT_LABEL}.service`);
-  assert.equal(shimServiceFilePath("/tmp/box", { platform: "linux", env: xdg, realHome: "/home/u" }), `/tmp/box/.config/systemd/user/${SHIM_AGENT_LABEL}.service`);
+  assert.equal(slashes(shimServiceFilePath("/home/u", { platform: "linux", env: xdg, realHome: "/home/u" })), `/xdg/cfg/systemd/user/${SHIM_AGENT_LABEL}.service`);
+  assert.equal(slashes(shimServiceFilePath("/tmp/box", { platform: "linux", env: xdg, realHome: "/home/u" })), `/tmp/box/.config/systemd/user/${SHIM_AGENT_LABEL}.service`);
   assert.deepEqual(SUPPORTED_PLATFORMS, ["darwin", "linux"]);
 });
 
@@ -213,7 +218,7 @@ test("systemd unit skips XDG_CONFIG_HOME for a --home sandbox, matching thirdPar
   const processEnv = { XDG_CONFIG_HOME: "/xdg/cfg" };
   const unit = buildSystemdUnit({ nodeExec: "/n", entry: "/e", home: "/tmp/sandbox", logPath: "/l", errorPath: "/x", processEnv, realHome: "/home/u" });
   assert.ok(!unit.includes("XDG_CONFIG_HOME"));
-  assert.equal(thirdPartyDir("/tmp/sandbox", { platform: "linux", env: processEnv, realHome: "/home/u" }), "/tmp/sandbox/.config/Claude-3p");
+  assert.equal(slashes(thirdPartyDir("/tmp/sandbox", { platform: "linux", env: processEnv, realHome: "/home/u" })), "/tmp/sandbox/.config/Claude-3p");
 });
 
 test("buildShimServiceFile picks the plist on macOS and the unit on Linux", () => {
@@ -276,7 +281,7 @@ test("stopSystemdUnit propagates unexpected failures", withoutTestGate(async () 
   await assert.rejects(stopSystemdUnit({ run, allowSystemChanges: true }), /disable failed/);
 }));
 
-test("platform dispatchers route to launchctl on macOS and systemctl on Linux", withoutTestGate(async () => {
+test("platform dispatchers route to launchctl on macOS and systemctl on Linux", NEEDS_UID, withoutTestGate(async () => {
   const mac = fakeRunner();
   await startShimService("/p.plist", { run: mac.run, allowSystemChanges: true, platform: "darwin" });
   await stopShimService({ run: mac.run, allowSystemChanges: true, platform: "darwin" });

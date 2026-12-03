@@ -10,6 +10,7 @@ import { vscodeInstallCandidates } from "../harnesses/vscode/install.mjs";
 import { CURSOR_APP_BUNDLES, cursorAppImagePattern } from "../harnesses/cursor/app-label.mjs";
 import { hasFootprint } from "../io/footprint.mjs";
 import { stableNodeExec } from "../system/node-exec.mjs";
+import { isAbsoluteWindowsPath, windowsPathEntries } from "../system/win-command.mjs";
 import { windowsProgramFilesRoots, withDefaultWindowsProgramFilesRoots } from "../system/windows-install-roots.mjs";
 
 /**
@@ -81,7 +82,14 @@ export function resolveHarnessCommand(name, home = os.homedir(), options = {}) {
       ? { ...env, PATHEXT: String(env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter((ext) => !/^\.(cmd|bat)$/i.test(ext)).join(";") || ".EXE" }
       : env;
     const search = { ...options, env: executableEnv, platform };
-    const bin = findCommand(name, search)
+    // Callers run what this returns. On Windows a relative PATH entry (`.`)
+    // would run whatever file of that name sits in the current directory, so
+    // entries are read as safeCommand reads them and only drive-letter and UNC
+    // ones count.
+    const dirs = platform === "win32"
+      ? windowsPathEntries(env).filter(isAbsoluteWindowsPath)
+      : splitPath(env.PATH ?? env.Path, platform);
+    const bin = findCommandIn(dirs, name, search)
       || findCommandIn(commandFallbackDirs(home, search), name, search);
     return bin ? path.resolve(bin) : "";
   } catch {
@@ -136,7 +144,9 @@ export function harnessCommandEnv(bin, env = process.env, platform = process.pla
  */
 export function commandFallbackDirs(home, { env = process.env, platform = process.platform, root = "/" } = {}) {
   if (platform === "win32") {
-    return [path.join(env.APPDATA || path.join(home, "AppData", "Roaming"), "npm")];
+    // A relative APPDATA would resolve against the current directory.
+    const appData = env.APPDATA && isAbsoluteWindowsPath(env.APPDATA) ? env.APPDATA : path.join(home, "AppData", "Roaming");
+    return [path.join(appData, "npm")];
   }
   const sys = (...parts) => path.join(root, ...parts);
   return [

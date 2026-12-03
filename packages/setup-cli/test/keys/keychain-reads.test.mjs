@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { after, before, describe, it } from "node:test";
 
 // Until the user picks "Always Allow", macOS shows a keychain prompt for every
@@ -12,7 +13,7 @@ import { after, before, describe, it } from "node:test";
 // process per command below. These specs run the real CLI against a fake
 // macOS keychain that logs each call, and pin which commands read the key.
 
-const CLI = new URL("../../bin/nexus.mjs", import.meta.url).pathname;
+const CLI = fileURLToPath(new URL("../../bin/nexus.mjs", import.meta.url));
 const SECRET_STORE = new URL("../../lib/keys/secret-store.mjs", import.meta.url).href;
 const FAKE_KEYCHAIN = new URL("./fixtures/fake-cross-keychain.mjs", import.meta.url).href;
 const USE_FAKE = `data:text/javascript,import{register}from"node:module";register(${JSON.stringify(FAKE_KEYCHAIN)});`;

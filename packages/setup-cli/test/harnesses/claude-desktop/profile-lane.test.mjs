@@ -18,12 +18,18 @@ import {
 } from "../../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { ensureShimSecret, readShimSecret, shimSecretPath } from "../../../lib/harnesses/claude-desktop/shim-auth.mjs";
 import { migrateClaudeDesktopEgressOnUpgrade } from "../../../lib/harnesses/claude-desktop/upgrade-migrations.mjs";
-import { seedKeychainConfig, withoutEnvFireworksKey } from "../../helpers.mjs";
+import { CAN_SYMLINK, IS_WINDOWS, seedKeychainConfig, withoutEnvFireworksKey } from "../../helpers.mjs";
 import { isHarnessEnabled } from "../../../lib/config/global-config.mjs";
 import { listRoutedHarnessIds } from "../../../lib/harness/registry.mjs";
 import { HARNESS } from "../../../lib/harness/id.mjs";
 
 process.env.NEXUS_TEST = "1";
+
+// `on` refuses Windows by design (SUPPORTED_PLATFORMS), so specs that drive the
+// real enable flow only run where Claude Desktop is supported.
+const DESKTOP_FLOW = { skip: IS_WINDOWS && "Claude Desktop support requires macOS or Linux" };
+const POSIX_MODES = { skip: IS_WINDOWS && "POSIX file modes do not exist on Windows" };
+const SYMLINKS = { skip: !CAN_SYMLINK && "creating symlinks needs Developer Mode or elevation on Windows" };
 
 async function tempHome() {
   const home = await mkdtemp(path.join(tmpdir(), "fc-profile-lane-"));
@@ -1093,7 +1099,7 @@ test("shim reports an unreachable upstream as a 502 with its cause, not a timeou
   }
 });
 
-test("secret-bearing profile files are written owner-only (0600)", async () => {
+test("secret-bearing profile files are written owner-only (0600)", POSIX_MODES, async () => {
   const { stat } = await import("node:fs/promises");
   const { home, cleanup } = await tempHome();
   try {
@@ -1292,7 +1298,7 @@ test("off preserves permission-only edits to byte-identical user profiles", { sk
   } finally { await cleanup(); }
 });
 
-test("on allows every host and keeps a user-set egress list across on and off/on", async () => {
+test("on allows every host and keeps a user-set egress list across on and off/on", DESKTOP_FLOW, async () => {
   const { home, cleanup } = await tempHome();
   const quiet = { log: () => {} };
   const readHosts = async () => {
@@ -1354,7 +1360,7 @@ async function freePort() {
   return port;
 }
 
-test("isEntrypoint matches the shim through a symlinked directory or a path with spaces", async () => {
+test("isEntrypoint matches the shim through a symlinked directory or a path with spaces", SYMLINKS, async () => {
   const { home, cleanup } = await tempHome();
   try {
     const realPath = fileURLToPath(SHIM_URL);
@@ -1368,7 +1374,7 @@ test("isEntrypoint matches the shim through a symlinked directory or a path with
   } finally { await cleanup(); }
 });
 
-test("shim launched through a symlinked path listens instead of exiting silently", async () => {
+test("shim launched through a symlinked path listens instead of exiting silently", SYMLINKS, async () => {
   const { home, cleanup } = await tempHome();
   const linkDir = path.join(home, "dot nexus link");
   await symlink(SETUP_CLI_DIR, linkDir, "dir");
@@ -1424,18 +1430,18 @@ test("shim identity: an impostor answering on the port is never taken for the sh
   const port = impostor.address().port;
   try {
     const secret = await ensureShimSecret(dataDir);
-    assert.equal((await stat(shimSecretPath(dataDir))).mode & 0o077, 0);
+    if (!IS_WINDOWS) assert.equal((await stat(shimSecretPath(dataDir))).mode & 0o077, 0);
     assert.equal(await ensureShimSecret(dataDir), secret, "the secret is stable across calls");
     // A secret file that came in readable by others is made owner-only...
     await chmod(shimSecretPath(dataDir), 0o644);
     assert.equal(await ensureShimSecret(dataDir), secret);
-    assert.equal((await stat(shimSecretPath(dataDir))).mode & 0o077, 0);
+    if (!IS_WINDOWS) assert.equal((await stat(shimSecretPath(dataDir))).mode & 0o077, 0);
     // ...and a malformed one is replaced owner-only, whatever its mode was.
     await writeFile(shimSecretPath(dataDir), "garbage\n", { mode: 0o644 });
     await chmod(shimSecretPath(dataDir), 0o644);
     const replaced = await ensureShimSecret(dataDir);
     assert.match(replaced, /^[0-9a-f]{64}$/);
-    assert.equal((await stat(shimSecretPath(dataDir))).mode & 0o077, 0);
+    if (!IS_WINDOWS) assert.equal((await stat(shimSecretPath(dataDir))).mode & 0o077, 0);
     await writeFile(shimSecretPath(dataDir), `${secret}\n`);
     await writeFile(path.join(dataDir, "profile-state.json"), JSON.stringify({ enabled: true, lane: "profile", port }));
 
@@ -1660,7 +1666,7 @@ test("a client saved before URLs were recorded takes its URL from the profile on
     await syncProfileConnectors(home, { listOrgConnectors: async () => [] });
     const durable = JSON.parse(await readFile(clientsPath, "utf8"));
     assert.equal(durable.notes.registeredUrl, url);
-    assert.equal((await stat(clientsPath)).mode & 0o077, 0);
+    if (!IS_WINDOWS) assert.equal((await stat(clientsPath)).mode & 0o077, 0);
   } finally { await cleanup(); }
 });
 

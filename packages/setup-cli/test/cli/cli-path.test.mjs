@@ -9,20 +9,37 @@ import {
   resolveCliPath,
   shellQuote,
 } from "../../lib/cli/path.mjs";
-import { withTempHome } from "../helpers.mjs";
+import { CAN_SYMLINK, itIfSymlinks, slashes, withTempHome } from "../helpers.mjs";
 import { stableNodeExec } from "../../lib/system/node-exec.mjs";
 import { claudeStatusLineCommand } from "../../lib/harnesses/claude/statusline.mjs";
+
+/**
+ * Make `entry` the CLI that resolveCliPath finds: through a ~/.local/bin/nexus
+ * symlink where symlinks are allowed, else (Windows without the privilege)
+ * through the argv[1] fallback, which resolves to the same real path.
+ * @returns {() => void} undo
+ */
+async function useCliEntry(home, entry) {
+  if (CAN_SYMLINK) {
+    await mkdir(path.join(home, ".local/bin"), { recursive: true });
+    await symlink(entry, path.join(home, ".local/bin/nexus"));
+    return () => {};
+  }
+  const previous = process.argv[1];
+  process.argv[1] = entry;
+  return () => { process.argv[1] = previous; };
+}
 
 describe("cli-path", () => {
   it("uses an existing Homebrew opt Node in saved helper and status-line commands", async () => {
     await withTempHome("cli-stable-node", async (home) => {
       const previous = process.execPath;
-      const cellar = path.join(home, "brew prefix", "Cellar/node@24/24.21.0/bin/node");
-      const stable = path.join(home, "brew prefix", "opt/node@24/bin/node");
+      // Homebrew paths use `/`; slashes() keeps them so under a Windows temp home.
+      const cellar = slashes(path.join(home, "brew prefix", "Cellar/node@24/24.21.0/bin/node"));
+      const stable = slashes(path.join(home, "brew prefix", "opt/node@24/bin/node"));
       const entry = path.join(home, "nexus.mjs");
-      await mkdir(path.join(home, ".local/bin"), { recursive: true });
       await writeFile(entry, "");
-      await symlink(entry, path.join(home, ".local/bin/nexus"));
+      const undo = await useCliEntry(home, entry);
       process.execPath = cellar;
       try {
         for (const available of [false, true]) {
@@ -34,24 +51,23 @@ describe("cli-path", () => {
           assert.ok(keyExportCommand(home).startsWith(expected));
           assert.ok(claudeStatusLineCommand().startsWith(expected));
         }
-      } finally { process.execPath = previous; }
+      } finally { process.execPath = previous; undo(); }
     });
   });
   it("quotes an interpreter path containing spaces and shell metacharacters", async () => {
     await withTempHome("cli-path-interpreter", async (home) => {
-      const binDir = path.join(home, ".local/bin");
       const entry = path.join(home, "nexus.mjs");
-      await mkdir(binDir, { recursive: true });
       await writeFile(entry, "");
-      await symlink(entry, path.join(binDir, "nexus"));
+      const undo = await useCliEntry(home, entry);
       const previous = process.execPath;
       process.execPath = "/example/Node's runtime/node;echo example";
       try {
         assert.equal(keyExportCommand(home), `${shellQuote(process.execPath)} ${shellQuote(realpathSync(entry))} --home ${shellQuote(home)} key export --stored-only`);
-      } finally { process.execPath = previous; }
+      } finally { process.execPath = previous; undo(); }
     });
   });
-  it("follows npm-global launcher symlink to nexus.mjs for apiKeyHelper", async () => {
+  // Following the launcher symlink is the behavior under test, so it needs one.
+  itIfSymlinks("follows npm-global launcher symlink to nexus.mjs for apiKeyHelper", async () => {
     await withTempHome("cli-path-symlink", async (home) => {
       const binDir = path.join(home, ".local/bin");
       const pkgDir = path.join(home, "pkg");
@@ -88,7 +104,7 @@ describe("cli-path", () => {
 
       const cmd = keyExportCommand(home);
       // The launcher path is canonicalized via realpathSync (macOS /var → /private/var).
-      assert.equal(cmd, `${realpathSync(launcher)} --home ${home} key export --stored-only`);
+      assert.equal(cmd, `${shellQuote(realpathSync(launcher))} --home ${shellQuote(home)} key export --stored-only`);
     });
   });
 });

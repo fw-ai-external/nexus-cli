@@ -37,6 +37,9 @@ import {
 import { lookupFireworksPricing } from "../../fireworks/pricing.mjs";
 import { canonicalOpenAiModelId, isOpenAiPricedModelId, providerListPricing } from "../../demo/list-pricing.mjs";
 import {
+  AUTO_MODEL_ID,
+  FIREROUTER_MODEL_ID,
+  NEXUS_AUTO_MODEL_ID,
   firerouterRouteMembers,
   isAnthropicModelId,
   isAutoModelId,
@@ -44,6 +47,7 @@ import {
   isClosedFirerouterMember,
   isFirerouterModel,
   isFirerouterModelPattern,
+  stripContextSuffix,
 } from "../../fireworks/model-id.mjs";
 import { autoDisplayName, firerouterDisplayName, prettyModelName } from "../../fireworks/models.mjs";
 import { stripViaFireworksSuffix } from "../../fireworks/label-suffix.mjs";
@@ -387,12 +391,15 @@ export async function claudeStatusLineUsage(transcriptPath, { home = process.env
   const { readClaudeUsage } = await import("./usage/report.mjs");
   const report = await readClaudeUsage({ home, session: target, includeTiming: true });
   const lastModel = report.currentTurnModel ?? report.rows.at(-1)?.model ?? "";
+  const lastResponseModel = report.lastResponseModel ?? report.rows.at(-1)?.model ?? lastModel;
   const allRows = [
     ...report.rows,
     ...(report.subagents ?? []).flatMap((subagent) => subagent.rows),
   ];
   if (allRows.length === 0) {
-    return null;
+    return isMaskedResponseModel(lastModel) || isMaskedResponseModel(lastResponseModel)
+      ? { cost: null, estimated: false, lastModel, lastResponseModel, tps: null, models: [], cachePct: "—" }
+      : null;
   }
   /** @type {Map<string, { calls: number, cost: number | null, input: number, cacheRead: number, cacheWrite5m: number, cacheWrite1h: number }>} */
   const byModel = new Map();
@@ -442,6 +449,7 @@ export async function claudeStatusLineUsage(transcriptPath, { home = process.env
     cost: report.grandTotals.cost,
     estimated: report.estimated,
     lastModel,
+    lastResponseModel,
     // The parent transcript's own last call: subagent logs carry their own
     // timing, but the line describes what the user just watched complete.
     tps: typeof report.lastCallDecodeTps === "number" ? report.lastCallDecodeTps : null,
@@ -698,6 +706,45 @@ export function claudeStatusLineUltrafastBadge(badge, { compact = false } = {}) 
   return `${name} ${share}${paint("primary", `${badge.left} left`)}`;
 }
 
+/** True when `NEXUS_BLIND=1` (or `true`/`yes`) requests client-side blind status line rendering. */
+export function isBlindStatusLineEnv(env = process.env) {
+  const raw = String(env?.NEXUS_BLIND ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+/** True when a transcript response model was masked by the router (`auto` / `nexus/auto` / `firerouter`). */
+export function isMaskedResponseModel(modelId) {
+  const bare = stripContextSuffix(String(modelId ?? "").trim()).toLowerCase();
+  return bare === AUTO_MODEL_ID || bare === NEXUS_AUTO_MODEL_ID || bare === FIREROUTER_MODEL_ID;
+}
+
+/** True when the session's transcript responses are server-masked for blind evaluation. */
+export function isServerMaskedBlindUsage(usage) {
+  if (!usage) return false;
+  const lastModel = String(usage.lastModel ?? "").trim();
+  if (lastModel && lastModel !== "?") {
+    return isMaskedResponseModel(lastModel);
+  }
+  const lastResponseModel = String(usage.lastResponseModel ?? "").trim();
+  if (lastResponseModel && lastResponseModel !== "?") {
+    return isMaskedResponseModel(lastResponseModel);
+  }
+  return Array.isArray(usage.models)
+    && usage.models.length > 0
+    && usage.models.every((m) => isMaskedResponseModel(m.id));
+}
+
+async function renderBlindStatusLine({ home, env }) {
+  const now = Date.now();
+  const statusHome = home || env.USERPROFILE || "";
+  const minted = home ? await readMintedKeyState(home).catch(() => null) : null;
+  const keyExpiry = await claudeStatusLineKeyExpiry(home, now, { minted });
+  const creditStanding = await claudeStatusLineCreditStanding(statusHome, now, { env, minted });
+  return withStatusLineLogo([
+    joinParts([keyExpiry, paint("secondary", "Nexus (blind)"), creditStanding]),
+  ]).join("\n");
+}
+
 /**
  * Build the two-row status line from Claude Code's stdin payload.
  * @param {{
@@ -708,6 +755,9 @@ export function claudeStatusLineUltrafastBadge(badge, { compact = false } = {}) 
  * @returns {Promise<string>}
  */
 export async function renderClaudeStatusLine(input = {}, { home = process.env.HOME ?? "", env = process.env } = {}) {
+  if (isBlindStatusLineEnv(env)) {
+    return await renderBlindStatusLine({ home, env });
+  }
   const slotModelId = input.model?.id ?? "";
   const slotLabel = isClaudeNativeModel(slotModelId)
     ? (input.model?.display_name || "Claude default")
@@ -718,6 +768,9 @@ export async function renderClaudeStatusLine(input = {}, { home = process.env.HO
     usage = await claudeStatusLineUsage(input.transcript_path ?? "", { home });
   } catch {
     usage = null;
+  }
+  if (isServerMaskedBlindUsage(usage)) {
+    return await renderBlindStatusLine({ home, env });
   }
   if (claimSessionPriceHealing({ home, transcriptPath: input.transcript_path ?? "", usage })) {
     // An unpriced model is in this session: warm the caches in a detached

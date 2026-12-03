@@ -13,11 +13,17 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { inspectClaudeUpgradeState } from "../../lib/system/upgrade.mjs";
+import { GIT_BASH_SKIP, IS_WINDOWS, gitBashDir } from "../platform.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const INSTALL_PATH = path.join(REPO_ROOT, "install.sh");
-const BASE_PATH = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
+// On Windows `bash` is Git Bash (MSYS): it is found through this PATH, and it
+// converts a `;`-separated Windows PATH to POSIX form on startup.
+const BASE_PATH = IS_WINDOWS
+  ? [path.dirname(process.execPath), gitBashDir()].join(";")
+  : `${path.dirname(process.execPath)}:/usr/bin:/bin`;
 const CASES = 400;
+
 
 const BASE_URLS = [
   undefined,
@@ -190,16 +196,40 @@ done
   return runner;
 }
 
+// Characters of home paths per bash run. Windows caps a command line at
+// 32,767 characters, and hundreds of long temp paths would pass it.
+const ARGS_PER_RUN = 16_000;
+
+/** Split `homes` into runs whose joined paths stay under ARGS_PER_RUN. */
+function batches(homes) {
+  const runs = [];
+  let run = [];
+  let length = 0;
+  for (const home of homes) {
+    if (run.length && length + home.length + 1 > ARGS_PER_RUN) {
+      runs.push(run);
+      run = [];
+      length = 0;
+    }
+    run.push(home);
+    length += home.length + 1;
+  }
+  if (run.length) runs.push(run);
+  return runs;
+}
+
 function shellVerdicts(runner, homes) {
-  const result = spawnSync("bash", [runner, ...homes], {
-    encoding: "utf8",
-    env: { PATH: BASE_PATH, HOME: homes[0] ?? "/nonexistent" },
-    timeout: 120_000,
+  return batches(homes).flatMap((run) => {
+    const result = spawnSync("bash", [runner, ...run], {
+      encoding: "utf8",
+      env: { PATH: BASE_PATH, HOME: run[0] },
+      timeout: 120_000,
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    return result.stdout.trim().split("\n").map((code) => (
+      code === "0" ? "enabled" : code === "1" ? "disabled" : `error(${code})`
+    ));
   });
-  assert.equal(result.status, 0, result.stderr);
-  return result.stdout.trim().split("\n").map((code) => (
-    code === "0" ? "enabled" : code === "1" ? "disabled" : `error(${code})`
-  ));
 }
 
 async function jsVerdict(home) {
@@ -229,7 +259,7 @@ async function compare(configs) {
   }
 }
 
-describe("Claude-enabled parity: install.sh vs JS", () => {
+describe("Claude-enabled parity: install.sh vs JS", { skip: GIT_BASH_SKIP }, () => {
   it("gives the recorded verdict on every witness, on both sides", async () => {
     const results = await compare(WITNESSES.map((row) => row.config));
     for (const [index, { js, shell }] of results.entries()) {

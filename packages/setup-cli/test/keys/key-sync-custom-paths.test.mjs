@@ -4,7 +4,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { readGlobalConfig, writeGlobalConfig } from "../../lib/config/global-config.mjs";
-import { pathOverrideFlags } from "../../lib/harness/context.mjs";
+import { pathOverrideFlags, shellQuote } from "../../lib/harness/context.mjs";
 import { codexConfigPath } from "../../lib/harnesses/codex/core.mjs";
 import { deepseekHomePatchPath } from "../../lib/harnesses/deepseek/core.mjs";
 import { piAuthPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
@@ -62,7 +62,7 @@ describe("key sync with a harness connected at a custom config path", () => {
       await writeFile(customPath, "");
 
       const { unconfirmed } = await syncBakedKeys(home, NEW_KEY);
-      assert.deepEqual(unconfirmed, [{ label: "Codex", hint: `nexus codex on --config-path ${customPath}` }]);
+      assert.deepEqual(unconfirmed, [{ label: "Codex", hint: `nexus codex on --config-path ${shellQuote(customPath)}` }]);
     });
   });
 
@@ -141,7 +141,7 @@ describe("key sync with a harness connected at a custom config path", () => {
       await rm(customPath);
       assert.equal(spawnSync("mkfifo", [customPath]).status, 0);
       const { unconfirmed } = await syncBakedKeys(home, NEW_KEY);
-      assert.deepEqual(unconfirmed, [{ label: "Codex", hint: `nexus codex on --config-path ${customPath}` }]);
+      assert.deepEqual(unconfirmed, [{ label: "Codex", hint: `nexus codex on --config-path ${shellQuote(customPath)}` }]);
     });
   });
 
@@ -185,7 +185,8 @@ describe("key sync with a harness connected at a custom config path", () => {
     });
   });
 
-  it("prints a path's control characters as ?, so a filename can't drive the terminal", async () => {
+  // Windows filenames cannot contain control characters (ESC), so the path cannot exist there.
+  it("prints a path's control characters as ?, so a filename can't drive the terminal", { skip: process.platform === "win32" && "Windows filenames cannot contain control characters" }, async () => {
     await withTempHome("sync-custom-escape", async (home) => {
       const customPath = path.join(home, "work\u001b[2J", "config.toml");
       await connectCodexTwice(home, customPath);
@@ -222,7 +223,7 @@ describe("key sync with a harness connected at a custom config path", () => {
       assert.equal(spawnSync("mkfifo", [envPath]).status, 0);
       const { unconfirmed } = await syncBakedKeys(home, NEW_KEY);
       // (The default config also counts: DeepSeek is connected only here.)
-      assert.ok(unconfirmed.some(({ hint }) => hint === `nexus deepseek on --config-path ${settingsPath}`), JSON.stringify(unconfirmed));
+      assert.ok(unconfirmed.some(({ hint }) => hint === `nexus deepseek on --config-path ${shellQuote(settingsPath)}`), JSON.stringify(unconfirmed));
     });
   });
   for (const layer of ["home", "profile"]) {
@@ -252,7 +253,7 @@ describe("key sync with a harness connected at a custom config path", () => {
         `], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 5000 });
         const regular = sync();
         assert.equal(regular.status, 0, regular.stderr || regular.error?.message);
-        const hint = `nexus deepseek on --config-path ${settingsPath}`;
+        const hint = `nexus deepseek on --config-path ${shellQuote(settingsPath)}`;
         assert.ok(!JSON.parse(regular.stdout).unconfirmed.some((entry) => entry.hint === hint));
         await rm(patchPath);
         assert.equal(spawnSync("mkfifo", [patchPath]).status, 0);
@@ -289,7 +290,7 @@ describe("key sync with a harness connected at a custom config path", () => {
       await chmod(locked, 0o000);
       try {
         const { unconfirmed, notes } = await syncBakedKeys(home, NEW_KEY);
-        assert.ok(unconfirmed.some(({ hint }) => hint === `nexus codex on --config-path ${customPath}`), JSON.stringify(unconfirmed));
+        assert.ok(unconfirmed.some(({ hint }) => hint === `nexus codex on --config-path ${shellQuote(customPath)}`), JSON.stringify(unconfirmed));
         assert.ok(!notes.some((note) => note.startsWith("Forgot")), notes.join("\n"));
       } finally {
         await chmod(locked, 0o755);

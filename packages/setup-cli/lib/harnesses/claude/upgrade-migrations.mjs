@@ -1,3 +1,4 @@
+import path from "node:path";
 import { ensurePrivateParent } from "../../io/private-files.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig, setHarnessState } from "../../config/global-config.mjs";
 import {
@@ -44,6 +45,12 @@ import {
   withFireconnectModelPicker,
 } from "./settings-model-picker.mjs";
 import { resolveClaudeAuthState } from "./index.mjs";
+import {
+  claudeRateHookCommand,
+  hasNexusRateHook,
+  hasUserOwnedClaudeRateCommand,
+  withClaudeRateHook,
+} from "./rate-hook.mjs";
 import { isFireconnectStatusLine, withClaudeStatusLine } from "./statusline.mjs";
 
 /**
@@ -452,6 +459,56 @@ export async function migrateClaudeStatusLinePathOnUpgrade(home) {
   }
   await writeJson(settingsPath, next, { mode: 0o600 });
   return true;
+}
+
+/**
+ * Re-point a managed `/rate` hook whose helper path is stale after an install
+ * move or upgrade. Unmanaged user hooks are left untouched.
+ * @param {string} home
+ * @returns {Promise<boolean>} true when the file was updated
+ */
+export async function migrateClaudeRateHookPathOnUpgrade(home) {
+  if (!home) {
+    return false;
+  }
+  const defaultPath = path.resolve(userSettingsPath(home));
+  const entry = (await readGlobalConfig(home).catch(() => null))?.harnesses?.[HARNESS.CLAUDE];
+  const candidates = [...new Set([
+    defaultPath,
+    ...(entry?.customPaths ?? [])
+      .map((overrides) => overrides?.settingsPath)
+      .filter((filePath) => typeof filePath === "string" && filePath.trim())
+      .map((filePath) => path.resolve(filePath)),
+  ])];
+  let changed = false;
+  let failed = false;
+  for (const settingsPath of candidates) {
+    try {
+      const settings = await readJsonIfExists(settingsPath);
+      if (!hasNexusRateHook(settings)) {
+        continue;
+      }
+      const rateHookSettingsPath = settingsPath === defaultPath ? "" : settingsPath;
+      const skipIfExternal = await hasUserOwnedClaudeRateCommand(settingsPath, {
+        treatUnreadableAsOwned: false,
+      });
+      const next = withClaudeRateHook(settings, {
+        command: claudeRateHookCommand({ settingsPath: rateHookSettingsPath }),
+        skipIfExternal,
+      });
+      if (next === settings) {
+        continue;
+      }
+      await writeJson(settingsPath, next, { mode: 0o600 });
+      changed = true;
+    } catch {
+      failed = true;
+    }
+  }
+  if (failed) {
+    throw new Error("Could not update every Claude Code /rate hook path");
+  }
+  return changed;
 }
 
 /**

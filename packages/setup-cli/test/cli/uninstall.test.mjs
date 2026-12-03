@@ -11,7 +11,7 @@ import { codexBackupPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF 
 import { patchCodexCatalogRefRaw } from "../../lib/harnesses/codex/toml-patch.mjs";
 import { globalConfigPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { writeJson } from "../../lib/io/json.mjs";
-import { isolatedProfileEnv, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
+import { importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
 import { fileURLToPath } from "node:url";
 import * as registry from "../../lib/harness/registry.mjs";
 import { HARNESS } from "../../lib/harness/id.mjs";
@@ -790,7 +790,10 @@ describe("uninstall data directories", () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-uninstall-deferred-"));
     await mkdir(path.join(home, ".fireconnect"), { recursive: true });
     await writeFile(path.join(home, ".fireconnect/update-check.json"), "{}");
-    await symlink(".fireconnect", path.join(home, ".nexus"), "dir");
+    // The deferred-move link: relative elsewhere, an absolute junction on Windows (as the migration makes it).
+    await (IS_WINDOWS
+      ? symlink(path.join(home, ".fireconnect"), path.join(home, ".nexus"), "junction")
+      : symlink(".fireconnect", path.join(home, ".nexus"), "dir"));
 
     const result = await runFireconnect(["uninstall"], { HOME: home });
     assert.equal(result.code, 0);
@@ -881,7 +884,8 @@ describe("legacy data directory next to an existing ~/.nexus", () => {
     assert.match(result.stdout, /Left ~\/\.nexus-pre: it looks like a backup from an older Nexus version\. Delete it yourself if you don't need it\./);
   });
 
-  it("does not follow a key-file symlink in an unrecorded aside", async () => {
+  // A file symlink is the case under test; a junction can only point at a directory.
+  itIfSymlinks("does not follow a key-file symlink in an unrecorded aside", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-uninstall-nexus-pre-symlink-"));
     const aside = path.join(home, ".nexus-pre");
     const outsideKey = path.join(home, "outside-api-key.txt");
@@ -949,7 +953,8 @@ describe("legacy data directory next to an existing ~/.nexus", () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-uninstall-nexus-pre-"));
     await mkdir(path.join(home, "dotfiles/fireconnect"), { recursive: true });
     await writeFile(path.join(home, "dotfiles/fireconnect/config.json"), "{}");
-    await symlink(path.join(home, "dotfiles/fireconnect"), path.join(home, ".fireconnect"), "dir");
+    // "junction" is ignored off Windows; there it needs no symlink privilege.
+    await symlink(path.join(home, "dotfiles/fireconnect"), path.join(home, ".fireconnect"), IS_WINDOWS ? "junction" : "dir");
     await mkdir(path.join(home, ".nexus"), { recursive: true });
 
     const result = await runFireconnect(["uninstall"], { HOME: home });
@@ -973,7 +978,8 @@ describe("uninstall after an interrupted on", () => {
     await writeFile(settingsPath, original);
     assert.equal((await runFireconnect(["login", "--api-key", "fw_test_key_12345"], { HOME: home })).code, 0);
 
-    const preload = fileURLToPath(new URL("../fixtures/crash-before-write.mjs", import.meta.url));
+    // A file: URL: a raw Windows drive path is not a valid --import specifier.
+    const preload = importSpecifier(fileURLToPath(new URL("../fixtures/crash-before-write.mjs", import.meta.url)));
     const on = await runFireconnect(["pi", "on"], {
       HOME: home,
       NODE_OPTIONS: `--import ${preload}`,
@@ -1002,7 +1008,8 @@ describe("uninstall after an interrupted on", () => {
     assert.equal((await runFireconnect(["pi", "on"], { HOME: home })).code, 0);
     assert.notEqual(await readFile(modelsPath, "utf8"), models, "pi on adds its provider to models.json");
 
-    const preload = fileURLToPath(new URL("../fixtures/crash-before-write.mjs", import.meta.url));
+    // A file: URL: a raw Windows drive path is not a valid --import specifier.
+    const preload = importSpecifier(fileURLToPath(new URL("../fixtures/crash-before-write.mjs", import.meta.url)));
     const off = await runFireconnect(["pi", "off"], {
       HOME: home,
       NODE_OPTIONS: `--import ${preload}`,
@@ -1030,7 +1037,8 @@ describe("uninstall after an interrupted on", () => {
     assert.equal((await runFireconnect(["login", "--api-key", "fw_test_key_12345"], { HOME: home })).code, 0);
     assert.equal((await runFireconnect(["pi", "on"], { HOME: home })).code, 0);
 
-    const preload = fileURLToPath(new URL("../fixtures/crash-before-write.mjs", import.meta.url));
+    // A file: URL: a raw Windows drive path is not a valid --import specifier.
+    const preload = importSpecifier(fileURLToPath(new URL("../fixtures/crash-before-write.mjs", import.meta.url)));
     const off = await runFireconnect(["pi", "off"], {
       HOME: home,
       NODE_OPTIONS: `--import ${preload}`,

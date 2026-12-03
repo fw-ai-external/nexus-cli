@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -26,6 +26,24 @@ process.env.NEXUS_SECRET_STORE ??= "memory";
 // file, so without it a spec that never touches the cache would read (and price
 // from) the developer's own ~/.nexus snapshot.
 process.env.NEXUS_CACHE_DIR ??= mkdtempSync(path.join(os.tmpdir(), "fc-cache-global-"));
+
+// On Windows, harness and key-store state lives under %APPDATA% and
+// %LOCALAPPDATA% (Hermes, VS Code, the file secret store), not under HOME, and
+// os.homedir() follows %USERPROFILE%. A spec that swaps HOME for a temp dir
+// would still read and write the developer's real profile through these, so
+// every test process gets throwaway ones of its own: the runner and each
+// `node --test` file worker load this preload and make a fresh profile, so
+// parallel files never share one. CLI children a spec spawns don't load the
+// preload and inherit that spec's profile. Specs that need a specific layout
+// set them per call (isolatedProfileEnv).
+if (process.platform === "win32") {
+  const profile = mkdtempSync(path.join(os.tmpdir(), "fc-profile-global-"));
+  process.env.USERPROFILE = profile;
+  process.env.APPDATA = path.join(profile, "AppData", "Roaming");
+  process.env.LOCALAPPDATA = path.join(profile, "AppData", "Local");
+  mkdirSync(process.env.APPDATA, { recursive: true });
+  mkdirSync(process.env.LOCALAPPDATA, { recursive: true });
+}
 
 // Preloaded via `--import` for every test process (see package.json `test`).
 //

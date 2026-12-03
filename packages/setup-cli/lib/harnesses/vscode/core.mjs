@@ -78,7 +78,8 @@ import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl 
  *   (every route — direct Fireworks, `firerouter`, and Azure — uses the
  *   chat-completions wire).
  * - Model          -> `{ id, name, url, toolCalling, vision,
- *   maxInputTokens, maxOutputTokens }`. VS Code's `resolveCustomEndpointUrl`
+ *   maxInputTokens, maxOutputTokens, thinking }` (`thinking: true` on
+ *   Fireworks rows, see withVscodeThinking). VS Code's `resolveCustomEndpointUrl`
  *   appends `/v1/chat/completions` (or `/v1/responses`) to `url` per apiType,
  *   so `https://api.fireworks.ai/inference` resolves correctly.
  * - Secret         -> `state.vscdb` `ItemTable` row, key `secret://<secretId>`,
@@ -123,7 +124,7 @@ function vscodeProfileModelsPath(home, folder) {
   return path.join(appUserDataDir(home || process.env.HOME || "", folder), "User", "chatLanguageModels.json");
 }
 
-function vscodeProfilePaths(vscodePath, home) {
+export function vscodeProfilePaths(vscodePath, home) {
   const paths = [path.resolve(vscodePath)];
   if (home) {
     for (const folder of ["Code", "Code - Insiders"]) {
@@ -390,12 +391,62 @@ export async function removeVscodeSavedProviderKeys({ filePath, headerNames, dry
 /* -------------------------------------------------------------------------- */
 
 /**
+ * Mark a Fireworks gateway row as a thinking model. Copilot's custom-endpoint
+ * provider reads `thinking` into `capabilities.supports.thinking`
+ * (`customEndpointProvider.ts`, default `false`), and only when it is true
+ * does `OpenAIEndpoint.getCompletionsCallback` copy each earlier assistant
+ * turn's reasoning back as `reasoning_content` / `reasoning` on Chat
+ * Completions requests. Without it every turn drops the model's prior
+ * reasoning, and DeepSeek / GLM / Kimi fall into reasoning loops.
+ *
+ * Every row on the Fireworks gateway gets the flag: the shared reasoning
+ * layer (`reasoningConfigFor`) already treats every Nexus catalog model as a
+ * reasoning model, and the catalog has no per-model reasoning field to narrow
+ * it. For a model that streams no reasoning the flag only drops
+ * `temperature` and sends `max_completion_tokens` instead of `max_tokens`.
+ * Microsoft Foundry rows don't go through here (see {@link buildAzureModelEntry}).
+ * @template {object} T
+ * @param {T} model
+ * @returns {T & { thinking: true }}
+ */
+export function withVscodeThinking(model) {
+  return model?.thinking === true ? model : { ...model, thinking: true };
+}
+
+/**
+ * Whether a row points at the Fireworks gateway (global or a regional
+ * origin) — the only rows {@link withVscodeThinking} may mark. A Microsoft
+ * Foundry or user-authored row keeps whatever it says, so earlier reasoning
+ * is never replayed to an endpoint Nexus hasn't checked.
+ * @param {unknown} model
+ * @returns {boolean}
+ */
+export function isVscodeFireworksRow(model) {
+  return Boolean(model) && typeof model === "object"
+    && isFireworksInferenceUrl(/** @type {{ url?: unknown }} */ (model).url, VSCODE_FIREWORKS_MODEL_URL);
+}
+
+/**
+ * {@link withVscodeThinking} for a row Nexus didn't just build: only a
+ * Fireworks gateway row with no `thinking` key changes. An explicit value
+ * (either way) and every non-Fireworks row stay as written.
+ * @template {object} T
+ * @param {T} model
+ * @returns {T}
+ */
+export function backfillVscodeThinking(model) {
+  return isVscodeFireworksRow(model) && !Object.hasOwn(model, "thinking")
+    ? withVscodeThinking(model)
+    : model;
+}
+
+/**
  * Build a model object for a Fireworks model id.
  * @param {string} modelId normalized Fireworks model id
  * @returns {object}
  */
 export function buildModelEntry(modelId) {
-  return {
+  return withVscodeThinking({
     id: shortFireworksModelRef(modelId),
     name: isFirerouterModelPattern(modelId)
       ? firerouterDisplayName(modelId)
@@ -404,7 +455,7 @@ export function buildModelEntry(modelId) {
         : prettyModelName(modelId),
     url: fireworksInferenceUrl(VSCODE_FIREWORKS_MODEL_URL, activeAccountResidency("vscode")),
     ...resolveModelDisplayMetadata(modelId),
-  };
+  });
 }
 
 /**
@@ -851,7 +902,9 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
   // translates ids to rows. Kept rows are re-rendered from fresh entries
   // (display metadata drifts as the serverless catalog evolves) but keep
   // their request headers — the write-time header merge updates telemetry on
-  // top of them. An unavailable catalog keeps rows verbatim.
+  // top of them. An unavailable catalog keeps rows verbatim, except that a
+  // Fireworks gateway row with no `thinking` key gains it (an offline re-`on`
+  // must fix old installs too; see backfillVscodeThinking).
   const ids = planModelList({
     currentIds: [...byId.keys()],
     freshIds: catalogModelIds.map((id) => shortFireworksModelRef(id)).filter(Boolean),
@@ -863,11 +916,16 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
   return ids.map((id) => {
     const previous = byId.get(id);
     if (previous && !catalogAvailable) {
-      return previous;
+      return backfillVscodeThinking(previous);
     }
     const fresh = buildModelEntry(id);
     if (previous?.requestHeaders) {
       fresh.requestHeaders = previous.requestHeaders;
+    }
+    // An explicit `thinking` on the kept row is the user's choice (an opt-out
+    // of reasoning replay included); only rows without one take the default.
+    if (typeof previous?.thinking === "boolean") {
+      fresh.thinking = previous.thinking;
     }
     return fresh;
   });

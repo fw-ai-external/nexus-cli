@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { createCopilotDb } from "../../fixtures/copilot-db.mjs";
+import { createCopilotDb, runCopilotSql } from "../../fixtures/copilot-db.mjs";
 
 const SQLITE_URL = new URL("../../../lib/harnesses/copilot-app/sqlite.mjs", import.meta.url).href;
 const HAS_SQLITE3 = spawnSync("sqlite3", ["-version"], { encoding: "utf8" }).status === 0;
@@ -64,7 +64,9 @@ describe("copilot-app SQL literals", () => {
   });
 
   for (const [backend, flags] of [["node:sqlite", []], ["sqlite3 CLI", ["--no-experimental-sqlite"]]]) {
-    it(`refuses absent databases and tables without writes through ${backend}`, { skip: !HAS_SQLITE3 }, () => {
+    // Only the CLI backend needs the sqlite3 command; the fixtures don't.
+    const skip = backend === "sqlite3 CLI" && !HAS_SQLITE3;
+    it(`refuses absent databases and tables without writes through ${backend}`, { skip }, () => {
       const dir = mkdtempSync(path.join(os.tmpdir(), "fc-copilot-missing-"));
       try {
         const db = path.join(dir, "data.db");
@@ -78,8 +80,7 @@ describe("copilot-app SQL literals", () => {
         node(flags, reject, [db]);
         assert.deepEqual(readdirSync(dir), []);
         createCopilotDb(db);
-        const result = spawnSync("sqlite3", [db, "DROP TABLE provider_models;"], { encoding: "utf8" });
-        assert.equal(result.status, 0, result.stderr);
+        runCopilotSql(db, "DROP TABLE provider_models;");
         const before = readFileSync(db);
         node(flags, reject, [db]);
         assert.deepEqual(readFileSync(db), before);
@@ -89,7 +90,7 @@ describe("copilot-app SQL literals", () => {
       }
     });
 
-    it(`rolls back a partially executed SQL batch through ${backend}`, { skip: !HAS_SQLITE3 }, () => {
+    it(`rolls back a partially executed SQL batch through ${backend}`, { skip }, () => {
       const dir = mkdtempSync(path.join(os.tmpdir(), "fc-copilot-rollback-"));
       try {
         const db = path.join(dir, "data.db");

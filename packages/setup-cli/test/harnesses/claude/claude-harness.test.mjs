@@ -26,6 +26,7 @@ import {
 } from "../../../lib/system/websearch-state.mjs";
 import {
   FIRECONNECT_REFERER,
+  IS_WINDOWS,
   mockServerlessModel,
   mockServerlessModelRows,
   runFireconnect,
@@ -272,11 +273,14 @@ describe("claude harness integration", () => {
     assert.equal(enabled.env.ENABLE_TOOL_SEARCH, "true");
     assert.equal(Object.hasOwn(enabled.env, "CLAUDE_CODE_AUTO_MODE_SERVER"), false);
     assert.equal(enabled.env.CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP, "1");
-    assert.equal(
-      (await stat(settingsPath)).mode & 0o077,
-      0,
-      "settings.json must be owner-only while it contains the Fireworks key",
-    );
+    // POSIX modes only: Windows reports 0o666 for every writable file.
+    if (!IS_WINDOWS) {
+      assert.equal(
+        (await stat(settingsPath)).mode & 0o077,
+        0,
+        "settings.json must be owner-only while it contains the Fireworks key",
+      );
+    }
 
     // The backup is a raw byte-for-byte snapshot of the original settings file
     // (like the other harnesses), so it must be owner-only (0600) — it holds the
@@ -284,7 +288,9 @@ describe("claude harness integration", () => {
     // 0600 from the 0644 default.)
     const backupPath = providerBackupPath(resolveDataDir({ home }));
     const backupStat = await stat(backupPath);
-    assert.equal(backupStat.mode & 0o077, 0o000, "provider-backup.json should be owner-only (0600)");
+    if (!IS_WINDOWS) {
+      assert.equal(backupStat.mode & 0o077, 0o000, "provider-backup.json should be owner-only (0600)");
+    }
     const backup = JSON.parse(await readFile(backupPath, "utf8"));
     assert.equal(backup.snapshot.existed, true);
     assert.equal(backup.configPath, settingsPath);

@@ -48,7 +48,7 @@ import { recordHarnessCustomPath, setHarnessEnabled } from "../../../lib/config/
 import { installOwnedDir, removeOwnedDir } from "../../../lib/harness/owned-asset-dir.mjs";
 import { migrateOpencodePluginOnUpgrade } from "../../../lib/harnesses/opencode/upgrade-migrations.mjs";
 import { runHarnessForwardMigrations } from "../../../lib/system/forward-migrations.mjs";
-import { withTempHomeEnv } from "../../helpers.mjs";
+import { itIfSymlinks, withTempHomeEnv } from "../../helpers.mjs";
 
 const KEY = "fw_example_test_key";
 const ON = { apiKey: KEY, modelId: "auto", catalogModelIds: ["auto"] };
@@ -88,7 +88,7 @@ describe("OpenCode Ultra-fast: install", () => {
     });
   });
 
-  it("a refresh replaces a symlink in the folder instead of writing through it", async () => {
+  itIfSymlinks("a refresh replaces a symlink in the folder instead of writing through it", async () => {
     await withTempHomeEnv("opencode-ultrafast-symlink", async (home) => {
       const configPath = opencodeConfigPath(home);
       await enableOpencodeFireworks({ configPath, dataDir: opencodeDataDir(home), ...ON });

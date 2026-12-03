@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import url from "node:url";
 import { describe, it } from "node:test";
+import { importSpecifier } from "../../../platform.mjs";
 
 const here = path.dirname(url.fileURLToPath(import.meta.url));
 const dir = path.join(here, "../../../../lib/harnesses/claude/usage");
@@ -143,7 +144,7 @@ describe("cost meter module layering", () => {
   it("still exports everything its importers use", async () => {
     // The move has to be invisible to callers: live.mjs, agent-picker.mjs and
     // three test files import from meter.mjs by name.
-    const meter = await import(path.join(dir, "meter.mjs"));
+    const meter = await import(importSpecifier(path.join(dir, "meter.mjs")));
     for (const name of [
       "Dashboard",
       "ModelIndex",
@@ -162,8 +163,8 @@ describe("cost meter module layering", () => {
   it("keeps the badge width and the model column the same", async () => {
     // meter-model can't import meter-layout (layering), so the number is
     // written twice; an over-wide badge would shift every numeric column.
-    const { BADGE_MAX } = await import(path.join(dir, "meter-model.mjs"));
-    const { MODEL_COL } = await import(path.join(dir, "meter-layout.mjs"));
+    const { BADGE_MAX } = await import(importSpecifier(path.join(dir, "meter-model.mjs")));
+    const { MODEL_COL } = await import(importSpecifier(path.join(dir, "meter-layout.mjs")));
     assert.equal(BADGE_MAX, MODEL_COL);
   });
 

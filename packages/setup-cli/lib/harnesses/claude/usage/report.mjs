@@ -569,8 +569,13 @@ function reportFromRows(filePath, rows, { sessionName = "", includeTiming = fals
   };
   // Opt-in: the status line asks for it, while `claude usage --json` stays the
   // documented report shape it has always had.
-  if (includeTiming && typeof rows.lastCallDecodeTps === "number") {
-    report.lastCallDecodeTps = rows.lastCallDecodeTps;
+  if (includeTiming) {
+    if (typeof rows.lastCallDecodeTps === "number") {
+      report.lastCallDecodeTps = rows.lastCallDecodeTps;
+    }
+    if (lastRow?.model) {
+      report.lastResponseModel = lastRow.model;
+    }
   }
   if (sessionName) {
     report.sessionName = sessionName;

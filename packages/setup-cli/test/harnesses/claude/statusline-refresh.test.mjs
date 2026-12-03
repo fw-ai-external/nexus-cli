@@ -18,6 +18,7 @@ import {
   spawnPriceRefresh,
   waitForPricedUsage,
 } from "../../../lib/harnesses/claude/statusline-refresh.mjs";
+import { slashes } from "../../platform.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -593,7 +594,7 @@ describe("spawnPriceRefresh", () => {
         assert.equal(spawns.length, 1);
         const [cmd, argv, opts] = spawns[0];
         assert.equal(cmd, process.execPath);
-        assert.ok(argv[0].endsWith("bin/claude-price-refresh.mjs"));
+        assert.ok(slashes(argv[0]).endsWith("bin/claude-price-refresh.mjs"));
         assert.equal(opts.detached, true);
         assert.equal(opts.stdio, "ignore");
         assert.equal(opts.windowsHide, true);

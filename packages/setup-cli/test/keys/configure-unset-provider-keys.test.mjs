@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { runCli, withTempHome } from "../helpers.mjs";
+import { windowsAppData } from "../platform.mjs";
 import { readGlobalConfig } from "../../lib/config/global-config.mjs";
 import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { opencodeConfigPath, OPENCODE_FIREWORKS_PROVIDER_ID } from "../../lib/harnesses/opencode/core.mjs";
@@ -27,11 +28,13 @@ function harnessFiles(home) {
     opencode: opencodeConfigPath(home),
     pi: piModelsPath(home),
     // Where `vscode on` writes: on Linux, under the XDG_CONFIG_HOME the spawned
-    // CLI gets (withHarnessHome); elsewhere, the OS's own app-data folder
-    // (~/Library/Application Support on macOS), which only HOME decides.
+    // CLI gets (withHarnessHome); on Windows, under the %APPDATA% it gets;
+    // on macOS, ~/Library/Application Support, which only HOME decides.
     vscode: process.platform === "linux"
       ? path.join(home, ".config/Code/User/chatLanguageModels.json")
-      : chatLanguageModelsPath({ home }),
+      : process.platform === "win32"
+        ? path.join(windowsAppData(home).APPDATA, "Code/User/chatLanguageModels.json")
+        : chatLanguageModelsPath({ home }),
   };
 }
 
@@ -78,6 +81,7 @@ async function withHarnessHome(prefix, fn) {
       OPENAI_API_KEY: "",
       XDG_CONFIG_HOME: path.join(home, ".config"),
       NEXUS_VSCODE_SECRET_PLAINTEXT: "1",
+      ...(process.platform === "win32" ? windowsAppData(home) : {}),
     };
     const on = async (harness) => {
       const result = await (await runCli(["login", "--api-key", FIREWORKS_KEY], { home, env }), await runCli([harness, "on", ...(harness === "vscode" ? ["--force"] : [])], { home, env }));

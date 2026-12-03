@@ -4,7 +4,7 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { harnessTestArgs, isolatedChildHome, seedOnCommandCatalog, splitAzureKeyArgs } from "../../helpers.mjs";
+import { IS_WINDOWS, harnessTestArgs, isolatedChildHome, seedOnCommandCatalog, splitAzureKeyArgs } from "../../helpers.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 
 import {
@@ -124,7 +124,8 @@ describe("opencode azure harness", () => {
       // A literal key is stored in opencode.json, so it must be owner-only (0600):
       // no group/other access bits.
       const st = await stat(configPath);
-      assert.equal(st.mode & 0o077, 0o000, "opencode.json should be owner-only (0600) with a literal key");
+      // Windows has no POSIX modes (files always read back 0o666).
+      if (!IS_WINDOWS) assert.equal(st.mode & 0o077, 0o000, "opencode.json should be owner-only (0600) with a literal key");
     });
   });
 

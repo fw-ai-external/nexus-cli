@@ -2,11 +2,36 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import process from "node:process";
+
+// node:sqlite in this process when the runtime has it, else the sqlite3 CLI,
+// so fixtures build without the CLI (stock Windows has none).
+const DatabaseSync = (() => {
+  try {
+    return process.getBuiltinModule?.("node:sqlite")?.DatabaseSync ?? null;
+  } catch {
+    return null;
+  }
+})();
+
+/** Run `sql` against `dbPath`, creating it. */
+export function runCopilotSql(dbPath, sql) {
+  mkdirSync(path.dirname(dbPath), { recursive: true });
+  if (DatabaseSync) {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+    return;
+  }
+  const result = spawnSync("sqlite3", [dbPath], { input: sql, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+}
 
 export function createCopilotDb(dbPath) {
-  mkdirSync(path.dirname(dbPath), { recursive: true });
-  const result = spawnSync("sqlite3", [dbPath], {
-    input: `
+  runCopilotSql(dbPath, `
       CREATE TABLE accounts (id TEXT PRIMARY KEY, parent_account_id TEXT REFERENCES accounts(id));
       CREATE TABLE model_providers (
         id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL,
@@ -18,16 +43,11 @@ export function createCopilotDb(dbPath) {
         model_id TEXT NOT NULL, wire_model TEXT, display_name TEXT NOT NULL,
         max_prompt_tokens INTEGER, max_output_tokens INTEGER, wire_api_override TEXT,
         supported_reasoning_efforts TEXT, UNIQUE (provider_id, model_id));
-    `,
-    encoding: "utf8",
-  });
-  assert.equal(result.status, 0, result.stderr);
+  `);
 }
 
 export function createCopilotStubDb(dbPath) {
-  mkdirSync(path.dirname(dbPath), { recursive: true });
-  const result = spawnSync("sqlite3", [dbPath], {
-    input: `
+  runCopilotSql(dbPath, `
       CREATE TABLE accounts (id TEXT PRIMARY KEY NOT NULL);
       CREATE TABLE model_providers (
         id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL,
@@ -48,8 +68,5 @@ export function createCopilotStubDb(dbPath) {
       INSERT INTO model_providers (id, name) VALUES ('fc-test', 'Fireworks');
       INSERT INTO provider_models (id, provider_id, model_id, display_name)
         VALUES ('test-model', 'fc-test', 'example-model', 'Example model');
-    `,
-    encoding: "utf8",
-  });
-  assert.equal(result.status, 0, result.stderr);
+  `);
 }

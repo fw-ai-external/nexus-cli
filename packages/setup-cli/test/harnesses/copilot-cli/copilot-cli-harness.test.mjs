@@ -92,8 +92,8 @@ describe("copilot-cli config", () => {
     const previous = process.env.COPILOT_HOME;
     process.env.COPILOT_HOME = "/tmp/relocated";
     try {
-      assert.equal(copilotProvidersPath({ home }), path.join("/tmp/relocated", "providers.json"));
-      assert.equal(copilotSettingsPath({ home }), path.join("/tmp/relocated", "settings.json"));
+      assert.equal(copilotProvidersPath({ home }), path.resolve("/tmp/relocated", "providers.json"));
+      assert.equal(copilotSettingsPath({ home }), path.resolve("/tmp/relocated", "settings.json"));
     } finally {
       if (previous === undefined) delete process.env.COPILOT_HOME;
       else process.env.COPILOT_HOME = previous;
