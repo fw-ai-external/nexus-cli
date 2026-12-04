@@ -328,19 +328,63 @@ test("retiring the pre-rename shim job never runs launchctl on Linux", withoutTe
 }));
 
 // ---------------------------------------------------------------------------
-// win32: %APPDATA% data dirs, Task Scheduler XML task, and /Create
+// win32: MSIX package-family data dirs (%LOCALAPPDATA%), %APPDATA% fallback,
+// Task Scheduler XML task, and /Create
 // ---------------------------------------------------------------------------
 
-test("desktop data dirs use %APPDATA% on win32 and keep the macOS/Linux layouts", () => {
+/** The single `claude_*` directory found in a real Claude 18.19841.1.0 install. */
+const FAMILY_DIR = "claude_pzs8sxrjxfjjc";
+
+test("desktop data dirs use %LOCALAPPDATA% on win32 and keep the macOS/Linux layouts", () => {
   const home = path.join(tmpdir(), "fc-win32-home");
+  const localappdata = path.join(home, "AppData", "Local");
   const appdata = path.join(home, "AppData", "Roaming");
-  const env = { APPDATA: appdata };
-  assert.equal(slashes(firstPartyDir(home, { platform: "win32", env, realHome: home })), `${slashes(appdata)}/Claude`);
-  assert.equal(slashes(thirdPartyDir(home, { platform: "win32", env, realHome: home })), `${slashes(appdata)}/Claude-3p`);
-  // --home sandbox: an inherited APPDATA never escapes the redirected home.
-  assert.equal(slashes(firstPartyDir("/sandbox/x", { platform: "win32", env, realHome: home })), "/sandbox/x/AppData/Roaming/Claude");
-  // A relative APPDATA is ignored, like a relative XDG_CONFIG_HOME on Linux.
-  assert.equal(slashes(desktopDataDir(home, "Claude", { platform: "win32", env: { APPDATA: "rel" }, realHome: home })), `${slashes(home)}/AppData/Roaming/Claude`);
+  const env = { LOCALAPPDATA: localappdata, APPDATA: appdata };
+  const opts = { platform: "win32", env, realHome: home };
+  // 3p deployment lives directly under %LOCALAPPDATA%.
+  assert.equal(slashes(thirdPartyDir(home, opts)), `${slashes(localappdata)}/Claude-3p`);
+  // First-party deployment: the single claude_* dir under <LOCALAPPDATA>\Claude-Data.
+  const listPackages = () => ["Temp", "Claude-Data", FAMILY_DIR];
+  assert.equal(
+    slashes(firstPartyDir(home, { ...opts, listPackages })),
+    `${slashes(localappdata)}/Claude-Data/${FAMILY_DIR}`,
+  );
+  // Another name keeps the %APPDATA%\<name> layout.
+  assert.equal(
+    slashes(desktopDataDir(home, "Claude-Dev", opts)),
+    `${slashes(appdata)}/Claude-Dev`,
+  );
+  // --home sandbox: inherited LOCALAPPDATA/APPDATA never escape the redirected home,
+  // and listPackages is never called (no filesystem scan).
+  let scanCalls = 0;
+  const countScan = () => { scanCalls += 1; return []; };
+  assert.equal(
+    slashes(firstPartyDir("/sandbox/x", { ...opts, listPackages: countScan })),
+    "/sandbox/x/AppData/Roaming/Claude",
+  );
+  assert.equal(
+    slashes(thirdPartyDir("/sandbox/x", { ...opts, listPackages: countScan })),
+    "/sandbox/x/AppData/Roaming/Claude-3p",
+  );
+  assert.equal(scanCalls, 0, "listPackages must not be called for a sandboxed home");
+  // Relative APPDATA is ignored, like a relative XDG_CONFIG_HOME on Linux.
+  assert.equal(
+    slashes(desktopDataDir(home, "Claude", { platform: "win32", env: { APPDATA: "rel" }, realHome: home })),
+    `${slashes(home)}/AppData/Roaming/Claude`,
+  );
+  // Missing or relative LOCALAPPDATA skips the whole win32 real-home branch.
+  assert.equal(
+    slashes(firstPartyDir(home, { platform: "win32", env: { APPDATA: appdata }, realHome: home })),
+    `${slashes(home)}/AppData/Roaming/Claude`,
+  );
+  assert.equal(
+    slashes(thirdPartyDir(home, { platform: "win32", env: { APPDATA: appdata }, realHome: home })),
+    `${slashes(home)}/AppData/Roaming/Claude-3p`,
+  );
+  assert.equal(
+    slashes(firstPartyDir(home, { platform: "win32", env: { LOCALAPPDATA: "rel", APPDATA: appdata }, realHome: home })),
+    `${slashes(home)}/AppData/Roaming/Claude`,
+  );
   // macOS and Linux layouts are unchanged.
   assert.equal(slashes(firstPartyDir(home, { platform: "darwin" })), `${slashes(home)}/Library/Application Support/Claude`);
   assert.equal(slashes(thirdPartyDir(home, { platform: "darwin" })), `${slashes(home)}/Library/Application Support/Claude-3p`);
@@ -348,6 +392,72 @@ test("desktop data dirs use %APPDATA% on win32 and keep the macOS/Linux layouts"
   assert.equal(slashes(thirdPartyDir(home, { platform: "linux", env: {} })), `${slashes(home)}/.config/Claude-3p`);
   // win32 stays out of the supported-platform list.
   assert.ok(!SUPPORTED_PLATFORMS.includes("win32"));
+});
+
+test("firstPartyDir scans only <LOCALAPPDATA>\\Claude-Data and ignores non-claude_ entries", () => {
+  const home = path.join(tmpdir(), "fc-win32-scan");
+  const localappdata = path.join(home, "AppData", "Local");
+  const env = { LOCALAPPDATA: localappdata, APPDATA: path.join(home, "AppData", "Roaming") };
+  const scanned = [];
+  // The fake returns noise plus one valid family dir; it must receive exactly
+  // <LOCALAPPDATA>\Claude-Data as its argument.
+  const listPackages = (dir) => {
+    scanned.push(dir);
+    return ["Temp", "Claude-Data", "not-a-package", FAMILY_DIR];
+  };
+  assert.equal(
+    slashes(firstPartyDir(home, { platform: "win32", env, realHome: home, listPackages })),
+    `${slashes(localappdata)}/Claude-Data/${FAMILY_DIR}`,
+  );
+  assert.deepEqual(scanned, [path.join(localappdata, "Claude-Data")]);
+});
+
+test("firstPartyDir falls back to %APPDATA%\\Claude when the package scan is ambiguous or empty", () => {
+  const home = path.join(tmpdir(), "fc-win32-fallback-data");
+  const appdata = path.join(home, "AppData", "Roaming");
+  const env = { LOCALAPPDATA: path.join(home, "AppData", "Local"), APPDATA: appdata };
+  const opts = { platform: "win32", env, realHome: home };
+  // Two claude_* names -> ambiguous, fall back.
+  assert.equal(
+    slashes(firstPartyDir(home, { ...opts, listPackages: () => ["claude_aaa", "claude_bbb"] })),
+    `${slashes(appdata)}/Claude`,
+  );
+  // No claude_* names at all -> fall back.
+  assert.equal(
+    slashes(firstPartyDir(home, { ...opts, listPackages: () => [] })),
+    `${slashes(appdata)}/Claude`,
+  );
+  // Only non-claude_ names -> fall back.
+  assert.equal(
+    slashes(firstPartyDir(home, { ...opts, listPackages: () => ["Temp", "Other"] })),
+    `${slashes(appdata)}/Claude`,
+  );
+});
+
+test("firstPartyDir reads the real filesystem when listPackages is not injected", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fc-win32-readdir-"));
+  try {
+    const local = path.join(dir, "local");
+    const appdata = path.join(dir, "roaming");
+    const dataDir = path.join(local, "Claude-Data");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(path.join(dataDir, FAMILY_DIR));
+    // A plain file named claude_notadir must be ignored by the default reader.
+    await writeFile(path.join(dataDir, "claude_notadir"), "");
+    const env = { LOCALAPPDATA: local, APPDATA: appdata };
+    // No listPackages option: the default readdirSync-based reader runs.
+    assert.equal(
+      slashes(firstPartyDir(dir, { platform: "win32", env, realHome: dir })),
+      `${slashes(dataDir)}/${FAMILY_DIR}`,
+    );
+    // A missing Claude-Data directory yields the %APPDATA%\Claude fallback.
+    const emptyLocal = path.join(dir, "empty-local");
+    await mkdir(emptyLocal);
+    assert.equal(
+      slashes(firstPartyDir(dir, { platform: "win32", env: { LOCALAPPDATA: emptyLocal, APPDATA: appdata }, realHome: dir })),
+      `${slashes(appdata)}/Claude`,
+    );
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("scheduled task XML is an ONLOGON, LeastPrivilege definition with a bounded restart", () => {

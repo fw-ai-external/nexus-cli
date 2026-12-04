@@ -8,6 +8,7 @@ import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { USER_SETTINGS_RELATIVE_PATH } from "../lib/harnesses/claude/core.mjs";
+import { desktopDataDir } from "../lib/harnesses/claude-desktop/lineup.mjs";
 import { OPENCODE_CONFIG_RELATIVE_PATH } from "../lib/harnesses/opencode/core.mjs";
 import { CODEX_CONFIG_RELATIVE_PATH } from "../lib/harnesses/codex/core.mjs";
 import { buildServerlessCatalogSnapshot } from "../lib/fireworks/models.mjs";
@@ -424,6 +425,20 @@ export function isolatedProfileEnv(home) {
 
 export async function withIsolatedProfileEnv(home, fn) {
   return withEnv(isolatedProfileEnv(home), fn);
+}
+
+/**
+ * A harness data dir resolved the way a SPAWNED CLI child resolves it, for a
+ * fixture the parent writes. `runCli` hands the child `isolatedProfileEnv(home)`,
+ * which makes `home` the child's REAL home, while this process still sees the
+ * developer's own home and environment — so computing the same directory with
+ * the ambient env can pick a different root (win32 keeps Claude Desktop's 3p
+ * deployment under %LOCALAPPDATA%, macOS/Linux under the config dir).
+ * @param {string} home
+ * @param {string} name the deployment directory name (`Claude`, `Claude-3p`, ...)
+ */
+export function childDesktopDataDir(home, name) {
+  return desktopDataDir(home, name, { env: isolatedProfileEnv(home), realHome: home });
 }
 
 const HARNESS_TOKENS = new Set([...HARNESSES, ...Object.keys(HARNESS_ALIASES)]);

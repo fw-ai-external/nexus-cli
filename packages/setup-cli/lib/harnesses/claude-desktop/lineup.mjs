@@ -5,6 +5,7 @@
  * pull the CLI's full module graph (a missing runtime package would
  * crash-loop the launchd agent instead of self-healing).
  */
+import { readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -15,14 +16,28 @@ import { autoCatalogEntryId } from "../../fireworks/models.mjs";
  * Claude Desktop's per-deployment data directory (Electron `userData`):
  * - macOS: ~/Library/Application Support/<name>
  * - Linux: $XDG_CONFIG_HOME/<name>, else ~/.config/<name>
- * The app derives the 3p directory as the first-party one plus "-3p", so
- * both deployments share one layout. XDG_CONFIG_HOME is honored only for the
- * real home: `--home <dir>` redirects everything under that dir (tests,
- * sandboxes), and an inherited XDG value would escape it.
- * Other platforms keep the macOS layout; `on` refuses them before any write.
+ * - win32: the MSIX build keeps both deployments under %LOCALAPPDATA%: the 3p
+ *   one in %LOCALAPPDATA%\Claude-3p and the first-party one in
+ *   %LOCALAPPDATA%\Claude-Data\<package family dir> (a single `claude_*`
+ *   directory, e.g. `claude_pzs8sxrjxfjjc`). %APPDATA% holds no Claude data on
+ *   that build, so it stays the fallback for another name and for a machine
+ *   whose Claude-Data layout cannot be read.
+ * On macOS and Linux the app derives the 3p directory as the first-party one
+ * plus "-3p", so both deployments are siblings and share one layout; on win32
+ * the two roots differ, so each name is mapped on its own.
+ * XDG_CONFIG_HOME, %APPDATA% and %LOCALAPPDATA% are honored only for the real
+ * home: `--home <dir>` redirects everything under that dir (tests, sandboxes),
+ * and an inherited value would escape it.
+ * Platforms absent from this list keep the macOS layout; `on` refuses them
+ * before any write (`SUPPORTED_PLATFORMS` still excludes win32 until M10.R18).
+ * @param {string} home
+ * @param {string} name
+ * @param {{ platform?: string, env?: Record<string, string | undefined>, realHome?: string,
+ *   listPackages?: (dir: string) => string[] }} [options]
  */
 export function desktopDataDir(home, name, {
   platform = process.platform, env = process.env, realHome = os.homedir(),
+  listPackages = packageDirs,
 } = {}) {
   if (platform === "linux") {
     const xdg = env.XDG_CONFIG_HOME;
@@ -31,16 +46,60 @@ export function desktopDataDir(home, name, {
     return path.join(base, name);
   }
   if (platform === "win32") {
-    // %APPDATA% is the per-user Roaming directory. As on Linux, the inherited
-    // value only counts for the real home, so `--home <dir>` still keeps
-    // tests and sandboxes inside their own directory.
-    if (env.APPDATA && path.isAbsolute(env.APPDATA)
-      && path.resolve(home) === path.resolve(realHome)) {
-      return path.join(env.APPDATA, name);
+    // %APPDATA% (Roaming) and %LOCALAPPDATA% (Local) are the per-user roots. As
+    // on Linux, the inherited values only count for the real home, so
+    // `--home <dir>` still keeps tests and sandboxes inside their own directory.
+    const real = path.resolve(home) === path.resolve(realHome);
+    const roaming = absoluteEnvDir(env.APPDATA);
+    const local = absoluteEnvDir(env.LOCALAPPDATA);
+    if (!real || !local) return path.join(home, "AppData", "Roaming", name);
+    if (name === "Claude-3p") return path.join(local, "Claude-3p");
+    if (name === "Claude") {
+      const dataDir = path.join(local, "Claude-Data");
+      const family = solePackageDir(dataDir, listPackages);
+      if (family) return path.join(dataDir, family);
+      // No single readable package-family directory: fall through to the old
+      // %APPDATA% layout instead of guessing a directory the app will not use.
     }
-    return path.join(home, "AppData", "Roaming", name);
+    return roaming ? path.join(roaming, name) : path.join(home, "AppData", "Roaming", name);
   }
   return path.join(home, "Library", "Application Support", name);
+}
+
+/** An absolute env value, or null when it is unset, empty, or relative. */
+function absoluteEnvDir(value) {
+  return typeof value === "string" && value && path.isAbsolute(value) ? value : null;
+}
+
+/**
+ * The directory names directly under `dir`. A missing or unreadable directory
+ * lists nothing. `listPackages` stays injectable so a test never scans the real
+ * profile; a junction to a directory still reports as one on Windows.
+ * @param {string} dir
+ * @returns {string[]}
+ */
+function packageDirs(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The single `claude_*` package-family directory under `dir`, or null when none
+ * matches or more than one does. A second match means the machine holds two
+ * installs and we cannot tell which one the app writes, so the caller falls back.
+ * @param {string} dir
+ * @param {(dir: string) => string[]} listPackages
+ * @returns {string | null}
+ */
+function solePackageDir(dir, listPackages) {
+  const matches = (listPackages(dir) ?? [])
+    .filter((entry) => typeof entry === "string" && entry.startsWith("claude_"));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /** The first-party (claude.ai) deployment's data directory. */
