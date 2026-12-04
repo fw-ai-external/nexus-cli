@@ -287,12 +287,17 @@ async function writeWindowsLauncherFile(file, content) {
 /**
  * The only Windows writer of nexus.cmd and nexus.ps1. Writes both launchers
  * into the launcher dir (default %LOCALAPPDATA%\nexus\bin, absolute only).
+ * On non-win32 it is a no-op: it returns `{ skipped: true, reason:
+ * "windows-only" }` without touching the filesystem or environment.
  *
  * @param {string} home
  * @param {{launcherDir?: string, cliPath?: string, nodePath?: string}} [options]
- * @returns {Promise<{launcherDir: string, cliEntry: string, nodePath: string, files: string[]}>}
+ * @returns {Promise<{launcherDir: string, cliEntry: string, nodePath: string, files: string[]} | {skipped: true, reason: string}>}
  */
 export async function writeWindowsLaunchers(home, options = {}) {
+  if (process.platform !== "win32") {
+    return { skipped: true, reason: "windows-only" };
+  }
   const launcherDir = resolveWindowsLauncherDir(options);
   const cliEntry = options.cliPath ?? windowsCliEntry();
   if (!path.isAbsolute(cliEntry)) {
@@ -319,13 +324,18 @@ export async function writeWindowsLaunchers(home, options = {}) {
 
 /**
  * Write the Windows launchers, add the launcher dir to the user Path, and
- * record the install in <home>/<data dir>/windows-install.json.
+ * record the install in <home>/<data dir>/windows-install.json. On non-win32
+ * it is a no-op: it returns `{ skipped: true, reason: "windows-only" }` and
+ * performs no filesystem, Path, registry, or record writes.
  *
  * @param {string} home
  * @param {{launcherDir?: string, cliPath?: string, nodePath?: string, installRoot?: string}} [options]
- * @returns {Promise<{launcherDir: string, pathEntry: string, pathEntryScope: string, pathEntryAdded: boolean, launchers: string[], record: object}>}
+ * @returns {Promise<{launcherDir: string, pathEntry: string, pathEntryScope: string, pathEntryAdded: boolean, launchers: string[], record: object} | {skipped: true, reason: string}>}
  */
 export async function ensureLauncher(home, options = {}) {
+  if (process.platform !== "win32") {
+    return { skipped: true, reason: "windows-only" };
+  }
   const result = await writeWindowsLaunchers(home, options);
   const pathResult = await addUserPathEntry(result.launcherDir);
   const record = {
