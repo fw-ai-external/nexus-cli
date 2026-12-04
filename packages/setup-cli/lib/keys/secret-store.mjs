@@ -171,13 +171,19 @@ async function runHomeScopedEnv(resolvedHome, fn) {
   }
 
   const resolved = resolvedHome.trim();
+  // Windows has no XDG directories. Never touch XDG_DATA_HOME / XDG_CONFIG_HOME /
+  // XDG_STATE_HOME there, not even for the duration of one call: a transient XDG
+  // override would leak into any child process or native addon that reads it.
+  const useXdg = process.platform !== "win32";
   const savedHome = process.env.HOME;
-  const savedXdgData = process.env.XDG_DATA_HOME;
-  const savedXdgConfig = process.env.XDG_CONFIG_HOME;
+  const savedXdgData = useXdg ? process.env.XDG_DATA_HOME : undefined;
+  const savedXdgConfig = useXdg ? process.env.XDG_CONFIG_HOME : undefined;
 
   process.env.HOME = resolved;
-  process.env.XDG_DATA_HOME = path.join(resolved, ".local", "share");
-  process.env.XDG_CONFIG_HOME = path.join(resolved, ".config");
+  if (useXdg) {
+    process.env.XDG_DATA_HOME = path.join(resolved, ".local", "share");
+    process.env.XDG_CONFIG_HOME = path.join(resolved, ".config");
+  }
 
   keychainModule = null;
   keychainModulePromise = null;
@@ -196,12 +202,16 @@ async function runHomeScopedEnv(resolvedHome, fn) {
       process.env.HOME = savedHome;
     }
     if (savedXdgData === undefined) {
-      delete process.env.XDG_DATA_HOME;
+      if (useXdg) {
+        delete process.env.XDG_DATA_HOME;
+      }
     } else {
       process.env.XDG_DATA_HOME = savedXdgData;
     }
     if (savedXdgConfig === undefined) {
-      delete process.env.XDG_CONFIG_HOME;
+      if (useXdg) {
+        delete process.env.XDG_CONFIG_HOME;
+      }
     } else {
       process.env.XDG_CONFIG_HOME = savedXdgConfig;
     }
@@ -892,6 +902,54 @@ function pickNativeBackendId(backends) {
 }
 
 /**
+ * Stable, machine-readable secret-backend ids used by `nexus status`.
+ * @type {readonly ["windows-credential-manager", "macos-keychain", "libsecret", "encrypted-file", "plaintext-file", "unavailable"]}
+ */
+export const SECRET_BACKEND_IDS = Object.freeze([
+  "windows-credential-manager",
+  "macos-keychain",
+  "libsecret",
+  "encrypted-file",
+  "plaintext-file",
+  "unavailable",
+]);
+
+/**
+ * Map a `detectSecretBackend()` result onto one of `SECRET_BACKEND_IDS`.
+ * Never throws; anything unrecognized becomes "unavailable".
+ * @param {{ backend?: string, nativeId?: string | null } | null | undefined} detection
+ * @returns {(typeof SECRET_BACKEND_IDS)[number]}
+ */
+export function canonicalSecretBackendId(detection) {
+  const backend = detection?.backend ?? "";
+  if (backend === "file") {
+    return "encrypted-file";
+  }
+  if (backend === "plaintext") {
+    return "plaintext-file";
+  }
+  if (backend === "keychain") {
+    const native = detection?.nativeId ?? "";
+    if (native === "native-macos" || native === "macos") {
+      return "macos-keychain";
+    }
+    if (native === "native-windows" || native === "windows") {
+      return "windows-credential-manager";
+    }
+    if (native === "native-linux" || native === "secret-service") {
+      return "libsecret";
+    }
+    // Keychain detected but the id is unknown: fall back to the host platform.
+    return process.platform === "darwin"
+      ? "macos-keychain"
+      : process.platform === "win32"
+        ? "windows-credential-manager"
+        : "libsecret";
+  }
+  return "unavailable";
+}
+
+/**
  * Apply Nexus's backend override to cross-keychain by setting the
  * upstream `TS_KEYCHAIN_BACKEND` env before cross-keychain initializes its
  * active backend. The Nexus override ALWAYS wins over a pre-existing
@@ -1123,6 +1181,7 @@ export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.e
     return {
       backend: "keychain",
       label: nativeBackendLabel(nativeId),
+      nativeId,
       forced: true,
     };
   }
@@ -1135,6 +1194,7 @@ export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.e
     return {
       backend: "keychain",
       label: nativeBackendLabel(nativeId),
+      nativeId,
     };
   }
   if (hasFile) {

@@ -156,7 +156,13 @@ export async function runStatusCommand(ctx) {
       activeKeySource: source,
       // When the web app said when the stored key expires (ISO 8601), else null.
       keyExpiresAt: keyExpiresAt || null,
-      environment,
+      // The static platform guess in system/environment.mjs is replaced by the
+      // probed id from detectSecretBackend, so every reported secret backend is
+      // one of SECRET_BACKEND_IDS.
+      environment: {
+        ...environment,
+        secretStorage: { ...environment.secretStorage, backend: summary.backendId, probed: true },
+      },
       residency: residency === null
         ? null
         : { value: residency, inferenceHost: residencyInferenceHost(residency) || "api.fireworks.ai" },
@@ -324,7 +330,7 @@ function printEnvironment(environment) {
 function printStorage(summary, source) {
   printSectionHeader("Storage");
   printField("Config ref", summary.configRef);
-  printField("Secret backend", summary.backendLabel);
+  printField("Secret backend", summary.backendId);
   if (summary.location && summary.keychainPresent) {
     printField("Location", summary.location);
   }
