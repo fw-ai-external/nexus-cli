@@ -141,7 +141,27 @@ describe("cli-path", () => {
       const cmd = keyExportCommand(home, "darwin");
       assert.ok(cmd.startsWith(`${shellQuote(stableNodeExec(process.execPath))} `));
       assert.match(cmd, /--home /);
-      assert.match(cmd, /nexus\.mjs --home .+ key export --stored-only$/);
+      if (process.platform === "win32") {
+        // Windows host paths contain spaces, so the POSIX shell quoting used
+        // by the "darwin" platform argument wraps each path in single quotes.
+        // Rebuild the command with the same quoteCommandForPlatform call that
+        // keyExportCommand uses and compare exactly.
+        const expected = quoteCommandForPlatform(
+          [
+            stableNodeExec(process.execPath),
+            realpathSync(entry),
+            "--home",
+            home,
+            "key",
+            "export",
+            "--stored-only",
+          ],
+          "darwin",
+        );
+        assert.equal(cmd, expected);
+      } else {
+        assert.match(cmd, /nexus\.mjs --home .+ key export --stored-only$/);
+      }
     });
   });
 
