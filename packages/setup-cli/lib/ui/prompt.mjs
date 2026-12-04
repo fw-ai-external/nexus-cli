@@ -33,7 +33,8 @@ function fitWidth(line, width) {
   if (plain.length <= width) {
     return line;
   }
-  return `${plain.slice(0, Math.max(0, width - 1))}…`;
+  const ellipsis = symbols.ellipsis;
+  return `${plain.slice(0, Math.max(0, width - ellipsis.length))}${ellipsis}`;
 }
 
 /**
@@ -321,13 +322,13 @@ function renderRows({ items, index, pageSize, renderRow }) {
   const { start, end } = windowFor(items, index, pageSize);
   const rows = [];
   if (start > 0) {
-    rows.push(dim(`  ↑ ${start} more`));
+    rows.push(dim(`  ${symbols.arrowUp} ${start} more`));
   }
   for (let i = start; i < end; i += 1) {
     rows.push(renderRow(items[i], i === index, i));
   }
   if (end < items.length) {
-    rows.push(dim(`  ↓ ${items.length - end} more`));
+    rows.push(dim(`  ${symbols.arrowDown} ${items.length - end} more`));
   }
   return rows;
 }
@@ -375,7 +376,7 @@ export async function promptSelect({
           ? `${accent(symbols.pointer, output)} ${choice.name}`
           : `  ${choice.name}`),
       }),
-      dim("↑/↓ move · 1-9 select · Enter confirm · Esc cancel"),
+      dim(`${symbols.arrowUp}/${symbols.arrowDown} move · 1-9 select · Enter confirm · Esc cancel`),
     ],
     onKey: (seq) => {
       if (seq === KEY.UP) {
@@ -517,7 +518,7 @@ export async function promptSearch({
     output,
     renderLines: () => {
       const lines = [
-        `${accent("?", output)} ${bold(message)} ${term}${accent("▏", output)}`,
+        `${accent("?", output)} ${bold(message)} ${term}${accent(symbols.cursor, output)}`,
       ];
       if (matches.length === 0) {
         lines.push(dim("  (no matches — Backspace to widen)"));
@@ -538,7 +539,7 @@ export async function promptSearch({
           lines.push(dim(`  ${detail}`));
         }
       }
-      lines.push(dim("Type to filter · ↑/↓ move · Enter select · Esc cancel"));
+      lines.push(dim(`Type to filter · ${symbols.arrowUp}/${symbols.arrowDown} move · Enter select · Esc cancel`));
       return lines;
     },
     onKey: (seq) => {
