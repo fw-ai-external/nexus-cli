@@ -34,6 +34,10 @@ test('release artifacts: zip contents, SHA256SUMS format, npm pack files', (t) =
   // Parse the ZIP central directory in pure Node.
   const names = parseZipNames(zipBuf);
   assert.ok(names.includes('packages/setup-cli/bin/nexus.mjs'), 'zip must contain packages/setup-cli/bin/nexus.mjs');
+  assert.ok(names.includes('packages/setup-cli/README.md'), 'zip must contain packages/setup-cli/README.md');
+  assert.ok(names.includes('packages/setup-cli/LICENSE'), 'zip must contain packages/setup-cli/LICENSE');
+  const modNames = names.filter((n) => n.startsWith('packages/setup-cli/mods/'));
+  assert.ok(modNames.length > 0, 'zip must contain entries under packages/setup-cli/mods/');
   for (const name of names) {
     assert.ok(name.startsWith('packages/setup-cli/'), `unexpected entry outside durable tree: ${name}`);
   }

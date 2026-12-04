@@ -1,5 +1,5 @@
 // Build nexus-cli-<version>.zip containing the durable tree:
-//   packages/setup-cli/bin/**, packages/setup-cli/lib/**, packages/setup-cli/package.json
+//   packages/setup-cli/bin/**, packages/setup-cli/lib/**, packages/setup-cli/mods/**, packages/setup-cli/package.json, packages/setup-cli/README.md, packages/setup-cli/LICENSE
 // Pure Node ZIP writer (zlib deflateRaw + local headers + central directory). No dependencies.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -67,11 +67,26 @@ function walk(dirAbs, zipPrefix, entries) {
 const entries = [];
 walk(path.join(repoRoot, 'packages', 'setup-cli', 'bin'), 'packages/setup-cli/bin/', entries);
 walk(path.join(repoRoot, 'packages', 'setup-cli', 'lib'), 'packages/setup-cli/lib/', entries);
+walk(path.join(repoRoot, 'packages', 'setup-cli', 'mods'), 'packages/setup-cli/mods/', entries);
+const readmePath = path.join(repoRoot, 'packages', 'setup-cli', 'README.md');
+const licensePath = path.join(repoRoot, 'packages', 'setup-cli', 'LICENSE');
 entries.push({
   abs: pkgPath,
   name: 'packages/setup-cli/package.json',
   mtime: fs.statSync(pkgPath).mtime,
   size: fs.statSync(pkgPath).size,
+});
+entries.push({
+  abs: readmePath,
+  name: 'packages/setup-cli/README.md',
+  mtime: fs.statSync(readmePath).mtime,
+  size: fs.statSync(readmePath).size,
+});
+entries.push({
+  abs: licensePath,
+  name: 'packages/setup-cli/LICENSE',
+  mtime: fs.statSync(licensePath).mtime,
+  size: fs.statSync(licensePath).size,
 });
 entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
