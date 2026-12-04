@@ -9,10 +9,22 @@ describe("withKeyringTimeout", () => {
     assert.equal(value, "ok");
   });
 
-  it("rejects with KeyringTimeoutError when the operation exceeds the timeout", async () => {
+  it("rejects with KeyringTimeoutError when the operation exceeds the timeout", async (t) => {
+    // Deterministic: fake the clock instead of really waiting KEYRING_OP_TIMEOUT_MS.
+    // The bound under test stays the product constant; only the wait is virtual.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
     const slow = new Promise(() => {});
+    const pending = withKeyringTimeout(slow, "hanging-setPassword");
+
+    // Still pending one tick short of the bound: the timer, not luck, drives the result.
+    t.mock.timers.tick(KEYRING_OP_TIMEOUT_MS - 1);
+    assert.equal(await Promise.race([pending.then(() => "settled"), Promise.resolve("pending")]), "pending");
+
+    // Reach the deadline and drive the timeout path.
+    t.mock.timers.tick(1);
     await assert.rejects(
-      () => withKeyringTimeout(slow, "hanging-setPassword"),
+      () => pending,
       (error) => {
         assert.ok(error instanceof KeyringTimeoutError);
         assert.equal(error.name, "KeyringTimeoutError");
