@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { readFile, rename, rm } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
@@ -641,6 +641,80 @@ function installRuntimeDepsWithNpm(execFile, setupDir) {
 }
 
 /**
+ * Windows keeps a file locked for a moment after the process that used it
+ * exits, so the old install directory (`cli.previous`) can outlive the delete
+ * that follows a successful swap. When that happens the directory is renamed
+ * aside and its path recorded here; the next update deletes the recorded
+ * directories before it changes anything.
+ *
+ * The record sits next to the install root (`<install root>.deferred-cleanup.json`)
+ * rather than in the state directory: cleanup then needs no extra directory to
+ * exist, and the leftover paths stay visible for manual removal.
+ */
+const DEFERRED_CLEANUP_SUFFIX = "deferred-cleanup.json";
+
+function deferredCleanupPath(installDir) {
+  return `${installDir}.${DEFERRED_CLEANUP_SUFFIX}`;
+}
+
+/** Recorded leftover directories, or [] when there is no record to read. */
+async function readDeferredCleanup(installDir) {
+  try {
+    const parsed = JSON.parse(await readFile(deferredCleanupPath(installDir), "utf8"));
+    const directories = Array.isArray(parsed?.directories) ? parsed.directories : [];
+    return directories.filter((dir) => typeof dir === "string" && dir.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** Writes the record, or removes it when nothing is left to clean up. */
+async function writeDeferredCleanup(installDir, directories) {
+  if (directories.length === 0) {
+    await rm(deferredCleanupPath(installDir), { force: true });
+    return;
+  }
+  await writeFile(deferredCleanupPath(installDir), `${JSON.stringify({ directories }, null, 2)}\n`, "utf8");
+}
+
+/** Adds a leftover directory to the record, keeping what is already there. */
+async function recordDeferredCleanup(installDir, directory) {
+  const directories = await readDeferredCleanup(installDir);
+  if (!directories.includes(directory)) {
+    directories.push(directory);
+  }
+  await writeDeferredCleanup(installDir, directories);
+}
+
+/**
+ * Deletes directories an earlier update could not delete. A second failure is
+ * tolerated: the record stays and the next update tries again, because a
+ * leftover directory must never fail an update.
+ *
+ * @returns {Promise<string[]>} directories still left behind
+ */
+async function runDeferredCleanup(installDir) {
+  const directories = await readDeferredCleanup(installDir);
+  if (directories.length === 0) {
+    return [];
+  }
+  const remaining = [];
+  for (const directory of directories) {
+    try {
+      await rm(directory, { recursive: true, force: true });
+    } catch {
+      remaining.push(directory);
+    }
+  }
+  try {
+    await writeDeferredCleanup(installDir, remaining);
+  } catch {
+    return directories;
+  }
+  return remaining;
+}
+
+/**
  * Update path for tarball installs (no .git): check the published version over
  * HTTPS, and when it differs, download the tarball into a staging directory
  * and swap it in — the same staging/swap pattern install.sh uses, so a failed
@@ -669,6 +743,13 @@ async function runTarballUpdate({
   renameDir,
   fetchImpl,
 }) {
+  // Clear out anything an earlier update could not delete, before this update
+  // changes the install. A leftover directory never fails the update.
+  const stillLeft = await runDeferredCleanup(installDir);
+  if (stillLeft.length > 0) {
+    infoFn(`Old install directory could not be removed yet: ${stillLeft.join(", ")}`);
+  }
+
   const before = await readVersion(installDir);
   if (before) {
     infoFn(`Current version: v${before}`);
@@ -835,7 +916,32 @@ async function runTarballUpdate({
   } catch (error) {
     throw await restorePrevious(error.message, DEPS_FAILED_HINT);
   }
-  await rm(previous, { recursive: true, force: true });
+  // The new install is in place and usable from here, so a directory Windows
+  // will not let go of must not fail the update: on win32 the old directory is
+  // renamed aside, recorded, and deleted at the next update. Elsewhere the
+  // delete stays as it was, so a failure there still fails the update.
+  let deferredPrevious = "";
+  if (process.platform === "win32") {
+    try {
+      await rm(previous, { recursive: true, force: true });
+    } catch {
+      deferredPrevious = `${previous}-${Date.now()}`;
+      try {
+        await renameDir(previous, deferredPrevious);
+      } catch {
+        // Even the rename failed: record the original path so the next update
+        // still retries it.
+        deferredPrevious = previous;
+      }
+      try {
+        await recordDeferredCleanup(installDir, deferredPrevious);
+      } catch {
+        // Recording is best-effort; the update itself already succeeded.
+      }
+    }
+  } else {
+    await rm(previous, { recursive: true, force: true });
+  }
 
   // Rebake the Windows launchers against the release that just took its place:
   // both the CLI entry the launchers point at and the recorded version moved
@@ -861,6 +967,15 @@ async function runTarballUpdate({
     } else {
       successFn(`Nexus CLI updated successfully${after ? ` (v${after})` : ""}.`);
     }
+  }
+
+  // The update succeeded: report the old directory that Windows would not
+  // release, so the user knows what to delete if the next update cannot.
+  if (deferredPrevious) {
+    infoFn(
+      `The old install could not be deleted and is kept at ${deferredPrevious}. `
+      + "It is removed automatically at the next update, or delete it now.",
+    );
   }
 
   await printNotes({
