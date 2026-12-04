@@ -664,10 +664,21 @@ export async function startShimServiceWin32(options = {}) {
     systemChangesAllowed(opts);
     const run = opts.run ?? runExec;
     const file = await startupLauncherPath(opts.startupDir, opts.taskName);
-    // Pass the launcher path bare because execFile quotes it and cmd.exe rejects escaped quotes.
-    await run("cmd.exe", ["/c", file], {
-      timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+    // `start /b` hands the launcher to a new process and returns, so the shim
+    // outlives this call and `on` goes straight on to the port check. The
+    // runner pipes the launcher's stdio and settles only when those pipes
+    // close, which is when the shim stops, so the result is not awaited.
+    // `timeout: 0` keeps a kill timer off the event loop, and unreffing the
+    // child and its streams lets the CLI exit while the shim runs. A launch
+    // that never happens surfaces as the port check that follows, not as an
+    // error from here. The launcher path stays bare: the runner quotes it.
+    const launch = run("cmd.exe", ["/d", "/s", "/c", "start", '""', "/b", file], {
+      timeout: 0, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true,
     });
+    launch.child?.unref();
+    launch.child?.stdout?.unref();
+    launch.child?.stderr?.unref();
+    launch.catch(() => {});
     return { mechanism: status.mechanism };
   }
   throw new Error(

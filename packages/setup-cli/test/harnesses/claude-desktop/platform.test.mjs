@@ -49,15 +49,26 @@ const NEEDS_UID = { skip: IS_WINDOWS && "launchctl/systemctl helpers need a POSI
 /** Fake command runner: records invocations, replays scripted outputs. */
 function fakeRunner(script = {}) {
   const calls = [];
+  const argv = [];
   const run = async (cmd, args) => {
-    const argv = [cmd, ...args];
-    calls.push(argv.join(" "));
-    const key = argv.slice(0, 2).join(" ");
-    const reply = script[key] ?? script[argv.join(" ")];
+    const list = [cmd, ...args];
+    calls.push(list.join(" "));
+    argv.push(list);
+    const key = list.slice(0, 2).join(" ");
+    const reply = script[key] ?? script[list.join(" ")];
     if (reply instanceof Error) throw reply;
     return { stdout: typeof reply === "string" ? reply : "", stderr: "" };
   };
-  return { run, calls };
+  return { run, calls, argv };
+}
+
+/** Fails when `promise` has not settled within `ms`: the start must not wait. */
+function settlesWithin(promise, ms, message) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -581,13 +592,40 @@ test("the Startup-folder fallback is installed and reported when Task Scheduler 
     assert.equal(status.startupLauncher, true);
     assert.equal(status.mechanism, "startup-folder");
     assert.ok(calls.some((c) => c.startsWith("schtasks /Create /XML ")), calls.join("\n"));
-    // Starting the fallback runs the launcher; stopping removes it.
+    // Starting the fallback runs the launcher detached and returns at once;
+    // stopping removes it.
     const started = fakeRunner({ "schtasks /Query": absent });
     await startShimServiceWin32({ startupDir, run: started.run, allowSystemChanges: true });
-    assert.ok(started.calls.some((c) => c.startsWith("cmd.exe /c ")), started.calls.join("\n"));
-    const startCmd = started.calls.find((c) => c.startsWith("cmd.exe /c "));
-    assert.ok(startCmd, started.calls.join("\n"));
-    assert.ok(!startCmd.includes('\\"'), `cmd.exe args must not carry escaped quotes: ${startCmd}`);
+    // The launcher path is one bare argument: the runner adds the quotes, and
+    // `start /b` must not be waited for or the shim never gets the call back.
+    const startCmd = started.argv.find(([cmd]) => cmd === "cmd.exe");
+    assert.deepEqual(startCmd, [
+      "cmd.exe", "/d", "/s", "/c", "start", '""', "/b", launcher,
+    ], `detached launch with a bare launcher path: ${JSON.stringify(startCmd)}`);
+    assert.equal(
+      startCmd.filter((arg) => arg === launcher).length, 1,
+      "the launcher path reaches the runner as a single, unquoted argument",
+    );
+    // The start is fire and forget: a launcher that never finishes must not
+    // hold `on`, and the child must be released so the CLI can exit while the
+    // shim runs.
+    const released = [];
+    const pending = new Promise(() => {});
+    pending.child = {
+      unref: () => released.push("child"),
+      stdout: { unref: () => released.push("stdout") },
+      stderr: { unref: () => released.push("stderr") },
+    };
+    const scripted = fakeRunner({ "schtasks /Query": absent });
+    // Not async: an async wrapper would drop the `.child` the start unreffs.
+    const stubborn = (cmd, args) => (cmd === "cmd.exe" ? pending : scripted.run(cmd, args));
+    const startedResult = await settlesWithin(
+      startShimServiceWin32({ startupDir, run: stubborn, allowSystemChanges: true }),
+      500,
+      "the start waited for the launcher to finish",
+    );
+    assert.equal(startedResult.mechanism, "startup-folder");
+    assert.deepEqual(released, ["child", "stdout", "stderr"], "the launch is unreffed");
     await stopShimServiceWin32({ startupDir, run: fakeRunner({ "schtasks /Query": absent }).run, allowSystemChanges: true });
     await assert.rejects(stat(launcher), /ENOENT/);
   } finally {
