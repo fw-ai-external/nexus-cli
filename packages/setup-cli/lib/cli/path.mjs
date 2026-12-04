@@ -4,6 +4,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { stableNodeExec } from "../system/node-exec.mjs";
+import { quoteCommand } from "./quote.mjs";
 
 /**
  * Absolute path to the Nexus CLI entrypoint for apiKeyHelper / shell hooks.
@@ -13,9 +14,24 @@ import { stableNodeExec } from "../system/node-exec.mjs";
  * @param {string} [home]
  */
 export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
-  const launcher = home ? path.join(home, ".local/bin/nexus") : "";
-  if (launcher && existsSync(launcher)) {
-    return realpath(launcher);
+  if (process.platform === "win32") {
+    // Windows launcher directory (M5.R15): %LOCALAPPDATA%\nexus\bin.
+    // Never the extension-less bash launcher.
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) {
+      const binDir = path.join(localAppData, "nexus", "bin");
+      for (const name of ["nexus.cmd", "nexus.ps1"]) {
+        const candidate = path.join(binDir, name);
+        if (existsSync(candidate)) {
+          return realpath(candidate);
+        }
+      }
+    }
+  } else {
+    const launcher = home ? path.join(home, ".local/bin/nexus") : "";
+    if (launcher && existsSync(launcher)) {
+      return realpath(launcher);
+    }
   }
 
   const argvPath = process.argv[1];
@@ -34,11 +50,25 @@ export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process
  */
 export function keyExportCommand(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   const cliPath = resolveCliPath(home);
-  const homeFlag = home ? ` --home ${shellQuote(home)}` : "";
-  if (cliPath.endsWith(".mjs")) {
-    return `${shellQuote(stableNodeExec(process.execPath))} ${shellQuote(cliPath)}${homeFlag} key export --stored-only`;
+  const values = cliPath.endsWith(".mjs")
+    ? [stableNodeExec(process.execPath), cliPath]
+    : [cliPath];
+  if (home) {
+    values.push("--home", home);
   }
-  return `${shellQuote(cliPath)}${homeFlag} key export --stored-only`;
+  values.push("key", "export", "--stored-only");
+  return quoteCommandForPlatform(values, process.platform);
+}
+
+/**
+ * Platform-aware wrapper around quoteCommand: quotes each value with the
+ * shell that matches the platform (cmd on win32, POSIX shell quoting
+ * otherwise) and joins the values with single spaces.
+ * @param {string[]} values
+ * @param {string} [platform]
+ */
+export function quoteCommandForPlatform(values, platform = process.platform) {
+  return quoteCommand(values, { platform, shell: platform === "win32" ? "cmd" : "sh" });
 }
 
 /** @param {string} p */
