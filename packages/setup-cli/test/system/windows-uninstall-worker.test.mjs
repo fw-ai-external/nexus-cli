@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { before, it } from "node:test";
 import { removeUninstallPaths, windowsCleanupScript } from "../../lib/system/windows-uninstall.mjs";
@@ -92,6 +92,28 @@ it("PowerShell worker preserves a reinstall staged while the CLI PID is alive", 
     assert.equal(await readFile(path.join(staged, "new.node"), "utf8"), "new installation");
     assert.equal(await readFile(launcher, "utf8"), "new launcher");
     assert.equal(existsSync(cli), true);
+  });
+});
+
+it("PowerShell worker deletes the deferred ~/.fireconnect junction before its target", async (t) => {
+  await withTempHome("windows-worker-junction-", async (home) => {
+    const executable = powershell(t, home);
+    if (!executable) return;
+    const { root, launcher } = await seed(home);
+    const junction = path.join(home, ".fireconnect");
+    await symlink(root, junction, process.platform === "win32" ? "junction" : "dir");
+    const parent = await parentProcess(t, home);
+    const cleanup = await worker(t, executable, home, [junction, root, launcher], parent.child.pid, Date.now());
+    await cleanup.waiting();
+    assert.equal(existsSync(junction), true);
+    await parent.exit();
+    const stdout = await cleanup.done;
+    assert.doesNotMatch(stdout, /Skipping cleanup/);
+    assert.match(stdout, /Nexus CLI exited; allowing the launcher to return\./);
+    await assert.rejects(lstat(junction), { code: "ENOENT" }, "the junction itself is removed, not left dangling");
+    assert.equal(existsSync(root), false);
+    assert.equal(existsSync(launcher), false);
+    t.diagnostic("Junction scheduled first and removed as a link; its target and the launcher removed after parent exit");
   });
 });
 
@@ -265,5 +287,27 @@ it("PowerShell worker detects a same-size backdated modification despite another
     assert.match(await cleanup.done, /Skipping cleanup because files changed/);
     assert.equal(await readFile(file, "utf8"), "new installation");
     assert.equal(existsSync(launcher), true);
+  });
+});
+
+it("worker script and payload carry no PATH or registry edit instruction", async (t) => {
+  await withTempHome("windows-worker-no-env-", async (home) => {
+    const { root, paths } = await seed(home);
+    const script = await windowsCleanupScript(paths, process.pid, Date.now(), [root]);
+    assert.doesNotMatch(script, /SetEnvironmentVariable|\[Environment\]|HKCU|HKLM|HKEY_|reg add|reg delete|\$env:PATH|registry/i);
+    const encoded = script.match(/FromBase64String\('([^']+)'\)/)[1];
+    const payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+    assert.deepEqual(Object.keys(payload).sort(), ["cleanupDir", "creationTimes", "paths", "pid", "scheduledAt", "snapshots"]);
+    for (const snapshot of payload.snapshots) assert.deepEqual(Object.keys(snapshot).sort(), ["path", "signature"]);
+    const executable = powershell(t, home);
+    if (!executable) return;
+    const parent = await parentProcess(t, home);
+    const cleanup = await worker(t, executable, home, paths, parent.child.pid, Date.now());
+    await cleanup.waiting();
+    await parent.exit();
+    const stdout = await cleanup.done;
+    assert.doesNotMatch(stdout, /PATH|HKCU|HKEY|registry|SetEnvironmentVariable/i);
+    assert.match(stdout, /Waiting for Nexus CLI to exit\./);
+    assert.match(stdout, /Nexus CLI exited; allowing the launcher to return\./);
   });
 });

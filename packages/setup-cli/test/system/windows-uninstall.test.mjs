@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { existsSync, lstatSync } from "node:fs";
+import { mkdir, readFile, symlink, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { removeUninstallPaths, windowsCleanupScript } from "../../lib/system/windows-uninstall.mjs";
@@ -54,6 +54,22 @@ async function seed(home) {
   return { cli, launcher, config, paths: [cli, launcher, config, path.join(home, ".nexus")] };
 }
 
+/**
+ * Reduce PATH to the Node install directory so the command cannot reach
+ * powershell.exe. The real HKCU uninstall entry is then never read or
+ * deleted and the real PowerShell profile is never touched, mirroring the
+ * sandbox used by test/cli/uninstall-windows.test.mjs.
+ */
+async function withSandboxedPath(fn) {
+  const previous = process.env.PATH;
+  process.env.PATH = path.dirname(process.execPath);
+  try {
+    return await fn();
+  } finally {
+    process.env.PATH = previous;
+  }
+}
+
 describe("Windows uninstall cleanup", () => {
   it("defers only process-owned paths, preserving the shared bin and PATH", async () => {
     await withTempHome("windows uninstall 用户 $ & % [x] '", async (home) => {
@@ -101,6 +117,26 @@ describe("Windows uninstall cleanup", () => {
     });
   });
 
+  it("defers the ~/.fireconnect junction first and hands it to the worker", async () => {
+    await withTempHome("uninstall-junction-", async (home) => {
+      const { cli, launcher, config, paths } = await seed(home);
+      const junction = path.join(home, ".fireconnect");
+      await symlink(path.join(home, ".nexus"), junction, process.platform === "win32" ? "junction" : "dir");
+      const fake = fakeSpawn();
+      const result = await removeUninstallPaths(home, [...paths, junction], {
+        platform: "win32", spawnProcess: fake.spawnProcess, env: { SystemRoot: "C:\\Windows" }, pid: 1234,
+      });
+      assert.deepEqual(result.failures, []);
+      assert.deepEqual(result.deferred, [junction, cli, launcher, path.join(home, ".nexus")]);
+      assert.equal(existsSync(config), false);
+      assert.equal(lstatSync(junction).isSymbolicLink(), true, "the junction is deferred, not deleted now");
+      const { payload } = await decodeCall(fake.calls[0]);
+      assert.deepEqual(payload.paths, [junction, path.join(home, ".nexus"), launcher], "the junction is scheduled before its target");
+      assert.deepEqual(payload.snapshots.map((entry) => entry.path), [junction, path.join(home, ".nexus"), launcher]);
+      for (const entry of payload.snapshots) assert.match(entry.signature, /^[a-f0-9]{64}$/);
+    });
+  });
+
   for (const platform of ["linux", "darwin"]) {
     it(`keeps ${platform} removal synchronous`, async () => {
       await withTempHome("uninstall-posix-", async (home) => {
@@ -132,7 +168,16 @@ describe("Windows uninstall cleanup", () => {
         assert.deepEqual(result.deferred, []);
         assert.equal(result.failures.length, 3);
         assert.match(result.failures[0].message, /Could not schedule removal after exit/);
+        for (const failure of result.failures) {
+          assert.ok(
+            failure.message.includes(`Remove it manually: Remove-Item -LiteralPath '${failure.path}' -Force -Recurse`),
+            `the manual cleanup command must name the exact path: ${failure.message}`,
+          );
+        }
+        const cli = path.join(home, ".nexus", "cli");
+        assert.ok(result.failures.some((failure) => failure.path === cli), "the install directory is reported for manual cleanup");
         assert.equal(existsSync(launcher), true);
+        assert.equal(existsSync(cli), true, "an unschedulable directory is left for manual cleanup");
       });
     });
   }
@@ -178,7 +223,7 @@ describe("Windows uninstall cleanup", () => {
         const fake = fakeSpawn();
         try {
           process.exitCode = undefined;
-          await withIsolatedProfileEnv(home, () => runUninstallCommand({ home, force: true }, {
+          await withIsolatedProfileEnv(home, () => withSandboxedPath(() => runUninstallCommand({ home, force: true }, {
             cleanupPaths: (base, paths) => removeUninstallPaths(base, paths, {
               platform: "win32", spawnProcess: fake.spawnProcess,
               remove: async (file, options) => {
@@ -186,7 +231,8 @@ describe("Windows uninstall cleanup", () => {
                 return rm(file, options);
               },
             }),
-          }));
+            checkProcesses: async () => ({ moduleInspection: true }),
+          })));
           assert.equal(process.exitCode ?? 0, failRemoval ? 1 : 0);
           assert.match(output.join("\n"), /scheduled for removal after this process exits/);
           if (failRemoval) assert.match(output.join("\n"), /unrelated removal denied/);
@@ -195,6 +241,31 @@ describe("Windows uninstall cleanup", () => {
         } finally {
           process.exitCode = priorExitCode;
         }
+      });
+    });
+  }
+
+  for (const [label, flags] of [["--force", { force: true }], ["--force-cleanup", { force: true, forceCleanup: true }]]) {
+    it(`still refuses a proven process blocker with ${label}`, async () => {
+      await withTempHome("uninstall-blocker-", async (home) => {
+        const { cli, launcher } = await seed(home);
+        let cleanupCalls = 0;
+        const blocker = new Error("Cannot uninstall Nexus CLI while other processes are using ~/.nexus/cli:\n  nexus.exe (PID 4242)\nStop the listed processes, then rerun `nexus uninstall`.");
+        let caught;
+        try {
+          await withIsolatedProfileEnv(home, () => withSandboxedPath(() => runUninstallCommand({ home, ...flags }, {
+            cleanupPaths: async () => { cleanupCalls += 1; return { failures: [], deferred: [] }; },
+            checkProcesses: async (base) => { assert.equal(base, home); throw blocker; },
+          })));
+        } catch (error) {
+          caught = error;
+        }
+        assert.ok(caught instanceof Error, "a proven blocker refuses the uninstall");
+        assert.match(caught.message, /Cannot uninstall Nexus CLI while other processes are using ~\/\.nexus\/cli/);
+        assert.equal(caught, blocker, "the proven blocker is rethrown as-is, never rewritten as an inspection failure");
+        assert.equal(cleanupCalls, 0, "a proven blocker stops the run before any file cleanup");
+        assert.equal(existsSync(cli), true);
+        assert.equal(existsSync(launcher), true);
       });
     });
   }
