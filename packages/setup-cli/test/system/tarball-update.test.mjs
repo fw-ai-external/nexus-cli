@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -222,6 +224,7 @@ describe("commit-pinned updates", () => {
         preflight: async () => ({ proceed: true }), getClaudeAdapter: () => ({}),
         printBannerFn: () => {}, infoFn: () => {}, successFn: () => {},
         finalize: async () => {}, printNotes: async () => {}, runtimeDepsPresent: () => true,
+        checkProcesses: async () => ({ moduleInspection: true }),
         ...extra,
       });
       try { await check({ home, setup, fetchImpl, requests, upgrade }); }
@@ -456,6 +459,7 @@ describe("bounded updates", () => {
           home, dataDirBlocked: () => false, readRemoteVersion: async () => "1.0.0",
           downloadTarball: (staging) => downloadCliTarball(staging, { url }),
           preflight: async () => ({ proceed: true }), printBannerFn: () => {}, infoFn: () => {},
+          checkProcesses: async () => ({ moduleInspection: true }),
         }), /Update failed: could not download/);
         assert.equal(await readFile(installed, "utf8"), "original");
         assert.deepEqual(await readdir(path.join(home, ".nexus")), ["cli"]);
@@ -467,6 +471,320 @@ describe("bounded updates", () => {
     await withTempHome("update-extract-limits-", async (staging) => {
       await assert.rejects(extractCliTarball(gzipTarball(tarEntry("example/file", Buffer.alloc(4096))), staging, { maxExpandedBytes: 1024 }), /oversized/);
       await assert.rejects(extractCliTarball(gzipTarball(...Array.from({ length: 4 }, () => tarEntry("example/link", Buffer.alloc(0), "2"))), staging, { maxEntries: 3 }), /entry count/);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M12 lifecycle guards: held-open old install, deferred-cleanup retry, the
+// cwd guard, Windows lock-error mapping, and the launcher rebake after update.
+// ---------------------------------------------------------------------------
+
+const PWSH = process.env.NEXUS_TEST_PWSH || "pwsh";
+const HAS_PWSH = spawnSync(PWSH, ["-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+  { stdio: "ignore", timeout: 30000 }).status === 0;
+// Real Windows lock semantics (and therefore pwsh FileShare.None holds) exist
+// only on win32 hosts; the other lifecycle cases run everywhere.
+const NEEDS_WINDOWS_LOCK = process.platform === "win32" && HAS_PWSH;
+
+function psQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/** Forces process.platform for one test, like the cli-path suite does. */
+async function withPlatform(value, body) {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", {
+    value,
+    configurable: true,
+    enumerable: descriptor ? descriptor.enumerable : true,
+  });
+  try {
+    return await body();
+  } finally {
+    if (descriptor) Object.defineProperty(process, "platform", descriptor);
+  }
+}
+
+/** Holds a file open with no sharing from a pwsh child until released. */
+function startFileHold(file, workDir) {
+  const id = randomUUID();
+  const ready = path.join(workDir, `hold-ready-${id}`);
+  const release = path.join(workDir, `hold-release-${id}`);
+  const script = [
+    `$fs = [System.IO.File]::Open(${psQuote(file)}, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)`,
+    `Set-Content -Path ${psQuote(ready)} -Value 'ready'`,
+    `while (-not (Test-Path -LiteralPath ${psQuote(release)})) { Start-Sleep -Milliseconds 50 }`,
+    "$fs.Close()",
+    "$fs.Dispose()",
+  ].join("\n");
+  const child = spawn(PWSH, ["-NoProfile", "-NonInteractive", "-Command", script], { stdio: "ignore", windowsHide: true });
+  child.on("error", () => {});
+  return { child, ready, release };
+}
+
+async function waitUntil(predicate, { timeoutMs = 60000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("timed out waiting for condition");
+}
+
+async function releaseHold(hold) {
+  await writeFile(hold.release, "go");
+  await Promise.race([
+    new Promise((resolve) => hold.child.once("close", resolve)),
+    waitUntil(() => hold.child.exitCode !== null || hold.child.signalCode !== null, { timeoutMs: 10000 }),
+  ]);
+}
+
+function releaseArchive(version, marker) {
+  return gzipTarball(
+    tarEntry("example/packages/setup-cli/package.json", Buffer.from(JSON.stringify({ version, dependencies: {} }))),
+    tarEntry("example/packages/setup-cli/package-lock.json", Buffer.from("fixture-lock")),
+    tarEntry("example/packages/setup-cli/bin/nexus.mjs", Buffer.from(marker)),
+  );
+}
+
+async function seedTarballInstall(home, { version = "0.9.0", marker = "original" } = {}) {
+  const install = path.join(home, ".nexus", "cli");
+  const setup = path.join(install, "packages/setup-cli");
+  await mkdir(path.join(setup, "bin"), { recursive: true });
+  await writeFile(path.join(setup, "package.json"), JSON.stringify({ version, dependencies: {} }));
+  await writeFile(path.join(setup, "package-lock.json"), "fixture-lock");
+  await writeFile(path.join(setup, "bin/nexus.mjs"), marker);
+  return install;
+}
+
+/** runUpgradeCommand deps that fake the network, process check, and prompts. */
+function lifecycleUpgradeDeps(home, extra = {}) {
+  return {
+    home,
+    dataDirBlocked: () => false,
+    readRemoteVersion: async () => "1.0.0",
+    downloadTarball: (staging) => downloadCliTarball(staging, { fetchImpl: fakeFetchFor(releaseArchive("1.0.0", "replacement")) }),
+    preflight: async () => ({ proceed: true }),
+    getClaudeAdapter: () => ({}),
+    printBannerFn: () => {}, infoFn: () => {}, successFn: () => {},
+    finalize: async () => {}, printNotes: async () => {},
+    runtimeDepsPresent: () => true,
+    checkProcesses: async () => ({ moduleInspection: true }),
+    entryPath: "",
+    ...extra,
+  };
+}
+
+describe("update lifecycle guards", () => {
+  it("keeps a held-open old install: update succeeds, defers cleanup, exit 0", { timeout: 120000, skip: !NEEDS_WINDOWS_LOCK }, async () => {
+    await withTempHome("m12-held-open-", async (home) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "m12-held-root-"));
+      const install = path.join(home, ".nexus", "cli");
+      await seedTarballInstall(home);
+      const savedLocalAppData = process.env.LOCALAPPDATA;
+      process.env.LOCALAPPDATA = path.join(root, "AppData");
+      const infos = [];
+      let hold = null;
+      try {
+        const renameDir = async (from, to) => {
+          if (from === install + ".previous" && hold) {
+            // The deferred rename aside: the lock moment has passed, so the
+            // handle goes first and the timestamped rename then succeeds.
+            await releaseHold(hold);
+            hold = null;
+          }
+          await rename(from, to);
+          if (from.startsWith(`${install}.download-`)) {
+            // Swap done; the old tree is now under `previous` and a program
+            // holds one of its files open, so the post-swap delete must fail.
+            hold = startFileHold(path.join(install + ".previous", "packages/setup-cli/bin/nexus.mjs"), root);
+            await waitUntil(async () => existsSync(hold.ready));
+          }
+        };
+        await runUpgradeCommand(lifecycleUpgradeDeps(home, {
+          infoFn: (message) => infos.push(message),
+          renameDir,
+        }));
+        // Exit 0: the promise resolved even though the old tree could not go.
+        assert.equal(await readFile(path.join(install, "packages/setup-cli/bin/nexus.mjs"), "utf8"), "replacement");
+        const leftover = infos.find((message) => /could not be deleted/.test(message));
+        assert.ok(leftover, `deferred-cleanup message missing; infos: ${JSON.stringify(infos)}`);
+        assert.match(leftover, /\.previous-\d+/);
+        const deferredDir = leftover.match(/(\S+\.previous-\d+)/)[1];
+        assert.ok(existsSync(deferredDir), "timestamped leftover directory should still exist");
+        const recordPath = `${install}.deferred-cleanup.json`;
+        assert.ok(existsSync(recordPath), "deferred-cleanup record should exist");
+        const record = JSON.parse(await readFile(recordPath, "utf8"));
+        assert.deepEqual(record.directories, [deferredDir]);
+        assert.deepEqual((await readdir(path.join(home, ".nexus"))).sort(),
+          ["cli", "cli.deferred-cleanup.json", "windows-install.json", path.basename(deferredDir)].sort());
+      } finally {
+        if (hold) await releaseHold(hold).catch(() => {});
+        if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+        else process.env.LOCALAPPDATA = savedLocalAppData;
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("a second update removes the leftover cli.previous-<timestamp> directory", async () => {
+    await withTempHome("m12-second-update-", async (home) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "m12-second-root-"));
+      const savedLocalAppData = process.env.LOCALAPPDATA;
+      process.env.LOCALAPPDATA = path.join(root, "AppData");
+      try {
+        const install = await seedTarballInstall(home);
+        const leftover = `${install}.previous-1700000000000`;
+        await mkdir(path.join(leftover, "packages/setup-cli/bin"), { recursive: true });
+        await writeFile(path.join(leftover, "packages/setup-cli/bin/nexus.mjs"), "old leftover");
+        await writeFile(`${install}.deferred-cleanup.json`, `${JSON.stringify({ directories: [leftover] }, null, 2)}\n`);
+        await runUpgradeCommand(lifecycleUpgradeDeps(home));
+        assert.equal(existsSync(leftover), false, "leftover directory should be deleted");
+        assert.equal(existsSync(`${install}.deferred-cleanup.json`), false, "record should be removed once empty");
+        assert.equal(await readFile(path.join(install, "packages/setup-cli/bin/nexus.mjs"), "utf8"), "replacement");
+        assert.deepEqual((await readdir(path.join(home, ".nexus"))).sort(), ["cli", "windows-install.json"]);
+      } finally {
+        if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+        else process.env.LOCALAPPDATA = savedLocalAppData;
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("refuses to swap from a shell inside the install root and changes nothing", async () => {
+    await withTempHome("m12-cwd-guard-", async (home) => {
+      const install = await seedTarballInstall(home);
+      const infos = [];
+      await assert.rejects(
+        runUpgradeCommand(lifecycleUpgradeDeps(home, {
+          infoFn: (message) => infos.push(message),
+          getCwd: () => path.join(install, "packages", "setup-cli", "bin"),
+        })),
+        (error) => {
+          assert.match(error.message, /Update stopped: your current directory is inside the Nexus CLI install/);
+          assert.match(error.message, /Change to another directory, such as your home directory, then run the update again/);
+          return true;
+        },
+      );
+      // Nothing changed: old install intact, no leftovers, no staging, no record.
+      assert.equal(await readFile(path.join(install, "packages/setup-cli/bin/nexus.mjs"), "utf8"), "original");
+      assert.deepEqual(await readdir(path.join(home, ".nexus")), ["cli"]);
+      assert.equal(existsSync(`${install}.deferred-cleanup.json`), false);
+      assert.equal(infos.some((message) => /Downloading/.test(message)), false);
+    });
+  });
+
+  for (const code of ["EPERM", "EBUSY", "EACCES"]) {
+    it(`maps a win32 ${code} on the swap renames to the holds-it-open message`, async () => {
+      await withPlatform("win32", async () => {
+        await withTempHome(`m12-lock-${code}-`, async (home) => {
+          const install = await seedTarballInstall(home);
+          const expected =
+            `Nexus could not replace ${install} because another program holds it open. `
+            + "Close Nexus CLI and any harness that uses it, then retry.";
+
+          // Failure moving the current install aside (first rename).
+          const lockFirst = async (from) => {
+            if (from === install) {
+              const error = new Error(`locked: ${code}`);
+              error.code = code;
+              throw error;
+            }
+            await rename(from, path.join(home, "unused-target"));
+          };
+          await assert.rejects(
+            runUpgradeCommand(lifecycleUpgradeDeps(home, { renameDir: lockFirst })),
+            (error) => { assert.equal(error.message, expected); return true; },
+          );
+          assert.equal(await readFile(path.join(install, "packages/setup-cli/bin/nexus.mjs"), "utf8"), "original");
+
+          // Failure moving the downloaded release into place (second rename):
+          // the previous install must be put back, then the same message.
+          const lockSecond = async (from, to) => {
+            if (from.startsWith(`${install}.download-`)) {
+              const error = new Error(`locked: ${code}`);
+              error.code = code;
+              throw error;
+            }
+            await rename(from, to);
+          };
+          await assert.rejects(
+            runUpgradeCommand(lifecycleUpgradeDeps(home, { renameDir: lockSecond })),
+            (error) => { assert.equal(error.message, expected); return true; },
+          );
+          assert.equal(await readFile(path.join(install, "packages/setup-cli/bin/nexus.mjs"), "utf8"), "original");
+          assert.equal(existsSync(`${install}.previous`), false);
+          assert.equal(existsSync(`${install}.deferred-cleanup.json`), false);
+        });
+      });
+    });
+  }
+
+  it("keeps the synchronous delete off win32: a failed cleanup fails the update", { skip: !NEEDS_WINDOWS_LOCK }, async () => {
+    await withPlatform("linux", async () => {
+      await withTempHome("m12-linux-sync-delete-", async (home) => {
+        const root = await mkdtemp(path.join(os.tmpdir(), "m12-linux-root-"));
+        const install = await seedTarballInstall(home);
+        let hold = null;
+        try {
+          const renameDir = async (from, to) => {
+            await rename(from, to);
+            if (from.startsWith(`${install}.download-`)) {
+              hold = startFileHold(path.join(install + ".previous", "packages/setup-cli/bin/nexus.mjs"), root);
+              await waitUntil(async () => existsSync(hold.ready));
+            }
+          };
+          await assert.rejects(
+            runUpgradeCommand(lifecycleUpgradeDeps(home, { renameDir })),
+            /EBUSY|busy or locked/,
+          );
+          // No deferral off win32: no record, and the old tree was not kept.
+          assert.equal(existsSync(`${install}.deferred-cleanup.json`), false);
+          assert.equal(existsSync(install + ".previous"), true, "old tree still undeleted");
+        } finally {
+          if (hold) await releaseHold(hold).catch(() => {});
+          await rm(root, { recursive: true, force: true });
+        }
+      });
+    });
+  });
+
+  it("rebakes nexus.cmd against the new CLI path after the update", async () => {
+    await withPlatform("win32", async () => {
+      await withTempHome("m12-rebake-", async (home) => {
+        const root = await mkdtemp(path.join(os.tmpdir(), "m12-rebake-root-"));
+        const launcherDir = path.join(root, "AppData", "nexus", "bin");
+        const savedLocalAppData = process.env.LOCALAPPDATA;
+        process.env.LOCALAPPDATA = path.join(root, "AppData");
+        try {
+          const { writeWindowsLaunchers } = await import("../../lib/system/launchers.mjs");
+          const oldEntry = path.join(root, "old-cli", "packages/setup-cli/bin/nexus.mjs");
+          await writeWindowsLaunchers(home, { launcherDir, cliPath: oldEntry });
+          const cmdFile = path.join(launcherDir, "nexus.cmd");
+          const before = await readFile(cmdFile, "utf8");
+          assert.ok(before.includes(oldEntry), "pre-baked launcher should point at the old CLI path");
+          const beforeMtime = (await stat(cmdFile)).mtimeMs;
+
+          const install = await seedTarballInstall(home);
+          await runUpgradeCommand(lifecycleUpgradeDeps(home, {
+            getCwd: () => home,
+          }));
+
+          const pkgRoot = path.resolve(import.meta.dirname, "..", "..");
+          const newEntry = path.resolve(pkgRoot, "bin", "nexus.mjs");
+          const after = await readFile(cmdFile, "utf8");
+          assert.notEqual(after, before, "launcher bytes should change after the update");
+          assert.ok(after.includes(newEntry), `launcher should point at the new CLI path (${newEntry})`);
+          assert.equal(after.includes(oldEntry), false, "old CLI path should be gone");
+          assert.ok((await stat(cmdFile)).mtimeMs >= beforeMtime);
+          assert.equal(await readFile(path.join(install, "packages/setup-cli/bin/nexus.mjs"), "utf8"), "replacement");
+        } finally {
+          if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+          else process.env.LOCALAPPDATA = savedLocalAppData;
+          await rm(root, { recursive: true, force: true });
+        }
+      });
     });
   });
 });
