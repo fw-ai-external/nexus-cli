@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chmod, lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { withTempHome } from "../../helpers.mjs";
 import {
@@ -143,5 +144,82 @@ test("database reads: does not require the file owner to match the current user"
       mocked.mock.restore();
     }
     assert.equal((await lstat(dbPath)).mode & 0o777, 0o644);
+  });
+});
+
+/* ensureItemTable resolves to undefined on every path (node:sqlite or the CLI),
+ * so "the existing table was reused" is asserted by the absence of a throw and
+ * by the pre-existing row still being there afterwards. */
+test("database ensures: an existing ItemTable under a held write lock is not a permission error", async () => {
+  await withTempHome("vscdb-ensure-lock-", async (home) => {
+    const dbPath = path.join(home, "state.vscdb");
+    const builder = new DatabaseSync(dbPath);
+    try {
+      builder.exec("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);");
+      builder.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run("example", "original");
+    } finally {
+      builder.close();
+    }
+
+    // A second connection takes the write lock and holds it for about a second,
+    // which the product's own 5000 ms busy timeout absorbs.
+    const holder = new DatabaseSync(dbPath);
+    let ensured = false;
+    try {
+      holder.exec("PRAGMA busy_timeout = 5000");
+      holder.exec("BEGIN IMMEDIATE");
+      holder.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run("locked", "pending");
+      const pending = ensureItemTable(dbPath).then(() => true);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      holder.exec("ROLLBACK");
+      ensured = await pending;
+    } finally {
+      try {
+        holder.exec("ROLLBACK");
+      } catch {
+        // The transaction may already be rolled back.
+      }
+      holder.close();
+    }
+
+    assert.equal(ensured, true);
+    const reader = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(reader.prepare("SELECT value FROM ItemTable WHERE key = ?").get("example").value, "original");
+      assert.equal(reader.prepare("SELECT COUNT(*) AS n FROM ItemTable").get().n, 1);
+    } finally {
+      reader.close();
+    }
+  });
+});
+
+test("database reads: a WAL read finishes inside the busy timeout while a writer holds the lock", async () => {
+  await withTempHome("vscdb-wal-read-", async (home) => {
+    const dbPath = path.join(home, "state.vscdb");
+    const builder = new DatabaseSync(dbPath);
+    try {
+      builder.exec("PRAGMA journal_mode = WAL");
+      builder.exec("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);");
+      builder.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run("example", "original");
+    } finally {
+      builder.close();
+    }
+
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec("PRAGMA busy_timeout = 5000");
+      writer.exec("BEGIN IMMEDIATE");
+      writer.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run("locked", "pending");
+      const started = Date.now();
+      assert.equal(await readItemTableValue(dbPath, "example"), "original");
+      assert.ok(Date.now() - started < 4000, "read should finish inside the 5000 ms busy timeout");
+    } finally {
+      try {
+        writer.exec("ROLLBACK");
+      } catch {
+        // The transaction may already be rolled back.
+      }
+      writer.close();
+    }
   });
 });
