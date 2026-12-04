@@ -17,6 +17,8 @@ import { windowsSystem32 } from "../system/win-command.mjs";
 
 const ICACLS_TIMEOUT_MS = 10_000;
 const WHOAMI_TIMEOUT_MS = 5_000;
+/** whoami switches that print one CSV row: name and SID, no header. */
+const WHOAMI_USER_ARGS = ["/user", "/fo", "csv", "/nh"];
 
 /** `%SystemRoot%\System32\icacls.exe`, defaulting to the standard location. */
 export function resolveIcaclsPath({ env = process.env } = {}) {
@@ -29,21 +31,33 @@ function envValue(env, name) {
   return key === undefined ? undefined : env[key];
 }
 
-/** Current account as DOMAIN\USERNAME, or via System32\whoami.exe as fallback. */
-function resolveCurrentUser({ env = process.env, run = spawnSync, system32 } = {}) {
+/**
+ * Security identifier of the current account, via System32\whoami.exe
+ * `/user /fo csv /nh`. CSV output looks like:
+ *   "ACME\alice","S-1-5-21-1234-5678-9012-1001"
+ * A SID is required to grant safely: a name that does not resolve makes
+ * icacls fail the grant while still honouring the other switches.
+ * @returns {string | undefined} the bare SID, or undefined when unproven.
+ */
+function resolveCurrentUserSid({ env = process.env, run = spawnSync, system32 } = {}) {
+  const dir = system32 ?? windowsSystem32({ env });
+  const result = runSystemTool(path.win32.join(dir, "whoami.exe"), WHOAMI_USER_ARGS, WHOAMI_TIMEOUT_MS, run);
+  if (!result || result.error || result.status !== 0) return undefined;
+  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  // Take the last SID-shaped token: the CSV name column comes first, and the
+  // greedy digit group keeps the full RID (a truncated SID fails the grant).
+  const sids = stdout.match(/S-1-(?:\d+-)+\d+/g);
+  return sids && sids.length > 0 ? sids[sids.length - 1] : undefined;
+}
+
+/** Current account as DOMAIN\USERNAME, used only when no SID can be proven. */
+function resolveCurrentUser({ env = process.env } = {}) {
   const user = envValue(env, "USERNAME");
   if (typeof user === "string" && user.length > 0) {
     const domain = envValue(env, "DOMAIN");
     return typeof domain === "string" && domain.length > 0 ? `${domain}\\${user}` : user;
   }
-  const result = run(path.win32.join(system32 ?? windowsSystem32({ env }), "whoami.exe"), [], {
-    windowsHide: true,
-    timeout: WHOAMI_TIMEOUT_MS,
-    encoding: "utf8",
-  });
-  if (!result || result.error || result.status !== 0) return undefined;
-  const name = typeof result.stdout === "string" ? result.stdout.trim() : "";
-  return name.length > 0 ? name : undefined;
+  return undefined;
 }
 
 function runSystemTool(exe, args, timeoutMs, run) {
@@ -55,8 +69,27 @@ function runSystemTool(exe, args, timeoutMs, run) {
 }
 
 /**
- * Remove inherited ACEs and grant full control to the current user only:
- * `icacls <path> /inheritance:r /grant:r "<user>":F`.
+ * True only when a system-tool run is proven to have done its work: a clean
+ * exit status and no refused files. icacls can exit 0 while reporting
+ * "Failed processing 1 files", which is exactly the case that used to empty
+ * a directory's ACL.
+ */
+function toolSucceeded(result) {
+  if (!result || result.error || result.status !== 0) return false;
+  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  return !/Failed processing\s+[1-9]/.test(stdout);
+}
+
+/**
+ * Two-phase owner-only ACL, ordered so the directory can never end up with
+ * zero ACEs:
+ *   1. `icacls <path> /grant:r "*<SID>":F`  -- grant first, and prove it.
+ *   2. `icacls <path> /inheritance:r`       -- only after the grant succeeded.
+ * A combined `/inheritance:r /grant:r` call is unsafe: icacls applies the
+ * switches independently, so an unresolvable account name strips inheritance
+ * and then fails the grant, leaving an unreadable directory.
+ * The principal argument is passed as a plain string: node quotes argv on
+ * Windows, so embedded quote characters would reach icacls as literal quotes.
  * Never throws; any failure reports "failed" so callers can record it.
  * @returns {"owner-only" | "failed"}
  */
@@ -69,11 +102,19 @@ export function applyOwnerOnlyAcl(targetPath, {
   if (platform !== "win32") return "failed";
   try {
     if (typeof targetPath !== "string" || targetPath.length === 0) return "failed";
-    const user = resolveCurrentUser({ env, run, system32 });
-    if (!user) return "failed";
-    const result = runSystemTool(path.win32.join(system32 ?? windowsSystem32({ env }), "icacls.exe"),
-      [targetPath, "/inheritance:r", "/grant:r", `${user}:F`], ICACLS_TIMEOUT_MS, run);
-    if (!result || result.error || result.status !== 0) return "failed";
+    const icacls = path.win32.join(system32 ?? windowsSystem32({ env }), "icacls.exe");
+    const sid = resolveCurrentUserSid({ env, run, system32 });
+    // "*<SID>" makes icacls resolve the account by SID. Fall back to the
+    // environment account only when no SID could be proven.
+    const principal = sid ? `*${sid}` : resolveCurrentUser({ env });
+    if (!principal) return "failed";
+    // Phase 1: grant. Nothing is removed until this is proven.
+    const granted = runSystemTool(icacls, [targetPath, "/grant:r", `${principal}:F`], ICACLS_TIMEOUT_MS, run);
+    if (!toolSucceeded(granted)) return "failed";
+    // Phase 2: strip inheritance. If this fails the list keeps inherited ACEs,
+    // which is still readable, unlike an empty descriptor.
+    const stripped = runSystemTool(icacls, [targetPath, "/inheritance:r"], ICACLS_TIMEOUT_MS, run);
+    if (!toolSucceeded(stripped)) return "failed";
     return "owner-only";
   } catch {
     return "failed";
