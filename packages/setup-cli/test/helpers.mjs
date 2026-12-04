@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,14 +30,81 @@ process.env.NEXUS_TEST_CLAUDE_KEYCHAIN ??= "";
 process.env.NEXUS_CACHE_DIR ??= mkdtempSync(path.join(os.tmpdir(), "fc-cache-"));
 
 /**
+ * Delete leftover throwaway profile/cache dirs from os.tmpdir() when the process
+ * exits. Safe to call more than once: the handler is registered only once.
+ */
+let tempProfileCleanupRegistered = false;
+
+/**
+ * Register an exit handler that deletes leftover "fc-profile-global-*" and
+ * "fc-cache-global-*" directories from os.tmpdir(). The handler is synchronous,
+ * because "exit" handlers cannot await. Errors are ignored: a still-running child
+ * may hold a file.
+ */
+export function registerTempProfileCleanup() {
+  if (tempProfileCleanupRegistered) {
+    return;
+  }
+  tempProfileCleanupRegistered = true;
+  process.on("exit", () => {
+    // Prefixes come from test/global-setup.mjs.
+    let entries;
+    try {
+      entries = readdirSync(os.tmpdir());
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.startsWith("fc-profile-global-") && !entry.startsWith("fc-cache-global-")) {
+        continue;
+      }
+      try {
+        rmSync(path.join(os.tmpdir(), entry), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        // Ignore: a still-running child may hold a file.
+      }
+    }
+  });
+}
+
+// The throwaway dirs come from test/global-setup.mjs, which runs before any
+// spec imports this file, so arm the cleanup as soon as this module loads.
+registerTempProfileCleanup();
+
+/**
+ * Set environment variables for the duration of `fn`, then restore the exact
+ * previous state (a key that was unset is deleted again). Works with sync or
+ * async callbacks. Restores run even when `fn` throws.
+ * @param {Record<string, string | undefined>} overrides an `undefined` value deletes the key
+ * @param {() => T | Promise<T>} fn
+ * @returns {Promise<T>}
+ * @template T
+ */
+export async function withEnv(overrides, fn) {
+  const previous = Object.fromEntries(
+    Object.keys(overrides).map((key) => [key, process.env[key]]),
+  );
+  try {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return await fn();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
  * Persist a catalog snapshot for CLI children using this home.
  * @param {string} home
  * @param {object[]} apiModels flat serverless API rows
  */
 export function seedServerlessCatalogCache(home, apiModels) {
-  const prevHome = process.env.HOME;
-  process.env.HOME = home;
-  try {
+  return withEnv({ HOME: home }, async () => {
     if (readCatalogCache()?.snapshot) {
       return;
     }
@@ -52,11 +119,10 @@ export function seedServerlessCatalogCache(home, apiModels) {
         supportsToolsById: new Map(),
       };
     cacheServerlessCatalogSnapshot(snapshot);
-  } finally {
-    process.env.HOME = prevHome;
+  }).finally(() => {
     // Avoid leaking the snapshot into unrelated tests.
     setServerlessCatalogSnapshot(null);
-  }
+  });
 }
 
 /**
@@ -101,17 +167,7 @@ export const TEST_SECRET_STORE_ENV = {
 };
 
 export async function withoutEnvFireworksKey(fn) {
-  const prev = process.env.FIREWORKS_API_KEY;
-  delete process.env.FIREWORKS_API_KEY;
-  try {
-    return await fn();
-  } finally {
-    if (prev === undefined) {
-      delete process.env.FIREWORKS_API_KEY;
-    } else {
-      process.env.FIREWORKS_API_KEY = prev;
-    }
-  }
+  return withEnv({ FIREWORKS_API_KEY: undefined }, fn);
 }
 
 export const GLM_LATEST = "glm-latest";
@@ -285,19 +341,7 @@ export async function withTempHome(prefix, fn) {
  * @returns {Promise<T>}
  */
 export async function withTempHomeEnv(prefix, fn) {
-  return withTempHome(prefix, async (home) => {
-    const prevHome = process.env.HOME;
-    process.env.HOME = home;
-    try {
-      return await fn(home);
-    } finally {
-      if (prevHome === undefined) {
-        delete process.env.HOME;
-      } else {
-        process.env.HOME = prevHome;
-      }
-    }
-  });
+  return withTempHome(prefix, (home) => withEnv({ HOME: home }, () => fn(home)));
 }
 
 /**
@@ -311,20 +355,13 @@ export async function withLinuxSshEnv(fn) {
   if (process.platform !== "linux") {
     return fn(false);
   }
-  const prev = {
-    SSH_CONNECTION: process.env.SSH_CONNECTION,
-    NEXUS_KEY_STORAGE: process.env.NEXUS_KEY_STORAGE,
-  };
-  process.env.SSH_CONNECTION = "203.0.113.1 12345 198.51.100.2 22";
-  delete process.env.NEXUS_KEY_STORAGE;
-  try {
-    return await fn(true);
-  } finally {
-    if (prev.SSH_CONNECTION === undefined) delete process.env.SSH_CONNECTION;
-    else process.env.SSH_CONNECTION = prev.SSH_CONNECTION;
-    if (prev.NEXUS_KEY_STORAGE === undefined) delete process.env.NEXUS_KEY_STORAGE;
-    else process.env.NEXUS_KEY_STORAGE = prev.NEXUS_KEY_STORAGE;
-  }
+  return withEnv(
+    {
+      SSH_CONNECTION: "203.0.113.1 12345 198.51.100.2 22",
+      NEXUS_KEY_STORAGE: undefined,
+    },
+    () => fn(true),
+  );
 }
 
 /**
@@ -386,17 +423,7 @@ export function isolatedProfileEnv(home) {
 }
 
 export async function withIsolatedProfileEnv(home, fn) {
-  const env = isolatedProfileEnv(home);
-  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
-  Object.assign(process.env, env);
-  try {
-    return await fn();
-  } finally {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
+  return withEnv(isolatedProfileEnv(home), fn);
 }
 
 const HARNESS_TOKENS = new Set([...HARNESSES, ...Object.keys(HARNESS_ALIASES)]);
@@ -491,9 +518,7 @@ export function runFireconnect(args, env = {}) {
 }
 
 export async function seedKeychainConfig(home, apiKey) {
-  const prevHome = process.env.HOME;
-  process.env.HOME = home;
-  try {
+  return withEnv({ HOME: home }, async () => {
     // The in-memory secret store keeps module-global backend state; reset it so
     // this seed initializes for THIS home (otherwise a prior seed's home stays
     // pinned in-process and this key lands in the wrong sandbox's store).
@@ -501,13 +526,7 @@ export async function seedKeychainConfig(home, apiKey) {
     resetSecretStoreForTests();
     const { persistApiKeyToKeychain } = await import("../lib/keys/api-key.mjs");
     await persistApiKeyToKeychain(home, apiKey);
-  } finally {
-    if (prevHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = prevHome;
-    }
-  }
+  });
 }
 
 export async function runCli(args, { home = isolatedChildHome(), env = {}, installGate = false } = {}) {

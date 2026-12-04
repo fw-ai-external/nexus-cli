@@ -21,6 +21,11 @@ delete process.env.COLORTERM;
 process.env.NEXUS_TEST ??= "1";
 process.env.NEXUS_SECRET_STORE ??= "memory";
 
+// A developer shell can export a real FIREWORKS_API_KEY, and every child
+// inherits process.env, so a spec that expects no key would reach the live
+// account. `??=` keeps a value a spec exported for its own child.
+process.env.FIREWORKS_API_KEY ??= "";
+
 // Point the persisted catalog cache at a throwaway dir for EVERY test process,
 // not just the ones that import test/helpers.mjs. Catalog lookups lazy-load this
 // file, so without it a spec that never touches the cache would read (and price
