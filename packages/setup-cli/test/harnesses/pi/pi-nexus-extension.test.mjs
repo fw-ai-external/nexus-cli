@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { after, describe, it } from "node:test";
 
 import { piSettingsPath } from "../../../lib/harnesses/pi/core.mjs";
 import {
@@ -266,8 +266,18 @@ describe("Pi Ultra-fast badge", () => {
 
 /** A fresh copy of the extension as `pi on` installs it, loaded from its folder the way Pi loads it. */
 async function installedExtension() {
-  const { settingsPath } = await seedHome();
-  assert.equal(await installPiExtension(settingsPath), true);
+  const { home, settingsPath } = await seedHome();
+  // On Windows the privacy check accepts folders inside the user profile, and
+  // os.homedir() reads USERPROFILE (HOME does not count there). Point it at the
+  // sandbox home for the install call, then restore.
+  const savedUserProfile = process.env.USERPROFILE;
+  process.env.USERPROFILE = home;
+  try {
+    assert.equal(await installPiExtension(settingsPath), true);
+  } finally {
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
+  }
   const { default: extension } = await import(pathToFileURL(path.join(piExtensionDir(settingsPath), "index.js")).href);
   const handlers = {};
   extension({ on: (name, fn) => { handlers[name] = fn; } });
@@ -331,8 +341,40 @@ describe("Pi Ultra-fast badge, installed copy", () => {
   });
 });
 
+// Harnesses must not talk to the live gateway. mock-gateway.mjs is a
+// standalone server that prints "URL=http://127.0.0.1:<port>" when ready;
+// spawn it once and point every child CLI run at it via NEXUS_GATEWAY_URL.
+let mockGateway;
+let mockGatewayChild;
+function ensureMockGateway() {
+  if (!mockGateway) {
+    const entry = fileURLToPath(new URL("../../mock-gateway.mjs", import.meta.url));
+    mockGateway = new Promise((resolve, reject) => {
+      mockGatewayChild = spawn(process.execPath, [entry], { stdio: ["ignore", "pipe", "pipe"] });
+      let buffer = "";
+      mockGatewayChild.stdout.setEncoding("utf8");
+      mockGatewayChild.stdout.on("data", (chunk) => {
+        buffer += chunk;
+        const match = buffer.match(/URL=(\S+)/);
+        if (match) resolve(match[1]);
+      });
+      mockGatewayChild.stderr.resume();
+      mockGatewayChild.on("error", reject);
+      mockGatewayChild.on("exit", (code) => {
+        if (code !== 0) reject(new Error(`mock gateway exited with code ${code}`));
+      });
+    });
+  }
+  return mockGateway;
+}
+
+after(() => {
+  mockGatewayChild?.kill();
+});
+
 async function run(args, env) {
-  const result = await runFireconnect(args, env);
+  const gatewayUrl = await ensureMockGateway();
+  const result = await runFireconnect(args, { ...env, NEXUS_GATEWAY_URL: gatewayUrl });
   assert.equal(result.code, 0, `${args.join(" ")}: ${result.stderr}`);
   return result;
 }
