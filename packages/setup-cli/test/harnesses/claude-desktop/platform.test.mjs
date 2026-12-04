@@ -1,24 +1,37 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 
 import {
   SHIM_AGENT_LABEL,
+  SHIM_RESTART_COUNT,
+  SHIM_RESTART_INTERVAL,
+  SHIM_TASK_NAME,
   SUPPORTED_PLATFORMS,
   buildLaunchAgentPlist,
+  buildScheduledTaskXml,
   buildShimServiceFile,
   buildSystemdUnit,
+  createScheduledTask,
+  installShimServiceWin32,
+  installStartupLauncher,
   retireLegacyShimAgent,
   shimServiceFilePath,
   shimTrustOptions,
   startLaunchAgent,
+  startScheduledTask,
   startShimService,
+  startShimServiceWin32,
   startSystemdUnit,
+  statusScheduledTask,
+  statusShimServiceWin32,
   stopLaunchAgent,
+  stopScheduledTask,
   stopShimService,
+  stopShimServiceWin32,
   stopSystemdUnit,
 } from "../../../lib/harnesses/claude-desktop/platform.mjs";
 import { desktopDataDir, firstPartyDir, thirdPartyDir } from "../../../lib/harnesses/claude-desktop/lineup.mjs";
@@ -313,3 +326,213 @@ test("retiring the pre-rename shim job never runs launchctl on Linux", withoutTe
   await retireLegacyShimAgent("/home/u", { run, allowSystemChanges: true, platform: "linux" });
   assert.deepEqual(calls, []);
 }));
+
+// ---------------------------------------------------------------------------
+// win32: %APPDATA% data dirs, Task Scheduler XML task, and /Create
+// ---------------------------------------------------------------------------
+
+test("desktop data dirs use %APPDATA% on win32 and keep the macOS/Linux layouts", () => {
+  const home = path.join(tmpdir(), "fc-win32-home");
+  const appdata = path.join(home, "AppData", "Roaming");
+  const env = { APPDATA: appdata };
+  assert.equal(slashes(firstPartyDir(home, { platform: "win32", env, realHome: home })), `${slashes(appdata)}/Claude`);
+  assert.equal(slashes(thirdPartyDir(home, { platform: "win32", env, realHome: home })), `${slashes(appdata)}/Claude-3p`);
+  // --home sandbox: an inherited APPDATA never escapes the redirected home.
+  assert.equal(slashes(firstPartyDir("/sandbox/x", { platform: "win32", env, realHome: home })), "/sandbox/x/AppData/Roaming/Claude");
+  // A relative APPDATA is ignored, like a relative XDG_CONFIG_HOME on Linux.
+  assert.equal(slashes(desktopDataDir(home, "Claude", { platform: "win32", env: { APPDATA: "rel" }, realHome: home })), `${slashes(home)}/AppData/Roaming/Claude`);
+  // macOS and Linux layouts are unchanged.
+  assert.equal(slashes(firstPartyDir(home, { platform: "darwin" })), `${slashes(home)}/Library/Application Support/Claude`);
+  assert.equal(slashes(thirdPartyDir(home, { platform: "darwin" })), `${slashes(home)}/Library/Application Support/Claude-3p`);
+  assert.equal(slashes(firstPartyDir(home, { platform: "linux", env: {} })), `${slashes(home)}/.config/Claude`);
+  assert.equal(slashes(thirdPartyDir(home, { platform: "linux", env: {} })), `${slashes(home)}/.config/Claude-3p`);
+  // win32 stays out of the supported-platform list.
+  assert.ok(!SUPPORTED_PLATFORMS.includes("win32"));
+});
+
+test("scheduled task XML is an ONLOGON, LeastPrivilege definition with a bounded restart", () => {
+  const xml = buildScheduledTaskXml({
+    executable: "C:\\node\\node.exe",
+    arguments: ["C:\\shim dir\\shim.mjs", "--home", "C:\\Users\\u & <co>"],
+    workingDirectory: "C:\\work & dir",
+  });
+  assert.ok(xml.includes("<LogonTrigger>"), "an ONLOGON trigger");
+  assert.ok(xml.includes("<Enabled>true</Enabled>"));
+  assert.ok(xml.includes("<RunLevel>LeastPrivilege</RunLevel>"));
+  // Bounded restart-on-failure: a crash-looping shim must not restart forever.
+  assert.ok(SHIM_RESTART_COUNT > 0, "the restart count is bounded");
+  assert.ok(xml.includes(`<Interval>${SHIM_RESTART_INTERVAL}</Interval>`));
+  assert.ok(xml.includes(`<Count>${SHIM_RESTART_COUNT}</Count>`));
+  // Nothing is interpolated raw: a path can hold `&` and angle brackets.
+  assert.ok(xml.includes("&amp;"));
+  assert.ok(xml.includes("&lt;co&gt;"));
+  assert.ok(xml.includes("<WorkingDirectory>C:\\work &amp; dir</WorkingDirectory>"));
+  assert.ok(!xml.includes("FIREWORKS"), "no credentials in the task definition");
+  assert.throws(() => buildScheduledTaskXml({}), /`executable` is required/);
+  // Pinning the logon user is optional; overrides restate the restart policy.
+  const pinned = buildScheduledTaskXml({
+    executable: "C:\\node.exe", userId: "CORP\\user", restartCount: 5, restartInterval: "PT2M",
+  });
+  assert.ok(pinned.includes("<UserId>CORP\\user</UserId>"));
+  assert.ok(pinned.includes("<Count>5</Count>"));
+  assert.ok(pinned.includes("<Interval>PT2M</Interval>"));
+});
+
+test("createScheduledTask registers the XML definition with schtasks /Create /XML", withoutTestGate(async () => {
+  const { run, calls } = fakeRunner();
+  await createScheduledTask("C:\\tasks\\shim.xml", { run, allowSystemChanges: true });
+  assert.deepEqual(calls, [`schtasks /Create /XML C:\\tasks\\shim.xml /TN ${SHIM_TASK_NAME} /F`]);
+}));
+
+// ---------------------------------------------------------------------------
+// win32: /Run /End /Query, the Startup-folder fallback, and opt-in gating
+// ---------------------------------------------------------------------------
+
+test("start/stop/status map to schtasks /Run, /End, and /Query and report state", withoutTestGate(async () => {
+  const query = [
+    "Folder: \\",
+    "TaskName: Fireworks Claude Desktop Shim",
+    "Status: Running",
+    "Last Run Time: 12/1/2026 9:00:00 AM",
+    "Next Run Time: N/A",
+    "Last Result: 267011",
+  ].join("\r\n");
+  const { run, calls } = fakeRunner({ "schtasks /Query": query });
+  const status = await statusScheduledTask({ run });
+  assert.equal(calls[0], `schtasks /Query /TN ${SHIM_TASK_NAME} /FO LIST /V`);
+  assert.equal(status.registered, true);
+  assert.equal(status.taskName, SHIM_TASK_NAME);
+  assert.equal(status.status, "Running");
+  assert.equal(status.running, true);
+  assert.equal(status.lastRun, "12/1/2026 9:00:00 AM");
+  assert.equal(status.lastResult, "267011");
+
+  // An unregistered task is null, not an error.
+  const absent = new Error("schtasks failed");
+  absent.stderr = "ERROR: The task cannot be found.";
+  assert.equal(await statusScheduledTask({ run: fakeRunner({ "schtasks /Query": absent }).run }), null);
+
+  const start = fakeRunner();
+  await startScheduledTask({ run: start.run, allowSystemChanges: true });
+  assert.deepEqual(start.calls, [`schtasks /Run /TN ${SHIM_TASK_NAME}`]);
+
+  const stop = fakeRunner();
+  await stopScheduledTask({ run: stop.run, allowSystemChanges: true });
+  assert.deepEqual(stop.calls, [`schtasks /End /TN ${SHIM_TASK_NAME}`]);
+
+  // A task that is not running, or not there at all, is a successful stop.
+  const idle = new Error("schtasks failed");
+  idle.stderr = "ERROR: The task is not running.";
+  await stopScheduledTask({ run: fakeRunner({ "schtasks /End": idle }).run, allowSystemChanges: true });
+}));
+
+test("statusScheduledTask is read-only: it needs no opt-in even under NEXUS_TEST=1", async () => {
+  const { run, calls } = fakeRunner({ "schtasks /Query": "Status: Running" });
+  const status = await statusScheduledTask({ run });
+  assert.equal(status.registered, true);
+  assert.ok(calls[0].includes("/Query"));
+});
+
+test("the Startup-folder fallback is installed and reported when Task Scheduler is blocked", withoutTestGate(async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fc-win32-fallback-"));
+  const startupDir = path.join(dir, "Startup");
+  try {
+    await mkdir(startupDir, { recursive: true });
+    const blocked = new Error("Create failed");
+    blocked.stderr = "Access is denied (5:).";
+    const { run, calls } = fakeRunner({ "schtasks /Create": blocked });
+    const result = await installShimServiceWin32({
+      executable: path.join(dir, "node.exe"),
+      arguments: [path.join(dir, "shim.mjs"), "--home", dir],
+      xmlPath: path.join(dir, "task.xml"),
+      startupDir,
+      run,
+      allowSystemChanges: true,
+    });
+    assert.equal(result.mechanism, "startup-folder");
+    assert.match(result.reason, /Access is denied/);
+    const launcher = path.join(startupDir, `${SHIM_TASK_NAME}.cmd`);
+    assert.ok(await stat(launcher), "the launcher file exists");
+    // status reports the fallback mechanism, never a phantom task.
+    const absent = new Error("schtasks failed");
+    absent.stderr = "ERROR: The task cannot be found.";
+    const status = await statusShimServiceWin32({ startupDir, run: fakeRunner({ "schtasks /Query": absent }).run });
+    assert.equal(status.registered, false);
+    assert.equal(status.startupLauncher, true);
+    assert.equal(status.mechanism, "startup-folder");
+    assert.ok(calls.some((c) => c.startsWith("schtasks /Create /XML ")), calls.join("\n"));
+    // Starting the fallback runs the launcher; stopping removes it.
+    const started = fakeRunner({ "schtasks /Query": absent });
+    await startShimServiceWin32({ startupDir, run: started.run, allowSystemChanges: true });
+    assert.ok(started.calls.some((c) => c.startsWith("cmd.exe /c ")), started.calls.join("\n"));
+    await stopShimServiceWin32({ startupDir, run: fakeRunner({ "schtasks /Query": absent }).run, allowSystemChanges: true });
+    await assert.rejects(stat(launcher), /ENOENT/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}));
+
+test("a successful task registration removes the Startup fallback and reports taskscheduler", withoutTestGate(async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fc-win32-task-"));
+  try {
+    const startupDir = path.join(dir, "Startup");
+    await mkdir(startupDir, { recursive: true });
+    // A launcher from an earlier blocked attempt must not survive the task.
+    const stale = await installStartupLauncher({
+      executable: path.join(dir, "node.exe"), startupDir, allowSystemChanges: true,
+    });
+    const { run, calls } = fakeRunner();
+    const result = await installShimServiceWin32({
+      executable: path.join(dir, "node.exe"),
+      arguments: [path.join(dir, "shim.mjs")],
+      xmlPath: path.join(dir, "task.xml"),
+      startupDir,
+      run,
+      allowSystemChanges: true,
+    });
+    assert.equal(result.mechanism, "taskscheduler");
+    assert.equal(calls.length, 1, "one schtasks call: the stale launcher is removed on disk");
+    assert.ok(calls[0].startsWith("schtasks /Create /XML "), calls[0]);
+    assert.ok(calls[0].includes(`/TN ${SHIM_TASK_NAME} /F`), calls[0]);
+    await assert.rejects(stat(stale), /ENOENT/);
+    assert.ok(await stat(path.join(dir, "task.xml")), "the task definition is written");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}));
+
+test("shim start/stop follow the registered task with /Run and /End", withoutTestGate(async () => {
+  const query = "Status: Running\r\nLast Run Time: 12/1/2026 9:00:00 AM";
+  const { run, calls } = fakeRunner({ "schtasks /Query": query });
+  await startShimServiceWin32({ run, allowSystemChanges: true });
+  await stopShimServiceWin32({ run, allowSystemChanges: true });
+  assert.ok(calls.some((c) => c.startsWith(`schtasks /Run /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+  assert.ok(calls.some((c) => c.startsWith(`schtasks /End /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+}));
+
+test("starting the shim without any installed mechanism is an error", withoutTestGate(async () => {
+  const absent = new Error("schtasks failed");
+  absent.stderr = "ERROR: The task cannot be found.";
+  const { run } = fakeRunner({ "schtasks /Query": absent });
+  await assert.rejects(
+    startShimServiceWin32({ startupDir: path.join(tmpdir(), "fc-win32-none"), run, allowSystemChanges: true }),
+    /not installed for Windows logon/,
+  );
+}));
+
+test("win32 task helpers refuse to run without the explicit opt-in", withoutTestGate(async () => {
+  const { run } = fakeRunner();
+  await assert.rejects(createScheduledTask("C:\\tasks\\shim.xml", { run }), /explicit opt-in/);
+  await assert.rejects(startScheduledTask({ run }), /explicit opt-in/);
+  await assert.rejects(stopScheduledTask({ run }), /explicit opt-in/);
+  await assert.rejects(
+    installShimServiceWin32({ executable: "C:\\node.exe", xmlPath: "C:\\x.xml", startupDir: "C:\\s", run }),
+    /explicit opt-in/,
+  );
+}));
+
+test("win32 task helpers stay gated under NEXUS_TEST=1", async () => {
+  const { run } = fakeRunner();
+  await assert.rejects(createScheduledTask("C:\\tasks\\shim.xml", { run, allowSystemChanges: true }), /NEXUS_TEST=1/);
+  await assert.rejects(startScheduledTask({ run, allowSystemChanges: true }), /NEXUS_TEST=1/);
+});
