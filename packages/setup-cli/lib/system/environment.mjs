@@ -95,6 +95,11 @@ export function isWsl() {
  * strong tier. `NEXUS_KEY_STORAGE=file` forces the encrypted-file backend;
  * macOS/Windows always have a native store; Linux needs a Secret Service
  * (probed via `secret-tool`), else it falls back to the encrypted file.
+ *
+ * NOTE: this is a static, unprobed platform hint. It is NOT authoritative and
+ * `nexus status` must not report it. Status reports the probed result of
+ * `detectSecretBackend()` mapped through `canonicalSecretBackendId()`, which is
+ * always one of SECRET_BACKEND_IDS.
  * @returns {{ backend: string, strong: boolean, detail?: string }}
  */
 export function detectSecretStorage() {
