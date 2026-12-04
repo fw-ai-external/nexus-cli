@@ -9,7 +9,8 @@
   "files": [
     "bin",
     "lib",
-    "mods"
+    "mods",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22"
