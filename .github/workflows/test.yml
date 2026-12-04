@@ -1,0 +1,120 @@
+name: test
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-2022]
+        node: ['22', '24']
+    env:
+      NEXUS_TEST: '1'
+      NEXUS_SECRET_STORE: memory
+      FORCE_COLOR: '0'
+      FIREWORKS_API_KEY: ''
+      TMP: ${{ runner.os == 'Windows' && 'C:\t' || '' }}
+      TEMP: ${{ runner.os == 'Windows' && 'C:\t' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - shell: bash
+        run: git config --global core.autocrlf false
+      - working-directory: packages/setup-cli
+        shell: bash
+        run: npm ci --ignore-scripts
+      - name: Run tests (capture log)
+        working-directory: packages/setup-cli
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp
+          npm test 2>&1 | tee tmp/test-output.log
+      - name: Skip budget check
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          log="packages/setup-cli/tmp/test-output.log"
+          if [ ! -f "$log" ]; then echo "::error::test log missing"; exit 1; fi
+          echo "Skip reasons:"
+          grep -E '# SKIP' "$log" || echo "(none)"
+          skipped="$(grep -E '^# skipped [0-9]+' "$log" | awk '{print $3}')"
+          [ -n "$skipped" ] || skipped=0
+          if [ "${{ matrix.os }}" = "windows-2022" ]; then budget=420; else budget=400; fi
+          echo "skipped=$skipped budget=$budget"
+          if [ "$skipped" -gt "$budget" ]; then echo "::error::skip count $skipped exceeds budget $budget"; exit 1; fi
+      - name: Upload test artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.os }}-node-${{ matrix.node }}
+          path: |
+            packages/setup-cli/tmp/
+            packages/setup-cli/tmp/test-output.log
+          if-no-files-found: ignore
+
+  windows-native:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      NEXUS_TEST: '1'
+      NEXUS_SECRET_STORE: memory
+      FORCE_COLOR: '0'
+      FIREWORKS_API_KEY: ''
+      TMP: ${{ runner.os == 'Windows' && 'C:\t' || '' }}
+      TEMP: ${{ runner.os == 'Windows' && 'C:\t' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip Git/MSYS from PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kept = @()
+          foreach ($p in ($env:PATH -split ';')) {
+            if (-not $p) { continue }
+            if ($p -imatch '(git|msys|mingw|usr\\bin)') { Write-Host "stripped: $p"; continue }
+            $kept += $p
+          }
+          $clean = $kept -join ';'
+          "CLEAN_PATH=$clean" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:PATH = $clean
+          Write-Host "where bash:"
+          $out = & where.exe bash 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host "bash not found (expected)" }
+          else {
+            $out | ForEach-Object { Write-Host $_ }
+            $bad = $out | Where-Object { $_ -imatch '(git|msys|mingw)' }
+            if ($bad) { Write-Error "Git/MSYS bash still on PATH: $bad"; exit 1 }
+          }
+      - name: install.ps1 -DryRun
+        shell: pwsh
+        env:
+          PATH: ${{ env.CLEAN_PATH }}
+        run: pwsh -NoProfile -File .\install.ps1 -DryRun
+      - name: Real install to temp paths
+        shell: pwsh
+        env:
+          PATH: ${{ env.CLEAN_PATH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\nx-home", "$env:RUNNER_TEMP\nx-launchers" | Out-Null
+          pwsh -NoProfile -File .\install.ps1 -Home "$env:RUNNER_TEMP\nx-home" -LauncherDir "$env:RUNNER_TEMP\nx-launchers" -NoPath -NoProfile
+      - name: nexus.cmd --version (cmd.exe)
+        shell: cmd
+        env:
+          PATH: ${{ env.CLEAN_PATH }}
+        run: |
+          set "PATH=%RUNNER_TEMP%\nx-launchers;%PATH%"
+          call nexus.cmd --version
+      - name: nexus.ps1 --version (PowerShell)
+        shell: pwsh
+        env:
+          PATH: ${{ env.CLEAN_PATH }}
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP\nx-launchers;$env:PATH"
+          nexus.ps1 --version
