@@ -223,4 +223,105 @@ describe("uninstall windows cleanup", () => {
       });
     });
   });
+
+  it("removes the recorded launchers and prunes their directory when it holds only them", async () => {
+    await withTempHome("uninstall-windows-launchers-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const launcherDir = path.join(home, "launcher-bin");
+        await mkdir(launcherDir, { recursive: true });
+        await writeFile(path.join(launcherDir, "nexus.cmd"), "@echo off\r\n", "utf8");
+        await writeFile(path.join(launcherDir, "nexus.ps1"), "# nexus shim\r\n", "utf8");
+
+        await writeWindowsInstallRecord(home, {
+          version: 1,
+          installRoot: path.join(home, ".nexus", "cli"),
+          pathEntry: launcherDir,
+          launcherDir,
+          launchers: ["nexus.cmd", "nexus.ps1"],
+        });
+
+        const { output } = await captureOutput(() => runCleanup(home));
+
+        assert.equal(await pathExists(path.join(launcherDir, "nexus.cmd")), false, "nexus.cmd survived");
+        assert.equal(await pathExists(path.join(launcherDir, "nexus.ps1")), false, "nexus.ps1 survived");
+        // The directory held nothing but recorded launchers, so it is gone too.
+        assert.equal(await pathExists(launcherDir), false, "empty launcher directory survived");
+        assert.ok(output.includes("Nexus CLI has been uninstalled"), output);
+      });
+    });
+  });
+
+  it("keeps the launcher directory and foreign files when the directory holds more than launchers", async () => {
+    await withTempHome("uninstall-windows-launchers-foreign-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const launcherDir = path.join(home, "launcher-bin");
+        await mkdir(launcherDir, { recursive: true });
+        await writeFile(path.join(launcherDir, "nexus.cmd"), "@echo off\r\n", "utf8");
+        await writeFile(path.join(launcherDir, "nexus.ps1"), "# nexus shim\r\n", "utf8");
+        const foreignFile = path.join(launcherDir, "foreign-tool.txt");
+        const foreignContent = "not a nexus file\r\n";
+        await writeFile(foreignFile, foreignContent, "utf8");
+
+        await writeWindowsInstallRecord(home, {
+          version: 1,
+          installRoot: path.join(home, ".nexus", "cli"),
+          pathEntry: launcherDir,
+          launcherDir,
+          launchers: ["nexus.cmd", "nexus.ps1"],
+        });
+
+        await captureOutput(() => runCleanup(home));
+
+        assert.equal(await pathExists(path.join(launcherDir, "nexus.cmd")), false, "nexus.cmd survived");
+        assert.equal(await pathExists(path.join(launcherDir, "nexus.ps1")), false, "nexus.ps1 survived");
+        assert.equal(await pathExists(launcherDir), true, "launcher directory was pruned");
+        assert.equal(await readFile(foreignFile, "utf8"), foreignContent, "foreign file changed");
+      });
+    });
+  });
+
+  it("removes only this package's npm shims and never another package's shim", async () => {
+    await withTempHome("uninstall-windows-npm-shims-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        // An npm-global install keeps its state under ~/.nexus; seed the data
+        // dir so the cleanup path treats this home as an installed Nexus.
+        await mkdir(path.join(home, ".nexus"), { recursive: true });
+
+        // Simulated npm-global prefix: package tree plus three shims.
+        const prefix = path.join(home, "npm-global");
+        const packageDir = path.join(prefix, "node_modules", "@nexus", "cli");
+        const entryPath = path.join(packageDir, "bin", "nexus.js");
+        await mkdir(path.dirname(entryPath), { recursive: true });
+        await writeFile(entryPath, "// stub entry\r\n", "utf8");
+
+        // Owned shims: their text points at this package's directory, which is
+        // the content check uninstall uses to claim a shim.
+        const ownedText = `@echo off\r\nnode "${path.join(packageDir, "bin", "nexus.js")}" %*\r\n`;
+        await writeFile(path.join(prefix, "nexus.cmd"), ownedText, "utf8");
+        await writeFile(path.join(prefix, "nexus.ps1"), ownedText, "utf8");
+
+        // A different global package's shim: must survive untouched.
+        const foreignShim = path.join(prefix, "other-tool.cmd");
+        const foreignText = "@echo off\r\nnode \"C:\\other\\bin\\cli.js\" %*\r\n";
+        await writeFile(foreignShim, foreignText, "utf8");
+
+        // Cleanup claims shims for the package the running entry belongs to;
+        // point the running entry at the simulated install for the run only.
+        const savedArgv = process.argv[1];
+        process.argv[1] = entryPath;
+        try {
+          await captureOutput(() => runCleanup(home));
+        } finally {
+          process.argv[1] = savedArgv;
+        }
+
+        assert.equal(await pathExists(path.join(prefix, "nexus.cmd")), false, "owned nexus.cmd survived");
+        assert.equal(await pathExists(path.join(prefix, "nexus.ps1")), false, "owned nexus.ps1 survived");
+        assert.equal(await pathExists(foreignShim), true, "another package's shim was removed");
+        assert.equal(await readFile(foreignShim, "utf8"), foreignText, "foreign shim content changed");
+        // npm owns the package tree; uninstall must not delete it.
+        assert.equal(await pathExists(entryPath), true, "the package tree was touched");
+      });
+    });
+  });
 });
