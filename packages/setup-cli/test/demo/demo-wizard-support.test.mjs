@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, readFile, writeFile, chmod } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -255,5 +255,66 @@ test("assessDemoReadiness: empty home reports claude off", async () => {
     assert.match(formatReadinessError(readiness), new RegExp(FIRECONNECT_REQUIRED_MSG.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Run `fn` with PATH replaced by `pathValue`, restoring the original after.
+ * @param {string} pathValue
+ * @param {() => Promise<any>} fn
+ */
+async function withPath(pathValue, fn) {
+  const original = process.env.PATH;
+  process.env.PATH = pathValue;
+  try {
+    return await fn();
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+  }
+}
+
+test("assessDemoReadiness: claude.cmd on PATH with no claude.exe is ready", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "fc-demo-cmd-"));
+  const home = path.join(root, "home");
+  const binDir = path.join(root, "bin");
+  try {
+    // npm installs Claude Code as a .cmd shim. The resolver must walk PATHEXT to
+    // find it, so readiness reports the binary present instead of "not installed".
+    await mkdir(home, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await writeFile(path.join(binDir, "claude.cmd"), "@echo off\r\n", "utf8");
+    if (process.platform !== "win32") {
+      await chmod(path.join(binDir, "claude.cmd"), 0o755);
+    }
+
+    const readiness = await withPath(binDir, () => assessDemoReadiness({ home }));
+    assert.equal(readiness.claudeBinary, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("assessDemoReadiness: no entry gives the actionable not-ready message", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "fc-demo-noclaude-"));
+  const home = path.join(root, "home");
+  const binDir = path.join(root, "bin");
+  try {
+    await mkdir(home, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    // An unrelated tool on PATH proves the miss is about claude, not an empty PATH.
+    await writeFile(path.join(binDir, "definitely-not-claude.cmd"), "@echo off\r\n", "utf8");
+
+    const readiness = await withPath(binDir, () => assessDemoReadiness({ home }));
+    assert.equal(readiness.claudeBinary, false);
+    assert.equal(readiness.ok, false);
+
+    const message = formatReadinessError(readiness);
+    assert.ok(message.length > 0, "expected a non-empty not-ready message");
+    // Actionable means it names the missing command and where it belongs.
+    assert.match(message, /claude/i);
+    assert.match(message, /PATH/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
