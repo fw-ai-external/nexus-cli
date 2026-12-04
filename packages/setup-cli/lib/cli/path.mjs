@@ -15,12 +15,16 @@ import { quoteCommand } from "./quote.mjs";
  */
 export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   if (process.platform === "win32") {
-    // Windows launchers only — never the extension-less bash launcher.
-    const binDir = home ? path.join(home, ".local/bin") : "";
-    for (const name of ["nexus.cmd", "nexus.ps1", "nexus.mjs"]) {
-      const candidate = binDir ? path.join(binDir, name) : "";
-      if (candidate && existsSync(candidate)) {
-        return realpath(candidate);
+    // Windows launcher directory (M5.R15): %LOCALAPPDATA%\nexus\bin.
+    // Never the extension-less bash launcher.
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) {
+      const binDir = path.join(localAppData, "nexus", "bin");
+      for (const name of ["nexus.cmd", "nexus.ps1"]) {
+        const candidate = path.join(binDir, name);
+        if (existsSync(candidate)) {
+          return realpath(candidate);
+        }
       }
     }
   } else {
