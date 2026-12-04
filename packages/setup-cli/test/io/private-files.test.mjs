@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { writeFileAtomic, writeFileAtomicSync } from "../../lib/io/atomic-write.mjs";
-import { copyPrivateTree, ensurePrivateParent, restoreTreeModes } from "../../lib/io/private-files.mjs";
+import { copyPrivateTree, ensurePrivateParent, restoreTreeModes, writePrivateFileAtomic } from "../../lib/io/private-files.mjs";
+import { readEffectiveAcl } from "../../lib/keys/win-acl.mjs";
 
 let home;
 let previous;
@@ -124,6 +125,23 @@ test("Windows parent checks leave POSIX ownership and modes alone", async () => 
   await chmod(directory, 0o777);
   ensurePrivateParent(path.join(directory, "secret"), { platform: "win32", uid: -1 });
   if (process.platform !== "win32") assert.equal((await lstat(directory)).mode & 0o777, 0o777);
+});
+
+// M4.R9: only the secret file must be owner-only. Hardening a parent
+// directory strips its inheritance, which empties the DACLs of the children
+// that already exist and makes them unreadable.
+test("win32 private writes leave a pre-existing child readable", { skip: process.platform !== "win32" }, async () => {
+  const directory = path.join(home, "nexus", "cli");
+  await mkdir(directory, { recursive: true });
+  const existing = path.join(directory, "settings.json");
+  await writeFile(existing, "keep");
+  const secret = path.join(directory, "secrets.json");
+  await writePrivateFileAtomic(secret, "{}");
+  // The pre-existing child keeps its inherited ACEs and stays readable.
+  assert.equal(await readFile(existing, "utf8"), "keep");
+  assert.deepEqual((await readdir(directory)).sort(), ["secrets.json", "settings.json"]);
+  // The secret file itself is still owner-only.
+  assert.equal(readEffectiveAcl(secret), "owner-only");
 });
 
 // M2.R19 / M2.A14: the root boundary runs before the win32 shortcut, so a
