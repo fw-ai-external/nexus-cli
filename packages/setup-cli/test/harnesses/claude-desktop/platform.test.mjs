@@ -592,42 +592,71 @@ test("the Startup-folder fallback is installed and reported when Task Scheduler 
     assert.equal(status.startupLauncher, true);
     assert.equal(status.mechanism, "startup-folder");
     assert.ok(calls.some((c) => c.startsWith("schtasks /Create /XML ")), calls.join("\n"));
-    // Starting the fallback runs the launcher detached and returns at once;
+    // Starting the fallback launches via powershell.exe and awaits the runner;
     // stopping removes it.
     const started = fakeRunner({ "schtasks /Query": absent });
     await startShimServiceWin32({ startupDir, run: started.run, allowSystemChanges: true });
-    // The launcher path is one bare argument: the runner adds the quotes, and
-    // `start /b` must not be waited for or the shim never gets the call back.
-    const startCmd = started.argv.find(([cmd]) => cmd === "cmd.exe");
-    assert.deepEqual(startCmd, [
-      "cmd.exe", "/d", "/s", "/c", "start", '""', "/b", launcher,
-    ], `detached launch with a bare launcher path: ${JSON.stringify(startCmd)}`);
-    assert.equal(
-      startCmd.filter((arg) => arg === launcher).length, 1,
-      "the launcher path reaches the runner as a single, unquoted argument",
+    // Exactly one powershell.exe invocation with the expected arguments.
+    const psCalls = started.argv.filter(([exe]) => exe === "powershell.exe");
+    assert.equal(psCalls.length, 1, `expected exactly one powershell.exe call, got ${psCalls.length}`);
+    assert.deepEqual(psCalls[0], [
+      "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+      `Start-Process -FilePath '${launcher}' -WindowStyle Hidden`,
+    ]);
+    // No cmd.exe call at all: the old `start /b` path is gone.
+    assert.ok(
+      !started.argv.some(([exe]) => exe === "cmd.exe"),
+      "no cmd.exe call in the startup-folder launch",
     );
-    // The start is fire and forget: a launcher that never finishes must not
-    // hold `on`, and the child must be released so the CLI can exit while the
-    // shim runs.
-    const released = [];
-    const pending = new Promise(() => {});
-    pending.child = {
-      unref: () => released.push("child"),
-      stdout: { unref: () => released.push("stdout") },
-      stderr: { unref: () => released.push("stderr") },
+    // The start awaits the runner and does not unref anything. Use a gate
+    // promise to prove the start blocks until the runner resolves.
+    let unrefCount = 0;
+    let resolveGate;
+    const gate = new Promise((r) => { resolveGate = r; });
+    const innerScripted = fakeRunner({ "schtasks /Query": absent });
+    const gatedRun = async (cmd, args) => {
+      if (cmd === "powershell.exe") {
+        await gate;
+        return { child: { unref: () => { unrefCount += 1; }, stdout: { unref: () => { unrefCount += 1; } }, stderr: { unref: () => { unrefCount += 1; } } } };
+      }
+      return innerScripted.run(cmd, args);
     };
-    const scripted = fakeRunner({ "schtasks /Query": absent });
-    // Not async: an async wrapper would drop the `.child` the start unreffs.
-    const stubborn = (cmd, args) => (cmd === "cmd.exe" ? pending : scripted.run(cmd, args));
-    const startedResult = await settlesWithin(
-      startShimServiceWin32({ startupDir, run: stubborn, allowSystemChanges: true }),
-      500,
-      "the start waited for the launcher to finish",
-    );
-    assert.equal(startedResult.mechanism, "startup-folder");
-    assert.deepEqual(released, ["child", "stdout", "stderr"], "the launch is unreffed");
+    const inflight = startShimServiceWin32({ startupDir, run: gatedRun, allowSystemChanges: true });
+    const raceResult = await Promise.race([
+      inflight.then(() => "settled", () => "failed"),
+      Promise.resolve("pending"),
+    ]);
+    assert.equal(raceResult, "pending", "the start must await the runner before returning");
+    resolveGate();
+    const startedResult = await settlesWithin(inflight, 500, "the start did not settle after the gate resolved");
+    assert.deepEqual(startedResult, { mechanism: "startup-folder" });
+    assert.equal(unrefCount, 0, "the launch must not unref any child handle");
     await stopShimServiceWin32({ startupDir, run: fakeRunner({ "schtasks /Query": absent }).run, allowSystemChanges: true });
     await assert.rejects(stat(launcher), /ENOENT/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}));
+
+test("the Startup-folder launch escapes an apostrophe in the launcher path", withoutTestGate(async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fc-win32-quote-"));
+  const startupDir = path.join(dir, "O'Brien");
+  try {
+    await mkdir(startupDir, { recursive: true });
+    // The fallback is only the live mechanism while its launcher is on disk.
+    await installStartupLauncher({
+      executable: path.join(dir, "node.exe"), startupDir, allowSystemChanges: true,
+    });
+    const absent = new Error("schtasks failed");
+    absent.stderr = "ERROR: The task cannot be found.";
+    const { run, argv } = fakeRunner({ "schtasks /Query": absent });
+    await startShimServiceWin32({ startupDir, run, allowSystemChanges: true });
+    const cmd = argv.find(([exe]) => exe === "powershell.exe");
+    const file = path.join(startupDir, `${SHIM_TASK_NAME}.cmd`).replaceAll("'", "''");
+    assert.deepEqual(cmd, [
+      "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+      `Start-Process -FilePath '${file}' -WindowStyle Hidden`,
+    ]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

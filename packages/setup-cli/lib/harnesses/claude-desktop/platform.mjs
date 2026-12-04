@@ -664,21 +664,19 @@ export async function startShimServiceWin32(options = {}) {
     systemChangesAllowed(opts);
     const run = opts.run ?? runExec;
     const file = await startupLauncherPath(opts.startupDir, opts.taskName);
-    // `start /b` hands the launcher to a new process and returns, so the shim
-    // outlives this call and `on` goes straight on to the port check. The
-    // runner pipes the launcher's stdio and settles only when those pipes
-    // close, which is when the shim stops, so the result is not awaited.
-    // `timeout: 0` keeps a kill timer off the event loop, and unreffing the
-    // child and its streams lets the CLI exit while the shim runs. A launch
-    // that never happens surfaces as the port check that follows, not as an
-    // error from here. The launcher path stays bare: the runner quotes it.
-    const launch = run("cmd.exe", ["/d", "/s", "/c", "start", '""', "/b", file], {
-      timeout: 0, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true,
+    // `start /b` returns while the console that called it is still open, but
+    // the shim dies with that console as soon as it closes. `Start-Process`
+    // asks PowerShell to create the process in its own window group, so the
+    // shim outlives the shell that launched it. The command returns as soon as
+    // the process exists, so the runner is awaited and this call still returns
+    // at once. Inside a PowerShell single-quoted string a single quote is
+    // escaped by doubling it, which keeps a launcher under a path such as
+    // C:\Users\O'Brien\ intact. The launcher path stays one bare argument: the
+    // runner quotes it for the child process.
+    const command = `Start-Process -FilePath '${file.replaceAll("'", "''")}' -WindowStyle Hidden`;
+    await run("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", command], {
+      timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true,
     });
-    launch.child?.unref();
-    launch.child?.stdout?.unref();
-    launch.child?.stderr?.unref();
-    launch.catch(() => {});
     return { mechanism: status.mechanism };
   }
   throw new Error(
