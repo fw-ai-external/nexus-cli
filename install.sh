@@ -740,7 +740,7 @@ check_names_are_ours() {
       if command -v cygpath >/dev/null 2>&1; then
         win_appdata="$(cygpath -u "${win_appdata}" 2>/dev/null || printf '%s' "${win_appdata}")"
       fi
-      launchers=("${win_appdata}/nexus/bin/nexus.cmd" "${win_appdata}/nexus/bin/nexus.ps1")
+      launchers+=("${win_appdata}/nexus/bin/nexus.cmd" "${win_appdata}/nexus/bin/nexus.ps1")
       ;;
   esac
   for file in "${launchers[@]}"; do
