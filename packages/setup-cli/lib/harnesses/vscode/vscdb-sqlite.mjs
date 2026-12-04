@@ -6,7 +6,8 @@ import { openWithBusyTimeout, sqlText, withWriteRetry } from "../../io/sqlite.mj
 
 /* Name the app holding the lock in busy errors. This module is shared by VS
  * Code, Cursor, and their forks — each names itself in its own running-app
- * guard — so at this shared layer the honest name is the generic one. */
+ * guard — so the default here is the generic one. A caller that knows its app
+ * passes `options.application`, so every lock error can name that app. */
 const VSCDB_APPLICATION = "IDE";
 
 /* -------------------------------------------------------------------------- */
@@ -66,9 +67,10 @@ export function secureItemTableFiles(dbPath) {
  *
  * @param {string} dbPath
  * @param {string} key
+ * @param {{ application?: string }} [options] `application` names this app in busy/lock errors; default is "IDE".
  * @returns {Promise<string>}
  */
-export async function readItemTableValue(dbPath, key) {
+export async function readItemTableValue(dbPath, key, options = {}) {
   if (!dbPath || !existsSync(dbPath)) {
     return "";
   }
@@ -89,7 +91,7 @@ export async function readItemTableValue(dbPath, key) {
     } finally {
       db.close();
     }
-  }, { application: VSCDB_APPLICATION, retries: 1 }).catch((error) => {
+  }, { application: options?.application ?? VSCDB_APPLICATION, retries: 1 }).catch((error) => {
     // A missing ItemTable means no value yet; propagate everything else
     // (corrupt DB, permission denied, ...) so it isn't silently treated as
     // "absent" and overwritten. The busy wrapper's in-use error is not one
@@ -125,9 +127,10 @@ export async function readItemTableValue(dbPath, key) {
  * Code/Cursor create it themselves on first launch; this lets the harness write
  * a secret into a freshly-installed (never-launched) profile too.
  * @param {string} dbPath
+ * @param {{ application?: string }} [options] `application` names this app in busy/lock errors; default is "IDE".
  * @returns {Promise<void>}
  */
-export async function ensureItemTable(dbPath) {
+export async function ensureItemTable(dbPath, options = {}) {
   mkdirSync(path.dirname(dbPath), { recursive: true });
   let fd;
   try {
@@ -157,7 +160,7 @@ export async function ensureItemTable(dbPath) {
       db.close();
     }
     return true;
-  }, { application: VSCDB_APPLICATION });
+  }, { application: options?.application ?? VSCDB_APPLICATION });
   if (viaNodeSqlite) {
     return;
   }
@@ -248,9 +251,10 @@ export async function deleteItemTableValue(dbPath, key) {
  *
  * @param {string} dbPath
  * @param {{ op: "set" | "del", key: string, value?: string }[]} mutations
+ * @param {{ application?: string }} [options] `application` names this app in busy/lock errors; default is "IDE".
  * @returns {Promise<void>}
  */
-export async function applyItemTableWrites(dbPath, mutations) {
+export async function applyItemTableWrites(dbPath, mutations, options = {}) {
   if (mutations.length === 0) {
     return;
   }
@@ -284,7 +288,7 @@ export async function applyItemTableWrites(dbPath, mutations) {
       db.close();
     }
     return true;
-  }, { application: VSCDB_APPLICATION });
+  }, { application: options?.application ?? VSCDB_APPLICATION });
   if (viaNodeSqlite) {
     return;
   }

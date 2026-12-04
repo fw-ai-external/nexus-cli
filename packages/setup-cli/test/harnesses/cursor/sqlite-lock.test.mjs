@@ -149,15 +149,13 @@ describe("Cursor state.vscdb write locking", () => {
 
       assert.ok(failure, "the write must fail while another process holds the lock");
       const message = String(failure.message ?? "");
-      // Product gap: the shared retry helper is called with application "IDE"
-      // (VSCDB_APPLICATION in lib/harnesses/vscode/vscdb-sqlite.mjs), so this
-      // message names "IDE", not "Cursor". This test locks in the current
-      // contract; naming Cursor is a product follow-up.
+      // The lock error must name the application that holds the store.
       assert.ok(failure instanceof Error);
       assert.match(message, /The \w[\w ]* database is in use/);
       assert.match(message, /database is in use/);
       assert.match(message, /--force/);
       assert.match(message, /locked|busy/i);
+      assert.match(message, /Cursor/);
       assert.ok(!/\b(5|6)\b\s*$/.test(message.trim()), `message must not end in a bare integer code: ${message}`);
       console.log(`[sqlite-lock] held-past-timeout write failed after ${elapsedMs} ms`);
     });

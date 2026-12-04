@@ -9,14 +9,24 @@ import {
   readItemTableValue,
 } from "../vscode/vscdb-sqlite.mjs";
 
+/* Name Cursor in every busy/lock error this layer raises. */
+const CURSOR_APPLICATION = "Cursor";
+
 /* -------------------------------------------------------------------------- */
 /* Cursor's `state.vscdb` is a VS Code `ItemTable` key/value store. The SQLite  */
 /* access is IDE-agnostic and lives in `vscdb-sqlite.mjs`; these aliases keep   */
 /* the historical Cursor-named API stable for callers.                          */
 /* -------------------------------------------------------------------------- */
 
-export const readCursorValue = readItemTableValue;
-export const ensureCursorTable = ensureItemTable;
+/** @param {string} dbPath @param {string} key */
+export function readCursorValue(dbPath, key) {
+  return readItemTableValue(dbPath, key, { application: CURSOR_APPLICATION });
+}
+
+/** @param {string} dbPath */
+export function ensureCursorTable(dbPath) {
+  return ensureItemTable(dbPath, { application: CURSOR_APPLICATION });
+}
 
 /**
  * Apply Cursor state writes, then fold the WAL back into the main DB file.
@@ -34,7 +44,7 @@ export const ensureCursorTable = ensureItemTable;
  * @param {{ op: "set" | "del", key: string, value?: string }[]} mutations
  */
 export async function applyCursorWrites(dbPath, mutations) {
-  await applyItemTableWrites(dbPath, mutations);
+  await applyItemTableWrites(dbPath, mutations, { application: CURSOR_APPLICATION });
   if (process.platform !== "win32" || mutations.length === 0) {
     return;
   }
