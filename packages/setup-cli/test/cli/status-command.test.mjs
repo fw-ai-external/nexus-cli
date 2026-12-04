@@ -6,7 +6,8 @@ import path from "node:path";
 import process from "node:process";
 import { after, before, describe, it } from "node:test";
 import { HARNESSES } from "../../lib/harness/id.mjs";
-import { runCli, runCliJson, seedKeychainConfig, withTempHome, writeClaudeSettings } from "../helpers.mjs";
+import { IS_WINDOWS, runCli, runCliJson, seedKeychainConfig, withTempHome, writeClaudeSettings } from "../helpers.mjs";
+import { harnessRows } from "../../lib/cli/commands/harnesses.mjs";
 import { writeMintedKeyState } from "../../lib/keys/mint-api-key.mjs";
 import {
   NEXUS_BILLING_URL,
@@ -504,5 +505,71 @@ describe("fireconnect status", () => {
     } finally {
       await new Promise((resolve) => creditGateway.close(resolve));
     }
+  });
+});
+
+/** PATH with only an empty dir under `home`, so no real harness is detected. */
+async function laneBinEnv(home) {
+  const bin = path.join(home, "bin");
+  await mkdir(bin, { recursive: true });
+  return { env: { PATH: bin } };
+}
+
+describe("harness lane status (M10)", () => {
+  it("status of an absent harness prints not installed and exits 0", async () => {
+    await withTempHome("lane-status-absent-", async (home) => {
+      const { env } = await laneBinEnv(home);
+      const result = await runCli(["pi", "status"], { home, env });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Pi is not installed/);
+    });
+  });
+
+  it("on for an absent harness refuses, names --skip-install-check, and exits non-zero", async () => {
+    await withTempHome("lane-on-absent-", async (home) => {
+      const { env } = await laneBinEnv(home);
+      const result = await runCli(["pi", "on"], { home, env, installGate: true });
+      assert.notEqual(result.code, 0);
+      assert.match(result.stderr, /Pi isn't installed/);
+      assert.match(result.stderr, /--skip-install-check/);
+    });
+  });
+
+  it("off is a no-op with exit 0 when not connected", async () => {
+    await withTempHome("lane-off-absent-", async (home) => {
+      const { env } = await laneBinEnv(home);
+      const result = await runCli(["pi", "off"], { home, env });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /was not connected/);
+    });
+  });
+
+  it("lists all eleven harnesses, each with a platform support state, on win32", async () => {
+    if (!IS_WINDOWS) return; // Windows-only case: skips cleanly elsewhere.
+    await withTempHome("lane-rows-win32-", async (home) => {
+      const rows = await harnessRows({ home }, home);
+      const ids = new Set(rows.map((row) => row.id));
+      for (const id of HARNESSES) {
+        assert.ok(ids.has(id), `missing harness row: ${id}`);
+      }
+      assert.equal(HARNESSES.length, 11);
+      for (const row of rows) {
+        assert.equal(typeof row.supported, "boolean", `row ${row.id} has no support state`);
+      }
+    });
+  });
+
+  it("keeps the Claude Desktop row not supported on Windows", async () => {
+    if (!IS_WINDOWS) return; // Windows-only case: skips cleanly elsewhere.
+    await withTempHome("lane-desktop-win32-", async (home) => {
+      const rows = await harnessRows({ home }, home);
+      assert.equal(rows.find((row) => row.id === "claude-desktop").supported, false);
+      const { env } = await laneBinEnv(home);
+      const result = await runCli(["status"], { home, env });
+      assert.match(
+        result.stdout,
+        /claude-desktop\s+Claude Desktop \(Limited\)\s+off\s+not supported on Windows/,
+      );
+    });
   });
 });
