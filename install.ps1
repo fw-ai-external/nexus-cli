@@ -90,14 +90,25 @@ Assert-PathLength 'Home' $HomePath
 Assert-PathLength 'Install root' $InstallRoot
 Assert-PathLength 'Launcher directory' $LauncherDir
 
+# M14-I3: hash verification is mandatory for a remote download. A local
+# -ArchivePath build may ship without SHA256SUMS beside the archive. That case
+# is allowed (M14.R16), but the installer must warn that verification was skipped.
+$hashSkipped = $false
 if ($PSBoundParameters.ContainsKey('ArchivePath')) {
     if (-not (Test-Path -LiteralPath $ArchivePath)) { Fail ("Archive not found: {0}" -f $ArchivePath) }
+    $archiveFull = (Resolve-Path -LiteralPath $ArchivePath).Path
+    $localSums = Join-Path (Split-Path -Parent $archiveFull) 'SHA256SUMS'
+    if (-not (Test-Path -LiteralPath $localSums)) { $hashSkipped = $true }
 }
 
 $profilePath = $PROFILE.CurrentUserAllHosts
 $planned = @('Ensure install root parent exists')
 if ($ArchivePath) {
-    $planned += ('Verify SHA-256 of {0} against SHA256SUMS' -f $ArchivePath)
+    if ($hashSkipped) {
+        $planned += ('Skip SHA-256 verification (no SHA256SUMS beside {0})' -f $ArchivePath)
+    } else {
+        $planned += ('Verify SHA-256 of {0} against SHA256SUMS' -f $ArchivePath)
+    }
     $planned += ('Extract {0} and stage into {1}.new' -f $ArchivePath, $InstallRoot)
 } else {
     $planned += 'Download the release archive over HTTPS'
@@ -134,7 +145,6 @@ try {
     if ($PSBoundParameters.ContainsKey('ArchivePath')) {
         $archive = (Resolve-Path -LiteralPath $ArchivePath).Path
         $sumsFile = Join-Path (Split-Path -Parent $archive) 'SHA256SUMS'
-        if (-not (Test-Path -LiteralPath $sumsFile)) { Fail ("SHA256SUMS not found next to the archive: {0}" -f $sumsFile) }
     } else {
         $repo = 'fw-ai-external/nexus-cli'
         $releaseBase = $env:NEXUS_RELEASE_BASE
@@ -150,24 +160,42 @@ try {
         $archiveName = 'nexus-cli-{0}.zip' -f $version
         $archive = Join-Path $work $archiveName
         $sumsFile = Join-Path $work 'SHA256SUMS'
-        Invoke-WebRequest -Uri ('{0}/{1}/{2}' -f $releaseBase, $tag, $archiveName) -OutFile $archive -UseBasicParsing
-        Invoke-WebRequest -Uri ('{0}/{1}/SHA256SUMS' -f $releaseBase, $tag) -OutFile $sumsFile -UseBasicParsing
+        try {
+            Invoke-WebRequest -Uri ('{0}/{1}/{2}' -f $releaseBase, $tag, $archiveName) -OutFile $archive -UseBasicParsing
+        } catch {
+            Fail ('Could not download the release archive {0}: {1}' -f $archiveName, $_.Exception.Message)
+        }
+        # SHA256SUMS is mandatory for a remote download. Never install an
+        # unverified remote archive.
+        try {
+            Invoke-WebRequest -Uri ('{0}/{1}/SHA256SUMS' -f $releaseBase, $tag) -OutFile $sumsFile -UseBasicParsing
+        } catch {
+            Fail ('SHA256SUMS is mandatory for a remote download but it could not be fetched from {0}/{1}/SHA256SUMS: {2}' -f $releaseBase, $tag, $_.Exception.Message)
+        }
+        if (-not (Test-Path -LiteralPath $sumsFile)) {
+            Fail ('SHA256SUMS is mandatory for a remote download but {0} is missing.' -f $sumsFile)
+        }
     }
 
     # Verify SHA-256 against the published SHA256SUMS value before extraction.
-    $archiveLeaf = Split-Path -Leaf $archive
-    $expected = $null
-    foreach ($line in (Get-Content -LiteralPath $sumsFile)) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        $parts = $line.Trim() -split '\s+', 2
-        if ($parts.Count -lt 2) { continue }
-        if ((Split-Path -Leaf $parts[1]) -ieq $archiveLeaf) { $expected = $parts[0]; break }
-    }
-    if (-not $expected) { Fail ("No SHA256SUMS entry for {0}." -f $archiveLeaf) }
-    if ($expected -notmatch '^[0-9a-fA-F]{64}$') { Fail ("Malformed SHA256SUMS entry for {0}." -f $archiveLeaf) }
-    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-    if ($actual -ine $expected) {
-        Fail ("SHA-256 mismatch for {0}. Expected {1}, got {2}." -f $archiveLeaf, $expected.ToLowerInvariant(), $actual.ToLowerInvariant())
+    if ($hashSkipped) {
+        # M14.R16: unsigned local build with no sums file beside the archive.
+        Write-Warning ('SHA-256 verification was SKIPPED: no SHA256SUMS beside {0}. Install only archives you trust.' -f $archive)
+    } else {
+        $archiveLeaf = Split-Path -Leaf $archive
+        $expected = $null
+        foreach ($line in (Get-Content -LiteralPath $sumsFile)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line.Trim() -split '\s+', 2
+            if ($parts.Count -lt 2) { continue }
+            if ((Split-Path -Leaf $parts[1]) -ieq $archiveLeaf) { $expected = $parts[0]; break }
+        }
+        if (-not $expected) { Fail ("No SHA256SUMS entry for {0}." -f $archiveLeaf) }
+        if ($expected -notmatch '^[0-9a-fA-F]{64}$') { Fail ("Malformed SHA256SUMS entry for {0}." -f $archiveLeaf) }
+        $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ($actual -ine $expected) {
+            Fail ("SHA-256 mismatch for {0}. Expected {1}, got {2}." -f $archiveLeaf, $expected.ToLowerInvariant(), $actual.ToLowerInvariant())
+        }
     }
 
     # Extract: prefer Expand-Archive for .zip; use System32\tar.exe for .tar.gz.
