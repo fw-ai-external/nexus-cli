@@ -156,25 +156,31 @@ export async function runStatusCommand(ctx) {
   }
 
   if (ctx.json) {
+    const isWindows = process.platform === "win32";
     console.log(JSON.stringify({
       auth,
       activeKeySource: source,
       // When the web app said when the stored key expires (ISO 8601), else null.
       keyExpiresAt: keyExpiresAt || null,
-      // The static platform guess in system/environment.mjs is replaced by the
-      // probed id from detectSecretBackend, so every reported secret backend is
-      // one of SECRET_BACKEND_IDS.
-      environment: {
-        ...environment,
-        secretStorage: { ...environment.secretStorage, backend: summary.backendId, probed: true },
-      },
+      // On win32 only, the static platform guess in system/environment.mjs is
+      // replaced by the probed id from detectSecretBackend, so every reported
+      // secret backend is one of SECRET_BACKEND_IDS. POSIX output must stay
+      // byte-identical to the pre-branch shape, so no override there.
+      ...(isWindows
+        ? {
+            environment: {
+              ...environment,
+              secretStorage: { ...environment.secretStorage, backend: summary.backendId, probed: true },
+            },
+          }
+        : { environment }),
       residency: residency === null
         ? null
         : { value: residency, inferenceHost: residencyInferenceHost(residency) || "api.fireworks.ai" },
       ...(unsupportedResidency ? { unsupportedResidency } : {}),
       ...(creditStanding ? { creditStanding } : {}),
       ...(ctx.verbose && creditLastAttempt ? { creditStandingDiagnostic: creditLastAttempt } : {}),
-      ...summary,
+      ...summaryJsonFields(summary, isWindows),
     }, null, 2));
   } else {
     printAuthLine(auth, keyExpiresAt);
@@ -219,6 +225,18 @@ export async function runStatusCommand(ctx) {
   if (auth.signedIn === false) {
     process.exitCode = 1;
   }
+}
+
+/**
+ * The `...summary` spread is top-level JSON. `backendId` is win32-only: POSIX
+ * output must stay byte-identical to the pre-branch shape.
+ * @param {Awaited<ReturnType<import("../../keys/api-key.mjs").keyStatusSummary>>} summary
+ * @param {boolean} isWindows
+ */
+function summaryJsonFields(summary, isWindows) {
+  if (isWindows) return summary;
+  const { backendId: _backendId, ...rest } = summary;
+  return rest;
 }
 
 /**
@@ -371,7 +389,7 @@ function pathEntryLabel(entry) {
 function printStorage(summary, source) {
   printSectionHeader("Storage");
   printField("Config ref", summary.configRef);
-  printField("Secret backend", summary.backendId);
+  printField("Secret backend", process.platform === "win32" ? summary.backendId : summary.backendLabel);
   if (summary.location && summary.keychainPresent) {
     printField("Location", summary.location);
   }

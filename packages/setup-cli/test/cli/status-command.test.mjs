@@ -679,6 +679,20 @@ describe("status POSIX output is unchanged", () => {
       }
     }
   });
+
+  it("adds no C10 backend field to status --json", async () => {
+    // The canonical probed id and the `probed` flag are win32-only. Scripts
+    // that parse POSIX output predate them, so their absence is the contract.
+    if (process.platform === "win32") return;
+    await withTempHome("status-posix-c10-", async (home) => {
+      const result = await runCliJson(["status", "--json"], { home });
+      assert.ok(result.json, result.stderr);
+      assert.equal("backendId" in result.json, false,
+        "POSIX status --json must not add a top-level backendId");
+      assert.equal("probed" in result.json.environment.secretStorage, false,
+        "POSIX secretStorage must keep the detected shape, with no probed flag");
+    });
+  });
 });
 
 /** PATH with only an empty dir under `home`, so no real harness is detected. */
