@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { promptCheckbox, promptSearch, promptSelect, splitKeys, createKeyParser } from "../../lib/ui/prompt.mjs";
+import { promptCheckbox, promptSearch, promptSelect, splitKeys, createKeyParser, preflightLongPath } from "../../lib/ui/prompt.mjs";
 import { promptYesNo } from "../../lib/auth/login/prompts.mjs";
 
 const UP = "\x1b[A";
@@ -235,5 +235,108 @@ describe("promptYesNo SIGINT", () => {
     } finally {
       process.exit = realExit;
     }
+  });
+});
+
+describe("preflightLongPath", () => {
+  /** Two-backslash `?` backslash: the extended-length device prefix. */
+  const DEVICE_PREFIX = ["\\", "\\", "?", "\\"].join("");
+  const REGISTRY_KEY_HINT = "LongPathsEnabled";
+
+  function captureStream() {
+    const lines = [];
+    return { lines, write(text) { lines.push(text); } };
+  }
+
+  function withPlatform(value, fn) {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value, configurable: true });
+    try {
+      return fn();
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+    }
+  }
+
+  it("stays quiet at 259 characters", () => {
+    withPlatform("win32", () => {
+      const stream = captureStream();
+      const target = "a".repeat(259);
+      assert.deepEqual(preflightLongPath(target, { stream }), { warned: false, length: 259 });
+      assert.equal(stream.lines.length, 0);
+    });
+  });
+
+  it("warns at 260 characters", () => {
+    withPlatform("win32", () => {
+      const stream = captureStream();
+      const target = "a".repeat(260);
+      assert.deepEqual(preflightLongPath(target, { stream }), { warned: true, length: 260 });
+      assert.equal(stream.lines.length, 1);
+    });
+  });
+
+  it("warns at 261 characters", () => {
+    withPlatform("win32", () => {
+      const stream = captureStream();
+      const target = "a".repeat(261);
+      assert.deepEqual(preflightLongPath(target, { stream }), { warned: true, length: 261 });
+      assert.equal(stream.lines.length, 1);
+    });
+  });
+
+  it("names the path, the 260 limit, and the LongPathsEnabled setting", () => {
+    withPlatform("win32", () => {
+      const stream = captureStream();
+      const prefix = "C:\\projects\\";
+      const target = prefix + "a".repeat(260 - prefix.length);
+      assert.equal(target.length, 260);
+      assert.deepEqual(preflightLongPath(target, { stream }), { warned: true, length: 260 });
+      const line = stream.lines.join("");
+      assert.ok(line.includes(target), `warning should name ${target}`);
+      assert.ok(line.includes("260"), "warning should state the 260 limit");
+      assert.ok(line.includes(REGISTRY_KEY_HINT), "warning should point at LongPathsEnabled");
+      assert.ok(!line.includes(DEVICE_PREFIX), "warning must not suggest the device prefix");
+    });
+  });
+
+  it("never warns or blocks on linux", () => {
+    withPlatform("linux", () => {
+      const stream = captureStream();
+      const target = "/home/dev/".concat("deep/".repeat(60));
+      assert.ok(target.length > 260);
+      assert.deepEqual(preflightLongPath(target, { stream }), { warned: false, length: target.length });
+      assert.equal(stream.lines.length, 0);
+    });
+  });
+
+  it("never warns or blocks on darwin", () => {
+    withPlatform("darwin", () => {
+      const stream = captureStream();
+      const target = "/Users/dev/".concat("deep/".repeat(60));
+      assert.ok(target.length > 260);
+      assert.deepEqual(preflightLongPath(target, { stream }), { warned: false, length: target.length });
+      assert.equal(stream.lines.length, 0);
+    });
+  });
+
+  it("restores the real platform after overriding it", () => {
+    const real = process.platform;
+    withPlatform("win32", () => assert.equal(process.platform, "win32"));
+    assert.equal(process.platform, real);
+  });
+
+  it("still reports the warning when the stream cannot take it", () => {
+    withPlatform("win32", () => {
+      const result = preflightLongPath("b".repeat(300), { stream: {} });
+      assert.deepEqual(result, { warned: true, length: 300 });
+    });
+  });
+
+  it("does not throw on a missing or non-string path", () => {
+    withPlatform("win32", () => {
+      assert.deepEqual(preflightLongPath(undefined), { warned: false, length: 0 });
+      assert.deepEqual(preflightLongPath(""), { warned: false, length: 0 });
+    });
   });
 });
