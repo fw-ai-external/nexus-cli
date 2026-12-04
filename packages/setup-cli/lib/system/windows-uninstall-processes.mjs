@@ -19,12 +19,17 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $config = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${config}')) | ConvertFrom-Json
 $root = $config.root.TrimEnd('\\') + '\\'
+$native = @{}
+try {
+  Get-Process -Id @($config.pids) -ErrorAction SilentlyContinue | ForEach-Object { $native[$_.Id] = $_ }
+} catch {}
 $rows = @()
 foreach ($procId in @($config.pids)) {
   $modules = @()
   $failed = $false
   try {
-    $live = Get-Process -Id $procId -ErrorAction Stop
+    $live = $native[[int]$procId]
+    if ($null -eq $live) { throw 'Candidate process unavailable' }
     $loaded = $live.Modules
     if ($null -eq $loaded) { throw 'Candidate modules unavailable' }
     $modules = @($loaded |
@@ -158,8 +163,9 @@ export async function assertWindowsUninstallSafe(home, {
         const { stdout } = await run(powershell, [
           "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(moduleQuery(root, candidateIds), "utf16le").toString("base64"),
         ], { encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024, cwd: path.win32.dirname(windowsSystem32({ env })) });
-        const inspected = JSON.parse(stdout.replace(/^\uFEFF/, ""));
-        const byId = new Map((Array.isArray(inspected) ? inspected : []).map((entry) => [entry.ProcessId, entry]));
+        const parsed = JSON.parse(stdout.replace(/^\uFEFF/, ""));
+        const inspected = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === "object" ? [parsed] : []);
+        const byId = new Map(inspected.map((entry) => [entry.ProcessId, entry]));
         for (const row of rows) {
           const entry = byId.get(row.ProcessId);
           if (!entry) continue;
