@@ -1,8 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { DATA_DIRNAME, retargetLegacyPath } from "./data-dir.mjs";
+import { addUserPathEntry, writeWindowsInstallRecord } from "./windows-path-env.mjs";
 
 export const COMMAND = "nexus";
 const LEGACY_COMMAND = "fireconnect";
@@ -143,4 +146,206 @@ export async function ownedLaunchers(home) {
     }
   }
   return owned;
+}
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/** Windows launchers this CLI writes; nexus.cmd and nexus.ps1 only. */
+const WINDOWS_LAUNCHERS = ["nexus.cmd", "nexus.ps1"];
+
+/** Baked fallback Node.js location, matching the installer's default. */
+const DEFAULT_WINDOWS_NODE = "C:\\Program Files\\nodejs\\node.exe";
+
+/**
+ * Directory that contains `packages/`, i.e. where the CLI is installed.
+ * @returns {string}
+ */
+function windowsInstallRoot() {
+  return path.resolve(MODULE_DIR, "..", "..", "..", "..");
+}
+
+/**
+ * Absolute path of the CLI entry this machine's launchers should run.
+ * @returns {string}
+ */
+function windowsCliEntry() {
+  return path.join(MODULE_DIR, "..", "..", "bin", "nexus.mjs");
+}
+
+/**
+ * @returns {string} version from packages/setup-cli/package.json
+ */
+function windowsCliVersion() {
+  const manifest = JSON.parse(
+    readFileSync(path.join(MODULE_DIR, "..", "..", "package.json"), "utf8"),
+  );
+  return manifest.version;
+}
+
+/**
+ * Resolve the launcher directory; it must end up absolute.
+ * @param {{launcherDir?: string}} options
+ * @returns {string}
+ */
+function resolveWindowsLauncherDir(options) {
+  if (options.launcherDir) {
+    if (!path.isAbsolute(options.launcherDir)) {
+      throw new Error("launcherDir must be an absolute path");
+    }
+    return path.resolve(options.launcherDir);
+  }
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) {
+    throw new Error("LOCALAPPDATA is not set; pass options.launcherDir");
+  }
+  return path.join(localAppData, "nexus", "bin");
+}
+
+/**
+ * nexus.cmd content, with explicit CRLF line endings. Node order:
+ * NEXUS_NODE_BIN, baked path if it exists, PATH node.exe, then error exit.
+ * @param {{cliEntry: string, nodePath: string}} target
+ * @returns {string}
+ */
+function windowsCmdScript({ cliEntry, nodePath }) {
+  const lines = [
+    "@echo off",
+    "setlocal",
+    'if not defined HOME set "HOME=%USERPROFILE%"',
+    'set "NEXUS_NODE=%NEXUS_NODE_BIN%"',
+    `if not defined NEXUS_NODE if exist "${nodePath}" set "NEXUS_NODE=${nodePath}"`,
+    "if not defined NEXUS_NODE for %%I in (node.exe) do set \"NEXUS_NODE=%%~$PATH:I\"",
+    "if not defined NEXUS_NODE (",
+    "  echo nexus: Node.js was not found. Install Node.js 22 or later and run the Nexus CLI installer again. 1>&2",
+    "  exit /b 1",
+    ")",
+    `"%NEXUS_NODE%" --disable-warning=ExperimentalWarning "${cliEntry}" %*`,
+    "exit /b %ERRORLEVEL%",
+  ];
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+/**
+ * nexus.ps1 content, with LF line endings.
+ * @param {{cliEntry: string, nodePath: string}} target
+ * @returns {string}
+ */
+function windowsPs1Script({ cliEntry, nodePath }) {
+  const lines = [
+    "if (-not $env:HOME) { $env:HOME = $env:USERPROFILE }",
+    "$node = $env:NEXUS_NODE_BIN",
+    `if (-not $node -or -not (Test-Path -LiteralPath $node)) { $node = "${nodePath}" }`,
+    "if (-not (Test-Path -LiteralPath $node)) { $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source }",
+    "if (-not $node) {",
+    '  Write-Error "nexus: Node.js was not found. Install Node.js 22 or later and run the Nexus CLI installer again."',
+    "  exit 1",
+    "}",
+    `& $node --disable-warning=ExperimentalWarning "${cliEntry}" @args`,
+    "exit $LASTEXITCODE",
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Write one launcher atomically: temp file in the launcher dir, then rename,
+ * so a failure leaves the old launcher in place. Existing files must either
+ * match byte-for-byte (idempotent) or belong to this CLI (OWNED_LAUNCHER).
+ * @param {string} file
+ * @param {string} content
+ */
+async function writeWindowsLauncherFile(file, content) {
+  let existing = null;
+  try {
+    existing = await readFile(file, "utf8");
+  } catch {
+    existing = null;
+  }
+  if (existing === content) {
+    return;
+  }
+  if (existing !== null && !OWNED_LAUNCHER.test(existing)) {
+    throw new Error(`${file} exists and is not a Nexus launcher; refusing to overwrite.`);
+  }
+  const temp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    await writeFile(temp, content, "utf8");
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw error;
+  }
+  try {
+    await rename(temp, file);
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * The only Windows writer of nexus.cmd and nexus.ps1. Writes both launchers
+ * into the launcher dir (default %LOCALAPPDATA%\nexus\bin, absolute only).
+ *
+ * @param {string} home
+ * @param {{launcherDir?: string, cliPath?: string, nodePath?: string}} [options]
+ * @returns {Promise<{launcherDir: string, cliEntry: string, nodePath: string, files: string[]}>}
+ */
+export async function writeWindowsLaunchers(home, options = {}) {
+  const launcherDir = resolveWindowsLauncherDir(options);
+  const cliEntry = options.cliPath ?? windowsCliEntry();
+  if (!path.isAbsolute(cliEntry)) {
+    throw new Error("cliPath must be an absolute path");
+  }
+  const nodePath = options.nodePath ?? DEFAULT_WINDOWS_NODE;
+  if (options.nodePath && !path.isAbsolute(nodePath)) {
+    throw new Error("nodePath must be an absolute path");
+  }
+  await mkdir(launcherDir, { recursive: true });
+  const target = { cliEntry, nodePath };
+  const scripts = [
+    ["nexus.cmd", windowsCmdScript(target)],
+    ["nexus.ps1", windowsPs1Script(target)],
+  ];
+  const files = [];
+  for (const [name, content] of scripts) {
+    const file = path.join(launcherDir, name);
+    await writeWindowsLauncherFile(file, content);
+    files.push(file);
+  }
+  return { launcherDir, cliEntry, nodePath, files };
+}
+
+/**
+ * Write the Windows launchers, add the launcher dir to the user Path, and
+ * record the install in <home>/<data dir>/windows-install.json.
+ *
+ * @param {string} home
+ * @param {{launcherDir?: string, cliPath?: string, nodePath?: string, installRoot?: string}} [options]
+ * @returns {Promise<{launcherDir: string, pathEntry: string, pathEntryScope: string, pathEntryAdded: boolean, launchers: string[], record: object}>}
+ */
+export async function ensureLauncher(home, options = {}) {
+  const result = await writeWindowsLaunchers(home, options);
+  const pathResult = await addUserPathEntry(result.launcherDir);
+  const record = {
+    schemaVersion: 1,
+    version: windowsCliVersion(),
+    platform: "win32",
+    installRoot: options.installRoot ?? windowsInstallRoot(),
+    launcherDir: result.launcherDir,
+    launchers: [...WINDOWS_LAUNCHERS],
+    pathEntry: result.launcherDir,
+    pathEntryScope: "user",
+    pathEntryAdded: pathResult.changed,
+  };
+  await writeWindowsInstallRecord(home, record);
+  return {
+    launcherDir: result.launcherDir,
+    pathEntry: result.launcherDir,
+    pathEntryScope: "user",
+    pathEntryAdded: pathResult.changed,
+    launchers: [...WINDOWS_LAUNCHERS],
+    record,
+  };
 }
