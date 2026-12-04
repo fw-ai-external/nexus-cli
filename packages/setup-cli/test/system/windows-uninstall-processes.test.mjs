@@ -352,12 +352,27 @@ describe("Windows uninstall process preflight", () => {
         CommandLine: 'node "C:\\Apps\\Nexus\\node\\signin-helper.mjs"', ModulePaths: [dll],
       }), processRow(300, { Name: "nexus-desktop.exe", ExecutablePath: "C:\\Apps\\nexus-desktop.exe", CommandLine: null })];
       const entry = new URL("../../bin/nexus.mjs", import.meta.url).href;
+      // The child feeds the split contract: process-inspect rows (raw PS
+      // JSON, parsed by listProcesses) and moduleQuery module rows.
+      const listed = rows.map(({ ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine }) => ({
+        ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine,
+      }));
+      const modules = rows.map((row) => ({
+        ProcessId: row.ProcessId, ModulePaths: row.ModulePaths, ModuleInspectionFailed: row.ModuleInspectionFailed,
+      }));
       const script = `
         import cp from 'node:child_process';
         import { syncBuiltinESMExports } from 'node:module';
         import { promisify } from 'node:util';
+        const listed = ${JSON.stringify(listed)};
+        const modules = ${JSON.stringify(modules)};
+        const realSpawnSync = cp.spawnSync;
+        cp.spawnSync = (exe, args, opts) => (/pwsh|powershell/i.test(String(exe))
+          ? { status: 0, stdout: Buffer.from(JSON.stringify(listed)), stderr: Buffer.alloc(0) }
+          : realSpawnSync(exe, args, opts));
+        syncBuiltinESMExports();
         cp.execFile = Object.assign(() => { throw new Error('unexpected callback query'); }, {
-          [promisify.custom]: async () => ({ stdout: ${JSON.stringify(JSON.stringify(rows))} })
+          [promisify.custom]: async () => ({ stdout: JSON.stringify(modules) })
         });
         syncBuiltinESMExports();
         Object.defineProperty(process, 'platform', { value: 'win32' });

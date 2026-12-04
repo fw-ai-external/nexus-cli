@@ -19,12 +19,17 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $config = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${config}')) | ConvertFrom-Json
 $root = $config.root.TrimEnd('\\') + '\\'
+$native = @{}
+try {
+  Get-Process -Id @($config.pids) -ErrorAction SilentlyContinue | ForEach-Object { $native[$_.Id] = $_ }
+} catch {}
 $rows = @()
 foreach ($procId in @($config.pids)) {
   $modules = @()
   $failed = $false
   try {
-    $live = Get-Process -Id $procId -ErrorAction Stop
+    $live = $native[[int]$procId]
+    if ($null -eq $live) { throw 'Candidate process unavailable' }
     $loaded = $live.Modules
     if ($null -eq $loaded) { throw 'Candidate modules unavailable' }
     $modules = @($loaded |
@@ -98,7 +103,12 @@ export function findManagedCliProcesses(home, rows, { pid = process.pid, ppid = 
  * With tasklist alone these names are the provable set.
  */
 function managedImageNames() {
-  return new Set(["nexus-desktop.exe", path.win32.basename(process.execPath).toLowerCase()]);
+  const names = new Set(["nexus-desktop.exe"]);
+  const cliImage = path.win32.basename(process.execPath).toLowerCase();
+  // A generic Node host is not a CLI-specific image: counting it would make
+  // every Node process a proven blocker. Packaged CLI images (nexus.exe) count.
+  if (cliImage !== "node.exe" && cliImage !== "node") names.add(cliImage);
+  return names;
 }
 
 /**
@@ -153,8 +163,9 @@ export async function assertWindowsUninstallSafe(home, {
         const { stdout } = await run(powershell, [
           "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(moduleQuery(root, candidateIds), "utf16le").toString("base64"),
         ], { encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024, cwd: path.win32.dirname(windowsSystem32({ env })) });
-        const inspected = JSON.parse(stdout.replace(/^\uFEFF/, ""));
-        const byId = new Map((Array.isArray(inspected) ? inspected : []).map((entry) => [entry.ProcessId, entry]));
+        const parsed = JSON.parse(stdout.replace(/^\uFEFF/, ""));
+        const inspected = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === "object" ? [parsed] : []);
+        const byId = new Map(inspected.map((entry) => [entry.ProcessId, entry]));
         for (const row of rows) {
           const entry = byId.get(row.ProcessId);
           if (!entry) continue;
@@ -170,20 +181,23 @@ export async function assertWindowsUninstallSafe(home, {
   }
 
   const blockers = findManagedCliProcesses(home, rows, { pid, ppid });
-  // Managed image names are proven blockers too (desktop app, CLI executable).
-  const managedImages = managedImageNames();
-  const blocked = new Set(blockers.map((row) => row.pid));
-  for (const row of rows) {
-    if (row.ProcessId === pid || row.ProcessId === ppid) continue;
-    if (!managedImages.has((row.Name ?? "").toLowerCase())) continue;
-    if (blocked.has(row.ProcessId)) continue;
-    blocked.add(row.ProcessId);
-    blockers.push({
-      pid: row.ProcessId,
-      name: processName(row.Name),
-      parentPid: row.ParentProcessId,
-      desktop: desktopProcess(row, byPid),
-    });
+  if (!moduleInspectionAvailable) {
+    // Tasklist-only: loaded modules are invisible, so managed image names
+    // (desktop app, CLI executable) are the provable set — any match refuses.
+    const managedImages = managedImageNames();
+    const blocked = new Set(blockers.map((row) => row.pid));
+    for (const row of rows) {
+      if (row.ProcessId === pid || row.ProcessId === ppid) continue;
+      if (!managedImages.has((row.Name ?? "").toLowerCase())) continue;
+      if (blocked.has(row.ProcessId)) continue;
+      blocked.add(row.ProcessId);
+      blockers.push({
+        pid: row.ProcessId,
+        name: processName(row.Name),
+        parentPid: row.ParentProcessId,
+        desktop: desktopProcess(row, byPid),
+      });
+    }
   }
 
   if (blockers.length === 0) {
