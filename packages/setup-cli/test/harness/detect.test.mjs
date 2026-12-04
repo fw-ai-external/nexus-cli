@@ -188,6 +188,21 @@ describe("detection without nodejs on PATH", () => {
 // --- registry Path read (fake registry; runs on every platform) -------------------
 
 describe("readRegistryPathAsync (fake registry)", () => {
+  // The product skips the read when NEXUS_TEST=1 (the suite sets it so a
+  // normal run never touches the user registry), so the injected spawn stub
+  // would be ignored. The stub makes a real read impossible, and the product
+  // evaluates the flag on every call, so these tests flip it off and restore
+  // it afterwards.
+  let savedTestFlag;
+  beforeEach(() => {
+    savedTestFlag = process.env.NEXUS_TEST;
+    process.env.NEXUS_TEST = "0";
+  });
+  afterEach(() => {
+    if (savedTestFlag === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = savedTestFlag;
+  });
+
   it("merges user and machine entries without duplicates, keeping the first spelling", async () => {
     state.impl = () => fakeChild({ stdout: "C:\\Users\\me\\bin;C:\\Shared\r\nC:\\Tools\r\nC:\\users\\ME\\BIN\r\n" });
     const value = await readRegistryPathAsync();
@@ -225,6 +240,18 @@ describe("readRegistryPathAsync (fake registry)", () => {
 // --- async detection through the registry (win32 only) ------------------------------
 
 describe("detectInstalledHarnessesAsync registry (win32)", () => {
+  // Same seam fix as above: flip NEXUS_TEST off so the product reaches the
+  // stubbed spawn instead of its in-memory guard.
+  let savedTestFlag;
+  beforeEach(() => {
+    savedTestFlag = process.env.NEXUS_TEST;
+    process.env.NEXUS_TEST = "0";
+  });
+  afterEach(() => {
+    if (savedTestFlag === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = savedTestFlag;
+  });
+
   it("finds a harness whose command dir is only in the fake registry Path", { skip: winOnly }, async (t) => {
     detect.resetHarnessCommandPathForTests();
     const home = await mkHome(t);
