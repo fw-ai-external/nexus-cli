@@ -248,19 +248,25 @@ export async function runLauncherCommand(ctx, overrides = {}) {
 
 /**
  * Hidden internal command the Windows installer calls once the CLI is on disk:
- * `nexus internal install-launchers --home <path> --launcher-dir <path>`.
+ * `nexus internal install-launchers --home <path> [--launcher-dir <path>]
+ * [--no-path] [--with-profile]`.
  * ensureLauncher is the same writer the finalize and update paths use, so one
  * call writes the launchers, the user Path entry, and the install record, and
- * a second call changes nothing.
+ * a second call changes nothing. `--no-path` skips the user Path entry but
+ * still writes the launchers and the record. `--with-profile` then installs
+ * the managed PowerShell hook block from the M7 helper (idempotent: the old
+ * block is replaced, never duplicated); without the flag the profile is left
+ * alone. The command stays out of help.
  *
  * Exit codes: 0 on success, 1 on refusal (a foreign launcher, a bad path) or
  * on a platform where the Windows launchers do not apply.
  *
  * @param {string|undefined} subcommand
- * @param {import("../../harness/types.mjs").HarnessContext & { launcherDir?: string }} ctx
+ * @param {import("../../harness/types.mjs").HarnessContext & { launcherDir?: string, noPath?: boolean, withProfile?: boolean }} ctx
  * @param {NodeJS.WriteStream} [output] test seam; production callers pass nothing.
+ * @param {{ installPowerShellHook?: (home: string) => Promise<{ profilePath: string }> }} [overrides] test seam for the profile hook.
  */
-export async function runInternalCommand(subcommand, ctx, output = process.stdout) {
+export async function runInternalCommand(subcommand, ctx, output = process.stdout, overrides = {}) {
   if (subcommand !== "install-launchers") {
     output.write(`Unknown internal command: ${subcommand ?? "(missing)"}\n`);
     process.exitCode = 1;
@@ -278,8 +284,17 @@ export async function runInternalCommand(subcommand, ctx, output = process.stdou
     return;
   }
   try {
-    const result = await ensureLauncher(home, { launcherDir: ctx.launcherDir });
+    const result = await ensureLauncher(home, {
+      launcherDir: ctx.launcherDir,
+      skipPathEntry: ctx.noPath === true,
+    });
     output.write(`Launcher installed: ${result.launcherDir}\n`);
+    if (ctx.withProfile === true) {
+      const installHook = overrides.installPowerShellHook
+        ?? (await import("../../io/powershell-profile.mjs")).installPowerShellHook;
+      const profile = await installHook(home);
+      output.write(`PowerShell profile updated: ${profile.profilePath}\n`);
+    }
   } catch (error) {
     output.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

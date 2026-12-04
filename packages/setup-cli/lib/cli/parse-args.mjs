@@ -333,6 +333,21 @@ function parseFlagsAndPositionals(argv) {
       i += 1;
       continue;
     }
+
+    // Hidden plumbing flags: only `internal install-launchers` takes them, so
+    // they are refused everywhere else instead of becoming global flags.
+    if (arg === "--no-path" || arg === "--with-profile") {
+      const alreadySet = arg === "--no-path" ? ctx.noPath : ctx.withProfile;
+      if (positional[0] !== "internal" || alreadySet) {
+        throw new Error(`${arg} applies only to \`nexus internal install-launchers\`.`);
+      }
+      if (arg === "--no-path") {
+        ctx.noPath = true;
+      } else {
+        ctx.withProfile = true;
+      }
+      continue;
+    }
     try {
       consumed = applyGlobalFlag(ctx, arg, next);
     } catch (error) {

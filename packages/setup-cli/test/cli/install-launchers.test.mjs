@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -44,15 +45,17 @@ class Sink {
  * Run `nexus internal install-launchers` through the same entry the CLI uses.
  * @param {string} home
  * @param {string} launcherDir
+ * @param {object} [extraCtx] extra context keys (noPath, withProfile)
+ * @param {object} [overrides] test seams (installPowerShellHook)
  * @returns {Promise<{code: number, text: string}>}
  */
-async function runInternal(home, launcherDir) {
+async function runInternal(home, launcherDir, extraCtx = {}, overrides = {}) {
   const output = new Sink();
   const saved = process.exitCode;
   let code = 0;
   process.exitCode = 0;
   try {
-    await runInternalCommand("install-launchers", { home, launcherDir }, output);
+    await runInternalCommand("install-launchers", { home, launcherDir, ...extraCtx }, output, overrides);
     code = process.exitCode ?? 0;
   } finally {
     process.exitCode = saved;
@@ -248,6 +251,85 @@ describe("nexus internal install-launchers", () => {
       assert.equal(result.code, 1);
       assert.equal(result.text, "nexus launchers are Windows-only.\n");
       assert.deepEqual(pathEntries(), [], "a refused run must not record a Path entry");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("--no-path writes the launchers and record without a Path entry", async (t) => {
+    if (!IS_WINDOWS) {
+      t.skip("the Windows launchers are written on win32 only");
+      return;
+    }
+    await clearTestPath();
+    const root = await mkdtemp(path.join(os.tmpdir(), "nexus-install-launchers-"));
+    const home = path.join(root, "home");
+    const launcherDir = path.join(root, "bin");
+    try {
+      const result = await runInternal(home, launcherDir, { noPath: true });
+      assert.equal(result.code, 0, result.text);
+      assert.match(result.text, /^Launcher installed: /);
+      assert.ok(existsSync(path.join(launcherDir, "nexus.cmd")), "nexus.cmd is missing");
+      assert.ok(existsSync(path.join(launcherDir, "nexus.ps1")), "nexus.ps1 is missing");
+      assert.deepEqual(pathEntries(), [], "--no-path must not add a Path entry");
+
+      const record = await readWindowsInstallRecord(home);
+      assert.ok(record, "windows-install.json is missing");
+      assertRecordShape(record, launcherDir);
+      assert.equal(record.pathEntryAdded, false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("--with-profile installs the PowerShell hook once, and only with the flag", async (t) => {
+    if (!IS_WINDOWS) {
+      t.skip("the Windows launchers are written on win32 only");
+      return;
+    }
+    await clearTestPath();
+    const root = await mkdtemp(path.join(os.tmpdir(), "nexus-install-launchers-"));
+    const home = path.join(root, "home");
+    const launcherDir = path.join(root, "bin");
+    try {
+      const calls = [];
+      const installPowerShellHook = async (hookHome) => {
+        calls.push(hookHome);
+        return { profilePath: path.join(root, "profile.ps1") };
+      };
+
+      const withoutFlag = await runInternal(home, launcherDir, {}, { installPowerShellHook });
+      assert.equal(withoutFlag.code, 0, withoutFlag.text);
+      assert.deepEqual(calls, [], "the hook ran without --with-profile");
+      assert.doesNotMatch(withoutFlag.text, /PowerShell profile/);
+
+      const withFlag = await runInternal(home, launcherDir, { withProfile: true }, { installPowerShellHook });
+      assert.equal(withFlag.code, 0, withFlag.text);
+      assert.deepEqual(calls, [home], "--with-profile must call the hook with home exactly once");
+      assert.match(withFlag.text, /PowerShell profile updated: /);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("is idempotent with --no-path: a second run adds no Path entry", async (t) => {
+    if (!IS_WINDOWS) {
+      t.skip("the Windows launchers are written on win32 only");
+      return;
+    }
+    await clearTestPath();
+    const root = await mkdtemp(path.join(os.tmpdir(), "nexus-install-launchers-"));
+    const home = path.join(root, "home");
+    const launcherDir = path.join(root, "bin");
+    try {
+      const first = await runInternal(home, launcherDir, { noPath: true });
+      assert.equal(first.code, 0, first.text);
+      const second = await runInternal(home, launcherDir, { noPath: true });
+      assert.equal(second.code, 0, second.text);
+      assert.deepEqual(pathEntries(), [], "a --no-path run must never add a Path entry");
+      const record = await readWindowsInstallRecord(home);
+      assertRecordShape(record, launcherDir);
+      assert.equal(record.pathEntryAdded, false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

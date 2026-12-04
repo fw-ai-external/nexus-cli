@@ -248,40 +248,42 @@ try {
 }
 
 $entry = Join-Path $InstallRoot $relativeEntry
-$launcher = Join-Path $LauncherDir 'nexus.cmd'
-$launcherLines = @(
-    '@echo off'
-    'node "' + $entry + '" %*'
-)
-Set-Content -LiteralPath $launcher -Value $launcherLines -Encoding ASCII
 
-if (-not $NoPath) {
-    $current = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $parts = @()
-    if ($current) { $parts = @($current.Split(';') | Where-Object { $_ -ne '' }) }
-    $target = $LauncherDir.TrimEnd('\')
-    $already = $false
-    foreach ($part in $parts) {
-        if ($part.TrimEnd('\') -eq $target) { $already = $true; break }
-    }
-    if (-not $already) {
-        [Environment]::SetEnvironmentVariable('Path', (($parts + $LauncherDir) -join ';'), 'User')
-    }
-    $env:Path = $LauncherDir + ';' + $env:Path
-}
+# The CLI is the single writer of the launchers, the user PATH entry, the
+# install record, and the PowerShell hook block. No launcher text lives in
+# this script, and no machine-level installer is invoked. Both steps are
+# idempotent, so a second run replaces the install without duplicating the
+# PATH entry or the profile block.
+$launcherArgs = @('internal', 'install-launchers', '--home', $HomePath)
+if ($PSBoundParameters.ContainsKey('LauncherDir')) { $launcherArgs += @('--launcher-dir', $LauncherDir) }
+if ($NoPath) { $launcherArgs += '--no-path' }
+if (-not $NoProfile) { $launcherArgs += '--with-profile' }
+& $NodePath $entry @launcherArgs
+if ($LASTEXITCODE -ne 0) { Fail ("nexus internal install-launchers failed with exit code {0}." -f $LASTEXITCODE) }
 
-if (-not $NoProfile) {
-    $begin = '# >>> nexus-cli >>>'
-    $end = '# <<< nexus-cli <<<'
-    $existing = ''
-    if (Test-Path -LiteralPath $profilePath) { $existing = Get-Content -LiteralPath $profilePath -Raw }
-    if ($existing -notlike ('*' + $begin + '*')) {
-        $dir = Split-Path -Parent $profilePath
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-        $block = "`n" + $begin + "`n" + '$env:Path = ''' + $LauncherDir + ';'' + $env:Path' + "`n" + $end + "`n"
-        Add-Content -LiteralPath $profilePath -Value $block -Encoding UTF8
+# Finalize the new tree: key-storage probe, harness migrations, key rebake.
+$env:HOME = $HomePath
+& $NodePath $entry finalize-install --home $HomePath
+if ($LASTEXITCODE -ne 0) { Fail ("nexus finalize-install failed with exit code {0}." -f $LASTEXITCODE) }
+
+# Install version comes from the installed package.json; 'unknown' when absent.
+$installVersion = 'unknown'
+$manifestPath = Join-Path $InstallRoot 'packages\setup-cli\package.json'
+if (Test-Path -LiteralPath $manifestPath) {
+    try {
+        $manifestVersion = (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).version
+        if ($manifestVersion) { $installVersion = [string]$manifestVersion }
+    } catch {
+        $installVersion = 'unknown'
     }
 }
 
-Write-Output ('Nexus CLI installed to {0}' -f $InstallRoot)
-Write-Output ('Launcher written to {0}' -f $launcher)
+# Banner art and version come from the installed CLI itself (single source).
+Write-Output ''
+& $NodePath $entry banner
+
+Write-Output ''
+Write-Output ('Nexus CLI {0} installed.' -f $installVersion)
+Write-Output ('Launcher directory: {0}' -f $LauncherDir)
+Write-Output ''
+Write-Output 'Open a new terminal window to start using nexus.'
