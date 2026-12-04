@@ -9,6 +9,16 @@ const IS_WINDOWS = process.platform === "win32";
 /** In-memory stand-in for the user Path on non-win32; never the real environment. */
 let memoryUserPath = "";
 
+/**
+ * True when the in-memory Path store stands in for the real user Path. Tests set
+ * NEXUS_TEST=1 so a Windows test run never touches the user registry. Evaluated
+ * on every call, so a test may flip the flag after the module is loaded.
+ * @returns {boolean}
+ */
+function usesMemoryPathStore() {
+  return !IS_WINDOWS || process.env.NEXUS_TEST === "1";
+}
+
 const POWERSHELL_ARGS = [
   "-NoProfile",
   "-NonInteractive",
@@ -104,7 +114,7 @@ function broadcastSettingChange() {
  * @returns {Promise<string>} "" when no user Path is set
  */
 export async function readUserPath() {
-  if (!IS_WINDOWS) {
+  if (usesMemoryPathStore()) {
     return memoryUserPath;
   }
   const stdout = runPowerShell(READ_USER_PATH_SCRIPT);
@@ -128,7 +138,7 @@ export async function addUserPathEntry(dir) {
     return { changed: false, value: current };
   }
   const value = current === "" || current.endsWith(";") ? current + entry : `${current};${entry}`;
-  if (!IS_WINDOWS) {
+  if (usesMemoryPathStore()) {
     memoryUserPath = value;
     return { changed: true, value };
   }
@@ -152,7 +162,7 @@ export async function removeUserPathEntry(dir) {
     return { changed: false, value: current };
   }
   const value = kept.join(";");
-  if (!IS_WINDOWS) {
+  if (usesMemoryPathStore()) {
     memoryUserPath = value;
     return { changed: true, value };
   }
@@ -195,4 +205,13 @@ export async function writeWindowsInstallRecord(home, record) {
   const file = windowsInstallRecordPath(home);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+}
+
+/**
+ * Test seam: the raw in-memory Path a test run has recorded. Only meaningful
+ * when NEXUS_TEST=1; production code never calls this.
+ * @returns {string}
+ */
+export function readTestUserPath() {
+  return memoryUserPath;
 }
