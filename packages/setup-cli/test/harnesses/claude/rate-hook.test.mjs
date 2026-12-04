@@ -207,6 +207,21 @@ describe("claude stateless /rate hook", () => {
     assert.equal(yieldedUserCommand.hooks, undefined);
   });
 
+  it("quotes the hook command for the host shell", () => {
+    const command = claudeRateHookCommand();
+    if (process.platform === "win32") {
+      // cmd.exe: every value is double-quoted; a single quote is not a
+      // delimiter, so no single-quoted Windows path may appear.
+      assert.match(command, /^"[^"]+" "[^"]+"$/);
+      assert.doesNotMatch(command, /'/);
+    }
+    const withSettings = claudeRateHookCommand({ settingsPath: "settings.json" });
+    if (process.platform === "win32") {
+      assert.match(withSettings, /"--settings-path" "[^"]+"$/);
+      assert.doesNotMatch(withSettings, /'/);
+    }
+  });
+
   it("installs and removes managed ~/.claude/commands/rate.md without touching user files or symlinks", async () => {
     await withTempHome("rate-cmd-file-", async (home) => {
       const settingsPath = userSettingsPath(home);
@@ -696,7 +711,7 @@ describe("claude stateless /rate hook", () => {
         ?.command ?? "";
       const expectedCmd = claudeRateHookCommand({ settingsPath: customSettings });
       assert.equal(hookCmd, expectedCmd);
-      const settingsArgMatch = /--settings-path\s+(?:'([^']+)'|"([^"]+)"|(\S+))/.exec(hookCmd);
+      const settingsArgMatch = /"?--settings-path"?\s+(?:'([^']+)'|"([^"]+)"|(\S+))/.exec(hookCmd);
       assert.ok(settingsArgMatch, `expected --settings-path arg in hook command: ${hookCmd}`);
       const parsedSettingsArg = settingsArgMatch[1] ?? settingsArgMatch[2] ?? settingsArgMatch[3];
       assert.equal(parsedSettingsArg, path.resolve(customSettings));
