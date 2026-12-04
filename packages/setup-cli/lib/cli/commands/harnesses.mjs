@@ -1,9 +1,22 @@
 import process from "node:process";
-import { HARNESS_COMMANDS, resolveHarnessAlias } from "../../harness/id.mjs";
+import { HARNESS, HARNESS_COMMANDS, resolveHarnessAlias } from "../../harness/id.mjs";
 import { listRoutedHarnessIds } from "../../harness/registry.mjs";
+import { SUPPORTED_PLATFORMS } from "../../harnesses/claude-desktop/platform.mjs";
 import { formatOnOff, printSectionHeader } from "../../harness/status-display.mjs";
 import { printBody, printCommandHint } from "../messages.mjs";
 import { bold, dim } from "../../ui.mjs";
+
+/** How a platform is named in a row, so the text reads as a sentence. */
+const PLATFORM_LABELS = { win32: "Windows" };
+
+/**
+ * The platform a harness runs on, from the harness's own gate. Only Claude
+ * Desktop is gated today; every other harness supports every platform.
+ * @param {string} harnessId
+ */
+function harnessPlatforms(harnessId) {
+  return harnessId === HARNESS.CLAUDE_DESKTOP ? SUPPORTED_PLATFORMS : null;
+}
 
 /**
  * Every harness command with whether its harness routes through Fireworks here.
@@ -12,29 +25,44 @@ import { bold, dim } from "../../ui.mjs";
  */
 export async function harnessRows(ctx, home) {
   const routed = new Set(await listRoutedHarnessIds(ctx, home));
+  const platform = ctx.platform ?? process.platform;
   return HARNESS_COMMANDS.map(({ command, name }) => {
     const id = resolveHarnessAlias(command);
-    return { id, command, name, connected: routed.has(id) };
+    const platforms = harnessPlatforms(id);
+    return {
+      id,
+      command,
+      name,
+      connected: routed.has(id),
+      // A gated harness still gets a row, so the reader sees that its absence
+      // here is the platform's fault and not a missing install.
+      supported: platforms ? platforms.includes(platform) : true,
+    };
   });
 }
 
 /**
  * Aligned `command  name  on/off  installed` rows. The on/off column is left
  * out when rows carry no `connected`, and the install column when they carry
- * no `installed`.
- * @param {Array<{ command: string, name: string, connected?: boolean, installed?: boolean }>} rows
+ * no `installed`. A row whose harness refuses this platform says so in the
+ * install column instead of claiming "not detected"; with no such row the text
+ * is unchanged, so every POSIX listing reads as it always has.
+ * @param {Array<{ command: string, name: string, connected?: boolean, installed?: boolean, supported?: boolean }>} rows
  * @param {{ indent?: string, style?: (text: string) => string }} [options]
  */
 export function printHarnessRows(rows, { indent = "  ", style = bold } = {}) {
   const commandWidth = Math.max(...rows.map((row) => row.command.length));
   const nameWidth = Math.max(...rows.map((row) => row.name.length));
   const showInstalled = rows.some((row) => row.installed !== undefined);
-  for (const { command, name, connected, installed } of rows) {
+  const platform = process.platform;
+  const platformLabel = PLATFORM_LABELS[platform] ?? platform;
+  const unsupportedNote = dim(`not supported on ${platformLabel}`);
+  for (const { command, name, connected, installed, supported } of rows) {
     const columns = connected === undefined ? [name] : [name.padEnd(nameWidth), formatOnOff(connected)];
     if (showInstalled) {
       // `off` is the wider on/off value; pad so the install column lines up.
       if (connected !== undefined) columns[1] = `${columns[1]}${" ".repeat(connected ? 1 : 0)}`;
-      columns.push(installed ? "installed" : dim("not detected"));
+      columns.push(supported === false ? unsupportedNote : installed ? "installed" : dim("not detected"));
     }
     console.log(`${indent}${[style(command.padEnd(commandWidth)), ...columns].join("  ")}`.trimEnd());
   }
