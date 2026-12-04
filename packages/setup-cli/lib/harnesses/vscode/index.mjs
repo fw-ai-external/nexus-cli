@@ -4,6 +4,7 @@ import {
   printRestartHint,
 } from "../../cli/messages.mjs";
 import {
+  printHarnessInstallMissing,
   printStructuredHarnessStatus,
   printModelAccessNote,
 } from "../../harness/status-display.mjs";
@@ -218,6 +219,10 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.VSCODE);
+    // M10.R27: report an absent VS Code instead of erroring.
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.VSCODE, ctx.home)) {
+      return;
+    }
     const paths = vscodePathsFor(ctx);
     await relocateLegacyVscodeBackups({ home: ctx.home, dataDir: paths.dataDir });
     const { vscodePath, stateDbPath } = paths;

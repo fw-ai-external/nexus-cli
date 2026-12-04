@@ -4,6 +4,7 @@ import {
   printRestartHint,
 } from "../../cli/messages.mjs";
 import {
+  printHarnessInstallMissing,
   printStructuredHarnessStatus,
   printModelAccessNote,
 } from "../../harness/status-display.mjs";
@@ -184,6 +185,9 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.CURSOR);
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.CURSOR, ctx.home)) {
+      return;
+    }
     const paths = cursorPathsFor(ctx);
     await relocateLegacyCursorBackups({ home: ctx.home, dataDir: paths.dataDir });
     const { dbPath } = paths;
