@@ -65,7 +65,13 @@ export { printCodexRestartHint } from "../../cli/messages.mjs";
 export const CODEX_CONFIG_RELATIVE_PATH = ".codex/config.toml";
 export const CODEX_DATA_RELATIVE_DIR = ".nexus/codex";
 export const CODEX_CATALOG_RELATIVE_PATH = ".codex/fireworks-model-catalog.json";
-export const CODEX_CATALOG_TOML_REF = `~/${CODEX_CATALOG_RELATIVE_PATH}`;
+import { homedir } from "node:os";
+// Codex tilde expansion is not guaranteed, so on win32 write the absolute
+// catalog path; on POSIX keep the `~/...` form unchanged.
+export const CODEX_CATALOG_TOML_REF =
+  process.platform === "win32"
+    ? `${homedir()}/${CODEX_CATALOG_RELATIVE_PATH}`
+    : `~/${CODEX_CATALOG_RELATIVE_PATH}`;
 export const CODEX_FIREWORKS_PROVIDER_ID = "fireworks-ai";
 export const CODEX_FIREWORKS_BASE_URL = FIREWORKS_OPENAI_BASE_URL;
 export const CODEX_API_KEY_ENV_REF = "{env:FIREWORKS_API_KEY}";
