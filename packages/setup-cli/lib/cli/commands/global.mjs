@@ -714,6 +714,45 @@ async function runDeferredCleanup(installDir) {
   return remaining;
 }
 
+// Install commands, per platform: Windows uses the PowerShell installer,
+// POSIX keeps the curl one. Never print the curl pipe bash command on win32.
+const WINDOWS_INSTALL_COMMAND = 'powershell -ExecutionPolicy ByPass -c "irm https://nexus.fireworks.ai/install.ps1 | iex"';
+const POSIX_INSTALL_COMMAND = "curl -fsSL https://nexus.fireworks.ai/install.sh | bash";
+
+// npm-global installs live under a node_modules directory; the curl installer
+// (~/.nexus/cli) and a dev checkout do not. Returns the package name found in
+// the entry path (e.g. "@nexus/cli"), or null when it is not an npm-global
+// layout.
+function npmGlobalPackageFromEntry(entryPath) {
+  if (typeof entryPath !== "string" || entryPath === "") return null;
+  const parts = path.resolve(entryPath).split(path.sep);
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    if (parts[i] !== "node_modules") continue;
+    const rest = parts.slice(i + 1);
+    if (rest.length === 0) return null;
+    if (rest[0].startsWith("@")) {
+      return rest.length >= 2 ? `${rest[0]}/${rest[1]}` : null;
+    }
+    return rest[0];
+  }
+  return null;
+}
+
+// Windows reports a directory or file another program holds open as EPERM,
+// EBUSY, or EACCES on rename. Map those to one exact, actionable message.
+const WINDOWS_LOCK_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function isWindowsLockError(error) {
+  return process.platform === "win32" && WINDOWS_LOCK_ERROR_CODES.has(error?.code);
+}
+
+function windowsLockError(target) {
+  return new Error(
+    `Nexus could not replace ${target} because another program holds it open. `
+    + "Close Nexus CLI and any harness that uses it, then retry.",
+  );
+}
+
 /**
  * Update path for tarball installs (no .git): check the published version over
  * HTTPS, and when it differs, download the tarball into a staging directory
@@ -742,6 +781,8 @@ async function runTarballUpdate({
   downloadTarball,
   renameDir,
   fetchImpl,
+  checkProcesses,
+  getCwd,
 }) {
   // Clear out anything an earlier update could not delete, before this update
   // changes the install. A leftover directory never fails the update.
@@ -812,6 +853,54 @@ async function runTarballUpdate({
   if (!claudePreflight.proceed) {
     infoFn("Update cancelled.");
     return;
+  }
+
+  // Stop before the swap when a shell sits inside the install root: the
+  // rename would fail on Windows (the directory is in use) and could leave a
+  // half-swapped tree. Nothing has changed yet at this point.
+  const cwd = path.resolve(getCwd());
+  const installRoot = path.resolve(installDir);
+  const fold = process.platform === "win32" ? (value) => value.toLowerCase() : (value) => value;
+  if (fold(cwd) === fold(installRoot)
+    || fold(cwd).startsWith(`${fold(installRoot)}${path.sep}`)) {
+    throw new Error(
+      `Update stopped: your current directory is inside the Nexus CLI install (${installDir}). `
+      + "Change to another directory, such as your home directory, then run the update again.",
+    );
+  }
+
+  // M8 process check against the install root: a process that holds files
+  // under ~/.nexus/cli open blocks the rename on Windows. A proven blocker
+  // stops the update before anything changes; no flag bypasses this check.
+  let processCheck;
+  try {
+    processCheck = await checkProcesses(home);
+  } catch (error) {
+    if (Array.isArray(error?.failures) || error?.tool) {
+      const failed = (Array.isArray(error?.failures) ? error.failures : [{ tool: error.tool, reason: error.message }])
+        .map((failure) => `${failure.tool}: ${failure.reason}`)
+        .join("; ");
+      throw new Error(
+        `Update stopped before changing anything: Windows process inspection is unavailable. Failed tools: ${failed}. `
+        + "Quit Nexus Desktop and any other Nexus CLI processes, then run the update again.",
+      );
+    }
+    if (error?.code === "MODULE_INSPECTION_UNAVAILABLE") {
+      throw new Error(
+        "Update stopped before changing anything: Windows could not inspect a candidate process's loaded modules. "
+        + "Quit Nexus Desktop and other Nexus CLI processes, then run the update again.",
+      );
+    }
+    // Proven blocker: keep the refusal as-is.
+    throw error;
+  }
+  // Only tasklist worked: fail closed like the uninstall path does, with no
+  // bypass flag in update.
+  if (processCheck && processCheck.moduleInspection === false) {
+    throw new Error(
+      "Update stopped before changing anything: loaded-module inspection is unavailable (only tasklist succeeded). "
+      + "Quit Nexus Desktop and any other Nexus CLI processes, then run the update again.",
+    );
   }
 
   const staging = `${installDir}.download-${randomUUID()}`;
@@ -885,7 +974,7 @@ async function runTarballUpdate({
     } catch (error) {
       return new Error(
         `Update failed: ${reason}, and the previous install could not be put back (${error.message}). `
-        + "Reinstall Nexus CLI to repair it:\n  curl -fsSL https://nexus.fireworks.ai/install.sh | bash",
+        + `Reinstall Nexus CLI to repair it:\n  ${process.platform === "win32" ? WINDOWS_INSTALL_COMMAND : POSIX_INSTALL_COMMAND}`,
       );
     }
     return new Error(`Update failed: ${reason}. ${hint}`);
@@ -895,6 +984,7 @@ async function runTarballUpdate({
     await renameDir(installDir, previous);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
+    if (isWindowsLockError(error)) throw windowsLockError(installDir);
     throw new Error(
       `Update failed: could not move the current install aside (${error.message}). `
       + "Your existing install was left in place.",
@@ -904,6 +994,16 @@ async function runTarballUpdate({
     await renameDir(staging, installDir);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
+    if (isWindowsLockError(error)) {
+      // Put the previous install back before refusing, so the tree is not
+      // left without a usable CLI.
+      try {
+        await renameDir(previous, installDir);
+      } catch {
+        // The exact error below tells the user what to do next.
+      }
+      throw windowsLockError(installDir);
+    }
     throw await restorePrevious(
       `could not move the downloaded release into place (${error.message})`,
       "Your existing install was left in place.",
@@ -1015,6 +1115,9 @@ async function runTarballUpdate({
  *   downloadTarball?: typeof downloadCliTarball,
  *   renameDir?: typeof rename,
  *   fetchImpl?: typeof fetch,
+ *   entryPath?: string,
+ *   checkProcesses?: typeof assertWindowsUninstallSafe,
+ *   getCwd?: () => string,
  * }} [dependencies]
  */
 export async function runUpgradeCommand({
@@ -1037,10 +1140,24 @@ export async function runUpgradeCommand({
   downloadTarball = downloadCliTarball,
   renameDir = rename,
   fetchImpl = fetch,
+  entryPath = process.argv[1],
+  checkProcesses = assertWindowsUninstallSafe,
+  getCwd = () => process.cwd(),
 } = {}) {
   if (!home) {
     throw new Error("HOME is not set; update requires HOME to be set.");
   }
+
+  // An npm-global install updates through npm, not the tarball swap: the npm
+  // shim and its node_modules tree must not be replaced here. Print the npm
+  // command and stop with exit 0; do not run npm and do not delete the shim.
+  const npmPackage = npmGlobalPackageFromEntry(entryPath);
+  if (npmPackage) {
+    infoFn("This Nexus CLI was installed with npm. Update it with:");
+    infoFn(`  npm i -g ${npmPackage}@latest`);
+    return;
+  }
+
   const installDir = path.join(home, DATA_DIRNAME, "cli");
 
   printBannerFn();
@@ -1059,9 +1176,15 @@ export async function runUpgradeCommand({
   }
 
   if (!exists(installDir)) {
-    infoFn("Nothing to update: Nexus CLI was not installed via the curl installer.");
-    infoFn("Re-run the installer to get the latest version:");
-    infoFn("  curl -fsSL https://nexus.fireworks.ai/install.sh | bash");
+    if (process.platform === "win32") {
+      infoFn("Nothing to update: Nexus CLI was not installed.");
+      infoFn("Install the latest version from PowerShell:");
+      infoFn(`  ${WINDOWS_INSTALL_COMMAND}`);
+    } else {
+      infoFn("Nothing to update: Nexus CLI was not installed via the curl installer.");
+      infoFn("Re-run the installer to get the latest version:");
+      infoFn(`  ${POSIX_INSTALL_COMMAND}`);
+    }
     await finalize(home, installDir);
     return;
   }
@@ -1089,6 +1212,8 @@ export async function runUpgradeCommand({
       downloadTarball,
       renameDir,
       fetchImpl,
+      checkProcesses,
+      getCwd,
     });
   }
 
