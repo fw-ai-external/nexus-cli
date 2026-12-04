@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { preflightLongPath } from "../../ui/prompt.mjs";
 
 import {
   applyClaudeCodeContextPolicy,
@@ -1105,6 +1106,7 @@ export async function enableFireworksProvider({
   const { settings: withoutAutoUpdatePin } = stripRetiredAutoUpdatePin(withoutAutoModePin, backup);
   const { settings: next } = retireTelemetryOptOutsOnce(withoutAutoUpdatePin, backup, state);
 
+  preflightLongPath(settingsPath);
   await writeJson(settingsPath, next, { mode: 0o600 });
   let rateCommandInstallFailed = false;
   if (hasNexusRateHook(next)) {
@@ -1215,6 +1217,7 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
     nextSettings = stripClaudeRateHook(nextSettings).settings;
     nextSettings = stripFireconnectModelPicker(nextSettings).settings;
 
+    preflightLongPath(settingsPath);
     await writeJson(settingsPath, nextSettings);
     await writeJson(statePath, {
       ...state,
@@ -1247,6 +1250,7 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
   nextSettings = withoutPicker;
 
   if (envChanged || clearedTopLevel || helperChanged || statusLineChanged || modsChanged || rateHookChanged || pickerChanged) {
+    preflightLongPath(settingsPath);
     await writeJson(settingsPath, nextSettings);
   }
 

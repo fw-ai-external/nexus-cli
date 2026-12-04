@@ -573,3 +573,35 @@ export async function promptSearch({
   }
   return value.item;
 }
+
+/** Windows MAX_PATH limit for a normal (non-extended-length) path. */
+export const MAX_PATH_LIMIT = 260;
+
+/**
+ * Warn before a configuration write when the target path reaches the Windows
+ * MAX_PATH limit. Windows-only: on macOS and Linux the limit does not apply, so
+ * this is a no-op. It never prompts, never blocks, and never throws; the caller
+ * decides what to do with the result.
+ *
+ * @param {string} targetPath Path about to be written.
+ * @param {{ stream?: { write: (text: string) => unknown } }} [options] Warning sink; defaults to stdout.
+ * @returns {{ warned: boolean, length: number }}
+ */
+export function preflightLongPath(targetPath, options = {}) {
+  const length = typeof targetPath === "string" ? targetPath.length : 0;
+  const stream = options?.stream ?? process.stdout;
+  if (process.platform !== "win32" || length < MAX_PATH_LIMIT) {
+    return { warned: false, length };
+  }
+  const message = `warning: ${targetPath} is ${length} characters long; the Windows MAX_PATH limit is `
+    + `${MAX_PATH_LIMIT}. Set LongPathsEnabled to 1 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem, `
+    + "then reboot, so longer paths are allowed.\n";
+  if (stream && typeof stream.write === "function") {
+    try {
+      stream.write(message);
+    } catch {
+      // A warning is best-effort; never fail the write because of it.
+    }
+  }
+  return { warned: true, length };
+}
