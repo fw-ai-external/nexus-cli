@@ -1,4 +1,4 @@
-import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -28,6 +28,56 @@ async function useCliEntry(home, entry) {
   const previous = process.argv[1];
   process.argv[1] = entry;
   return () => { process.argv[1] = previous; };
+}
+
+/**
+ * Run `body` with process.platform reported as win32 and LOCALAPPDATA pointed
+ * at a fake launcher directory. resolveCliPath branches on process.platform
+ * (and ignores `home` on win32), so Windows cases must fake the platform.
+ * @param {string | undefined} localAppData value for LOCALAPPDATA
+ * @param {string | undefined} [argvEntry] value for process.argv[1]
+ * @param {() => unknown} body
+ */
+async function withFakeWin32(localAppData, body, argvEntry) {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+  const previousLocalAppData = process.env.LOCALAPPDATA;
+  const previousArgv1 = process.argv[1];
+  Object.defineProperty(process, "platform", {
+    value: "win32",
+    configurable: true,
+    enumerable: descriptor ? descriptor.enumerable : true,
+  });
+  if (localAppData === undefined) delete process.env.LOCALAPPDATA;
+  else process.env.LOCALAPPDATA = localAppData;
+  if (argvEntry !== undefined) process.argv[1] = argvEntry;
+  try {
+    return await body();
+  } finally {
+    if (descriptor) Object.defineProperty(process, "platform", descriptor);
+    if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocalAppData;
+    process.argv[1] = previousArgv1;
+  }
+}
+
+/**
+ * Write an empty launcher file and return its path.
+ * @param {string} binDir
+ * @param {string} name file name, extension included
+ */
+async function writeFakeLauncher(binDir, name) {
+  await mkdir(binDir, { recursive: true });
+  const file = path.join(binDir, name);
+  await writeFile(file, "", "utf8");
+  return file;
+}
+
+/**
+ * Compare against the canonical path, the way resolveCliPath returns it.
+ * @param {string} p
+ */
+function canonical(p) {
+  return realpathSync(p);
 }
 
 describe("cli-path", () => {
@@ -105,6 +155,87 @@ describe("cli-path", () => {
       const cmd = keyExportCommand(home);
       // The launcher path is canonicalized via realpathSync (macOS /var → /private/var).
       assert.equal(cmd, `${shellQuote(realpathSync(launcher))} --home ${shellQuote(home)} key export --stored-only`);
+    });
+  });
+
+  // win32 launcher resolution (M5.R15 / M7): %LOCALAPPDATA%\nexus\bin only.
+  describe("win32", () => {
+    it("prefers nexus.cmd, then nexus.ps1, then nexus.mjs", async () => {
+      await withTempHome("cli-path-win32-order", async (home) => {
+        const localAppData = path.join(home, "localappdata");
+        const binDir = path.join(localAppData, "nexus", "bin");
+        const cmd = await writeFakeLauncher(binDir, "nexus.cmd");
+        const ps1 = await writeFakeLauncher(binDir, "nexus.ps1");
+        const mjs = await writeFakeLauncher(home, "nexus.mjs");
+
+        // Both launchers present: nexus.cmd wins.
+        await withFakeWin32(localAppData, () => {
+          assert.equal(resolveCliPath(home), canonical(cmd));
+        }, mjs);
+
+        // nexus.cmd removed: nexus.ps1 wins.
+        await rm(cmd);
+        await withFakeWin32(localAppData, () => {
+          assert.equal(resolveCliPath(home), canonical(ps1));
+        }, mjs);
+
+        // Both removed: the argv[1] fallback resolves nexus.mjs.
+        await rm(ps1);
+        await withFakeWin32(localAppData, () => {
+          assert.equal(resolveCliPath(home), canonical(mjs));
+          assert.equal(path.extname(resolveCliPath(home)), ".mjs");
+        }, mjs);
+      });
+    });
+
+    it("never returns the extension-less bash launcher on win32", async () => {
+      await withTempHome("cli-path-win32-no-bash", async (home) => {
+        const localAppData = path.join(home, "localappdata");
+        const binDir = path.join(localAppData, "nexus", "bin");
+        const bash = await writeFakeLauncher(binDir, "nexus");
+        const cmd = await writeFakeLauncher(binDir, "nexus.cmd");
+        const mjs = await writeFakeLauncher(home, "nexus.mjs");
+
+        // The extension-less launcher sits next to nexus.cmd: cmd wins.
+        await withFakeWin32(localAppData, () => {
+          const resolved = resolveCliPath(home);
+          assert.notEqual(resolved, canonical(bash));
+          assert.equal(resolved, canonical(cmd));
+        }, mjs);
+
+        // Only the extension-less launcher exists: the argv[1] fallback wins.
+        await rm(cmd);
+        await withFakeWin32(localAppData, () => {
+          const resolved = resolveCliPath(home);
+          assert.notEqual(resolved, canonical(bash));
+          assert.equal(resolved, canonical(mjs));
+          assert.notEqual(path.extname(resolved), "");
+          assert.ok(!resolved.endsWith(`${path.sep}nexus`));
+        }, mjs);
+
+        // Without LOCALAPPDATA at all, the bash launcher is still not used.
+        await withFakeWin32(undefined, () => {
+          const resolved = resolveCliPath(home);
+          assert.notEqual(resolved, canonical(bash));
+          assert.equal(resolved, canonical(mjs));
+        }, mjs);
+      });
+    });
+
+    it("keyExportCommand has no single-quoted Windows path", async () => {
+      await withTempHome("cli-path-win32-quote", async (home) => {
+        const binDir = path.join(home, "localappdata", "nexus", "bin");
+        const cmdLauncher = await writeFakeLauncher(binDir, "nexus.cmd");
+
+        await withFakeWin32(path.join(home, "localappdata"), () => {
+          const command = keyExportCommand(home);
+          // cmd quoting double-quotes every value; no POSIX single quotes.
+          assert.ok(!command.includes("'"), `no single quotes expected: ${command}`);
+          assert.ok(command.startsWith(`"${canonical(cmdLauncher)}" `), command);
+          assert.ok(command.includes(`"--home" "${home}"`), command);
+          assert.match(command, /"key" "export" "--stored-only"$/, command);
+        });
+      });
     });
   });
 });
