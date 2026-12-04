@@ -1,3 +1,4 @@
+import { renameWithBusyRetry } from "../io/atomic-write.mjs";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
@@ -284,7 +285,7 @@ async function atomicWrite(file, buf) {
     created = true;
     const target = await openPrivate(file, constants.O_RDONLY);
     await target.close();
-    await rename(tmp, file);
+    renameWithBusyRetry(tmp, file, buf);
   } finally {
     if (created) await unlink(tmp).catch(() => {});
   }
