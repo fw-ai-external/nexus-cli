@@ -30,6 +30,16 @@ export function desktopDataDir(home, name, {
       ? xdg : path.join(home, ".config");
     return path.join(base, name);
   }
+  if (platform === "win32") {
+    // %APPDATA% is the per-user Roaming directory. As on Linux, the inherited
+    // value only counts for the real home, so `--home <dir>` still keeps
+    // tests and sandboxes inside their own directory.
+    if (env.APPDATA && path.isAbsolute(env.APPDATA)
+      && path.resolve(home) === path.resolve(realHome)) {
+      return path.join(env.APPDATA, name);
+    }
+    return path.join(home, "AppData", "Roaming", name);
+  }
   return path.join(home, "Library", "Application Support", name);
 }
 

@@ -20,6 +20,12 @@ const LAUNCHCTL = "/bin/launchctl";
 const SYSTEMCTL = "systemctl";
 const COMMAND_TIMEOUT_MS = 20_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
+const SCHTASKS = "schtasks";
+/** Task registered in the scheduler; also the stem of the Startup fallback. */
+export const SHIM_TASK_NAME = "Fireworks Claude Desktop Shim";
+/** A shim that crash-loops must not be restarted forever. */
+export const SHIM_RESTART_COUNT = 3;
+export const SHIM_RESTART_INTERVAL = "PT1M";
 
 /** Platforms the shim service can be installed on. */
 export const SUPPORTED_PLATFORMS = ["darwin", "linux"];
@@ -271,6 +277,370 @@ export async function stopSystemdUnit(options = {}) {
   await systemctlUser(run, ["reset-failed", unit]).catch(() => {});
   if (options.unitPath) await rm(options.unitPath, { force: true });
   await systemctlUser(run, ["daemon-reload"]).catch(() => {});
+}
+
+/**
+ * Windows Task Scheduler support for the shim.
+ *
+ * `schtasks /Create /SC ONLOGON /TN <name> /TR <command>` is the obvious
+ * shortcut and it is not usable here: the /SC form cannot express a bounded
+ * restart-on-failure, cannot ask for a LeastPrivilege run level, and picks its
+ * logon mode by accident. A shim that dies at logon would then stay dead, so
+ * the XML definition is the primary path and /SC is not used at all.
+ */
+
+/** Nothing in a task definition is ever interpolated raw: a path can hold `&`. */
+function xmlText(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/** One argument, quoted the way CreateProcess wants to see it. */
+function quoteArgument(value) {
+  const text = String(value);
+  if (/^[\w:.=@\\\/+-]+$/.test(text)) return text;
+  return `"${text.replace(/"/g, '\\"')}"`;
+}
+
+function argumentList(taskArguments) {
+  const list = Array.isArray(taskArguments) ? taskArguments : [taskArguments];
+  return list.filter((arg) => arg !== undefined && arg !== null && arg !== "");
+}
+
+/** The shim's command line, already quoted, as one string. */
+function shimCommandLine(options = {}) {
+  return argumentList(options.arguments).map(quoteArgument).join(" ");
+}
+
+/**
+ * The ONLOGON definition for the shim.
+ * @param {{ executable: string, arguments?: string[], workingDirectory?: string,
+ *   userId?: string, restartCount?: number, restartInterval?: string }} options
+ * @returns {string} the task XML
+ */
+export function buildScheduledTaskXml(options = {}) {
+  const {
+    executable,
+    arguments: taskArguments,
+    workingDirectory,
+    userId,
+    restartCount = SHIM_RESTART_COUNT,
+    restartInterval = SHIM_RESTART_INTERVAL,
+  } = options;
+  if (!executable) throw new Error("buildScheduledTaskXml: `executable` is required.");
+  const args = shimCommandLine(options);
+  // A logon trigger without <UserId> fires for whoever owns the task; pinning
+  // the user is optional and needs the account name of the invoking user.
+  const logon = userId
+    ? `      <LogonTrigger>\n        <Enabled>true</Enabled>\n        <UserId>${xmlText(userId)}</UserId>\n      </LogonTrigger>`
+    : "      <LogonTrigger>\n        <Enabled>true</Enabled>\n      </LogonTrigger>";
+  const workdir = workingDirectory
+    ? `      <WorkingDirectory>${xmlText(workingDirectory)}</WorkingDirectory>\n`
+    : "";
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+${logon}
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>${xmlText(restartInterval)}</Interval>
+      <Count>${Number.parseInt(restartCount, 10) || 0}</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>${xmlText(executable)}</Command>
+      <Arguments>${xmlText(args)}</Arguments>
+${workdir}    </Exec>
+  </Actions>
+</Task>
+`;
+}
+
+/** fs/promises is loaded lazily: only this win32 path writes files. */
+function fsPromises() {
+  return import("node:fs/promises");
+}
+
+/**
+ * Write the task definition. `schtasks /Create /XML` reads the file as UTF-16
+ * and refuses plain UTF-8, so the byte-order mark is load-bearing, not
+ * decoration.
+ * @param {string} file
+ * @param {string} xml
+ */
+async function writeTaskDefinition(file, xml) {
+  const { writeFile } = await fsPromises();
+  await writeFile(file, `\uFEFF${xml}`, "utf16le");
+}
+
+/** Where the Startup-folder fallback lives for this shim. */
+async function startupLauncherPath(startupDir, taskName = SHIM_TASK_NAME) {
+  const { join } = await import("node:path");
+  return join(startupDir, `${taskName}.cmd`);
+}
+
+/**
+ * The fallback's payload: the same command line the task would have run,
+ * launched at logon by the shell instead of by the scheduler.
+ */
+function launcherScript(options = {}) {
+  if (!options.executable) throw new Error("launcherScript: `executable` is required.");
+  const command = [quoteArgument(options.executable), shimCommandLine(options)].filter(Boolean).join(" ");
+  const cd = options.workingDirectory ? `cd /d ${quoteArgument(options.workingDirectory)}\r\n` : "";
+  return "@echo off\r\n"
+    + "rem Installed by `nexus claude-desktop on` as the Startup-folder fallback for\r\n"
+    + "rem the profile-lane shim: Task Scheduler is blocked on this machine, so the\r\n"
+    + "rem command line runs at the next logon instead of under a registered task.\r\n"
+    + `${cd}${command}\r\n`;
+}
+
+/**
+ * True when the scheduler refuses the task because of policy or permissions
+ * (a corporate GPO, or a locked-down host) rather than because the definition
+ * is bad. Only those failures can be answered by the Startup fallback; a
+ * malformed definition must stay visible as an error.
+ */
+function schedulerBlocked(error) {
+  const message = String(error?.stderr ?? error?.stdout ?? error?.message ?? "");
+  return /Access is denied|restrictions in effect|group policy|0x80070005|\(5:|not recognized as an internal/i.test(message)
+    || error?.code === "ENOENT";
+}
+
+function firstLine(error) {
+  return String(error?.stderr ?? error?.message ?? "").split(/\r?\n/)[0].trim();
+}
+
+/** True for "that task is not registered", which every mutation treats as done. */
+function taskAbsent(error) {
+  const message = String(error?.stderr ?? error?.message ?? "");
+  return /cannot (be )?found|not found|does not (exist|reference)|0x80070001|\(1:/i.test(message);
+}
+
+/**
+ * Register the shim as an ONLOGON task from its XML definition. `/F` replaces
+ * whatever an earlier `on` left registered, so an upgrade takes effect.
+ * @param {string} xmlPath
+ * @param {{ taskName?: string, run?: typeof runExec, allowSystemChanges?: boolean }} [options]
+ */
+export async function createScheduledTask(xmlPath, options = {}) {
+  const name = options.taskName ?? SHIM_TASK_NAME;
+  systemChangesAllowed(options);
+  const run = options.run ?? runExec;
+  await run(SCHTASKS, ["/Create", "/XML", xmlPath, "/TN", name, "/F"], {
+    timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+  });
+}
+
+/** Drop a registered task. A task that is not there is success. */
+export async function removeScheduledTask(options = {}) {
+  const name = options.taskName ?? SHIM_TASK_NAME;
+  systemChangesAllowed(options);
+  const run = options.run ?? runExec;
+  await run(SCHTASKS, ["/Delete", "/TN", name, "/F"], {
+    timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+  }).catch((error) => {
+    const message = String(error?.stderr ?? error?.message ?? "");
+    if (taskAbsent(error)) return;
+    throw error;
+  });
+}
+
+/**
+ * Write the Startup-folder launcher. Used when the scheduler is blocked, and
+ * it is the only mechanism that survives a policy that forbids /Create.
+ * @param {{ executable: string, arguments?: string[], workingDirectory?: string,
+ *   startupDir: string, taskName?: string, allowSystemChanges?: boolean }} options
+ */
+export async function installStartupLauncher(options = {}) {
+  systemChangesAllowed(options);
+  if (!options.startupDir) throw new Error("installStartupLauncher: `startupDir` is required.");
+  const file = await startupLauncherPath(options.startupDir, options.taskName);
+  const { writeFile } = await fsPromises();
+  await writeFile(file, launcherScript(options), "utf8");
+  return file;
+}
+
+/** Remove a Startup-folder launcher. An absent file is success. */
+export async function removeStartupLauncher(options = {}) {
+  systemChangesAllowed(options);
+  if (!options.startupDir) return null;
+  const file = await startupLauncherPath(options.startupDir, options.taskName);
+  const { rm } = await fsPromises();
+  await rm(file, { force: true });
+  return file;
+}
+
+/**
+ * Make the shim come back at logon. Task Scheduler is tried first; when policy
+ * blocks it, the same command line goes into the user's Startup folder. The
+ * returned `mechanism` is what every other win32 handler reads back, so
+ * `status` can never report a mechanism that is not installed.
+ * @param {Parameters<typeof buildScheduledTaskXml>[0] & { xmlPath: string,
+ *   startupDir: string, taskName?: string, run?: typeof runExec,
+ *   allowSystemChanges?: boolean }} options
+ * @returns {Promise<{ mechanism: "taskscheduler" | "startup-folder", reason?: string }>}
+ */
+export async function installShimServiceWin32(options = {}) {
+  const taskName = options.taskName ?? SHIM_TASK_NAME;
+  systemChangesAllowed(options);
+  const xml = buildScheduledTaskXml(options);
+  try {
+    await writeTaskDefinition(options.xmlPath, xml);
+    await createScheduledTask(options.xmlPath, { ...options, taskName });
+    // Both mechanisms live: the logon would start the shim twice.
+    await removeStartupLauncher({ ...options, taskName }).catch(() => {});
+    return { mechanism: "taskscheduler" };
+  } catch (error) {
+    if (!schedulerBlocked(error)) throw error;
+    await installStartupLauncher({ ...options, taskName });
+    await removeScheduledTask({ ...options, taskName }).catch(() => {});
+    return { mechanism: "startup-folder", reason: firstLine(error) };
+  }
+}
+
+/** Start the registered task now. */
+export async function startScheduledTask(options = {}) {
+  const name = options.taskName ?? SHIM_TASK_NAME;
+  systemChangesAllowed(options);
+  const run = options.run ?? runExec;
+  await run(SCHTASKS, ["/Run", "/TN", name], {
+    timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+  });
+}
+
+/** End the running instance of the task. A task that is idle is success. */
+export async function stopScheduledTask(options = {}) {
+  const name = options.taskName ?? SHIM_TASK_NAME;
+  systemChangesAllowed(options);
+  const run = options.run ?? runExec;
+  await run(SCHTASKS, ["/End", "/TN", name], {
+    timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+  }).catch((error) => {
+    const message = String(error?.stderr ?? error?.message ?? "");
+    if (/not running|did not run|no task to end/i.test(message)) return;
+    if (taskAbsent(error)) return;
+    throw error;
+  });
+}
+
+function parseTaskQuery(stdout) {
+  const fields = {};
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const match = /^([^:]+):\s*(.*)$/.exec(line);
+    if (match) fields[match[1].trim().toLowerCase()] = match[2].trim();
+  }
+  return fields;
+}
+
+/**
+ * Query the registered task, or null when it is not registered. Read-only, so
+ * it needs no opt-in: `status` must work on a machine where /Create does not.
+ * @param {{ taskName?: string, run?: typeof runExec }} [options]
+ */
+export async function statusScheduledTask(options = {}) {
+  const name = options.taskName ?? SHIM_TASK_NAME;
+  const run = options.run ?? runExec;
+  let stdout;
+  try {
+    ({ stdout } = await run(SCHTASKS, ["/Query", "/TN", name, "/FO", "LIST", "/V"], {
+      timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+    }));
+  } catch (error) {
+    const message = String(error?.stderr ?? error?.message ?? "");
+    if (taskAbsent(error)) return null;
+    throw error;
+  }
+  const fields = parseTaskQuery(stdout);
+  return {
+    registered: true,
+    taskName: name,
+    status: fields.status ?? "",
+    running: /running/i.test(fields.status ?? ""),
+    lastRun: fields["last run time"] ?? "",
+    nextRun: fields["next run time"] ?? "",
+    lastResult: fields["last result"] ?? "",
+    fields,
+  };
+}
+
+/** Startup launcher present for this shim? */
+async function hasStartupLauncher(options = {}) {
+  if (!options.startupDir) return false;
+  const { stat } = await fsPromises();
+  const file = await startupLauncherPath(options.startupDir, options.taskName);
+  return Boolean(await stat(file).catch(() => null));
+}
+
+/**
+ * Which mechanism is live, and how the shim is doing under it.
+ * @param {{ taskName?: string, startupDir?: string, run?: typeof runExec }} [options]
+ */
+export async function statusShimServiceWin32(options = {}) {
+  const task = await statusScheduledTask(options);
+  const startupLauncher = await hasStartupLauncher(options);
+  return {
+    ...(task ?? {}),
+    registered: Boolean(task?.registered),
+    running: Boolean(task?.running),
+    startupLauncher,
+    mechanism: task?.registered ? "taskscheduler" : startupLauncher ? "startup-folder" : "none",
+  };
+}
+
+/** Start the shim through whichever mechanism `on` installed. */
+export async function startShimServiceWin32(options = {}) {
+  const status = await statusShimServiceWin32(options);
+  if (status.mechanism === "taskscheduler") return startScheduledTask(options);
+  if (status.mechanism === "startup-folder") {
+    systemChangesAllowed(options);
+    const run = options.run ?? runExec;
+    const file = await startupLauncherPath(options.startupDir, options.taskName);
+    await run("cmd.exe", ["/c", `"${file}"`], {
+      timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
+    });
+    return { mechanism: status.mechanism };
+  }
+  throw new Error(
+    "The Claude Desktop shim is not installed for Windows logon. Run `nexus claude-desktop on` first.",
+  );
+}
+
+/**
+ * Stop the shim. Under Task Scheduler the instance is ended; under the
+ * Startup fallback there is no instance to end, so the launcher is removed to
+ * stop it coming back at the next logon.
+ * @param {{ taskName?: string, startupDir?: string, run?: typeof runExec,
+ *   allowSystemChanges?: boolean }} [options]
+ */
+export async function stopShimServiceWin32(options = {}) {
+  const status = await statusShimServiceWin32(options);
+  if (status.mechanism === "taskscheduler") {
+    await stopScheduledTask(options);
+    return { mechanism: status.mechanism };
+  }
+  if (status.mechanism === "startup-folder") {
+    await removeStartupLauncher(options);
+    return { mechanism: status.mechanism };
+  }
+  return { mechanism: "none" };
 }
 
 /**

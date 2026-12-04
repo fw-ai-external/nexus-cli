@@ -973,9 +973,13 @@ export function shimNotReadyMessage({ port, newErrors, platform = process.platfo
     const tail = newErrors.split("\n").slice(-8).join("\n");
     return `${head} It reported:\n${tail}\nFull log: ~/.nexus/claude-desktop/shim.err.log`;
   }
-  const status = platform === "linux"
-    ? `systemctl --user status ${SHIM_LABEL}`
-    : `launchctl print gui/$(id -u)/${SHIM_LABEL}`;
+  // Windows has no launchctl/systemctl analogue to point at: the shim is a
+  // scheduled task there, and `status` is the command that reports it.
+  const status = platform === "win32"
+    ? "nexus claude-desktop status"
+    : platform === "linux"
+      ? `systemctl --user status ${SHIM_LABEL}`
+      : `launchctl print gui/$(id -u)/${SHIM_LABEL}`;
   return `${head} It exited without an error; check the service with \`${status}\`.`;
 }
 
