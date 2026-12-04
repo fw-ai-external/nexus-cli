@@ -98,7 +98,7 @@ describe("cli-path", () => {
             await writeFile(stable, "");
           }
           const expected = `${shellQuote(available ? stable : cellar)} `;
-          assert.ok(keyExportCommand(home).startsWith(expected));
+          assert.ok(keyExportCommand(home, "darwin").startsWith(expected));
           assert.ok(claudeStatusLineCommand().startsWith(expected));
         }
       } finally { process.execPath = previous; undo(); }
@@ -112,7 +112,7 @@ describe("cli-path", () => {
       const previous = process.execPath;
       process.execPath = "/example/Node's runtime/node;echo example";
       try {
-        assert.equal(keyExportCommand(home), `${shellQuote(process.execPath)} ${shellQuote(realpathSync(entry))} --home ${shellQuote(home)} key export --stored-only`);
+        assert.equal(keyExportCommand(home, "linux"), `${shellQuote(process.execPath)} ${shellQuote(realpathSync(entry))} --home ${shellQuote(home)} key export --stored-only`);
       } finally { process.execPath = previous; undo(); }
     });
   });
@@ -128,12 +128,12 @@ describe("cli-path", () => {
       await chmod(entry, 0o755);
       await symlink(entry, path.join(binDir, "nexus"));
 
-      const resolved = resolveCliPath(home);
+      const resolved = resolveCliPath(home, "darwin");
       // resolveCliPath follows symlinks via realpathSync, which
       // canonicalizes (e.g. macOS /var → /private/var) — compare canonically.
       assert.equal(resolved, realpathSync(entry));
 
-      const cmd = keyExportCommand(home);
+      const cmd = keyExportCommand(home, "darwin");
       assert.ok(cmd.startsWith(`${shellQuote(stableNodeExec(process.execPath))} `));
       assert.match(cmd, /--home /);
       assert.match(cmd, /nexus\.mjs --home .+ key export --stored-only$/);
@@ -152,7 +152,7 @@ describe("cli-path", () => {
       );
       await chmod(launcher, 0o755);
 
-      const cmd = keyExportCommand(home);
+      const cmd = keyExportCommand(home, "linux");
       // The launcher path is canonicalized via realpathSync (macOS /var → /private/var).
       assert.equal(cmd, `${shellQuote(realpathSync(launcher))} --home ${shellQuote(home)} key export --stored-only`);
     });
@@ -170,20 +170,20 @@ describe("cli-path", () => {
 
         // Both launchers present: nexus.cmd wins.
         await withFakeWin32(localAppData, () => {
-          assert.equal(resolveCliPath(home), canonical(cmd));
+          assert.equal(resolveCliPath(home, "win32"), canonical(cmd));
         }, mjs);
 
         // nexus.cmd removed: nexus.ps1 wins.
         await rm(cmd);
         await withFakeWin32(localAppData, () => {
-          assert.equal(resolveCliPath(home), canonical(ps1));
+          assert.equal(resolveCliPath(home, "win32"), canonical(ps1));
         }, mjs);
 
         // Both removed: the argv[1] fallback resolves nexus.mjs.
         await rm(ps1);
         await withFakeWin32(localAppData, () => {
-          assert.equal(resolveCliPath(home), canonical(mjs));
-          assert.equal(path.extname(resolveCliPath(home)), ".mjs");
+          assert.equal(resolveCliPath(home, "win32"), canonical(mjs));
+          assert.equal(path.extname(resolveCliPath(home, "win32")), ".mjs");
         }, mjs);
       });
     });
@@ -198,7 +198,7 @@ describe("cli-path", () => {
 
         // The extension-less launcher sits next to nexus.cmd: cmd wins.
         await withFakeWin32(localAppData, () => {
-          const resolved = resolveCliPath(home);
+          const resolved = resolveCliPath(home, "win32");
           assert.notEqual(resolved, canonical(bash));
           assert.equal(resolved, canonical(cmd));
         }, mjs);
@@ -206,7 +206,7 @@ describe("cli-path", () => {
         // Only the extension-less launcher exists: the argv[1] fallback wins.
         await rm(cmd);
         await withFakeWin32(localAppData, () => {
-          const resolved = resolveCliPath(home);
+          const resolved = resolveCliPath(home, "win32");
           assert.notEqual(resolved, canonical(bash));
           assert.equal(resolved, canonical(mjs));
           assert.notEqual(path.extname(resolved), "");
@@ -215,7 +215,7 @@ describe("cli-path", () => {
 
         // Without LOCALAPPDATA at all, the bash launcher is still not used.
         await withFakeWin32(undefined, () => {
-          const resolved = resolveCliPath(home);
+          const resolved = resolveCliPath(home, "win32");
           assert.notEqual(resolved, canonical(bash));
           assert.equal(resolved, canonical(mjs));
         }, mjs);
@@ -228,7 +228,7 @@ describe("cli-path", () => {
         const cmdLauncher = await writeFakeLauncher(binDir, "nexus.cmd");
 
         await withFakeWin32(path.join(home, "localappdata"), () => {
-          const command = keyExportCommand(home);
+          const command = keyExportCommand(home, "win32");
           // cmd quoting double-quotes every value; no POSIX single quotes.
           assert.ok(!command.includes("'"), `no single quotes expected: ${command}`);
           assert.ok(command.startsWith(`"${canonical(cmdLauncher)}" `), command);

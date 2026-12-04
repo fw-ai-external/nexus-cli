@@ -12,9 +12,10 @@ import { quoteCommand } from "./quote.mjs";
  * recognized as a Node entrypoint (apiKeyHelper must invoke `node … key export`
  * when `node` is not on the subprocess PATH — e.g. Claude Code's apiKeyHelper).
  * @param {string} [home]
+ * @param {string} [platform] overrides the host platform for tests
  */
-export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
-  if (process.platform === "win32") {
+export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process.platform), platform = process.platform) {
+  if (platform === "win32") {
     // Windows launcher directory (M5.R15): %LOCALAPPDATA%\nexus\bin.
     // Never the extension-less bash launcher.
     const localAppData = process.env.LOCALAPPDATA;
@@ -47,9 +48,10 @@ export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process
  * apiKeyHelper subprocesses (e.g. Claude Code) often run with a minimal
  * environment — no HOME and no FIREWORKS_API_KEY — so embed `--home`.
  * @param {string} [home]
+ * @param {string} [platform] overrides the host platform for tests
  */
-export function keyExportCommand(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
-  const cliPath = resolveCliPath(home);
+export function keyExportCommand(home = resolveHomeDirOrEmpty(process.env, process.platform), platform = process.platform) {
+  const cliPath = resolveCliPath(home, platform);
   const values = cliPath.endsWith(".mjs")
     ? [stableNodeExec(process.execPath), cliPath]
     : [cliPath];
@@ -57,7 +59,7 @@ export function keyExportCommand(home = resolveHomeDirOrEmpty(process.env, proce
     values.push("--home", home);
   }
   values.push("key", "export", "--stored-only");
-  return quoteCommandForPlatform(values, process.platform);
+  return quoteCommandForPlatform(values, platform);
 }
 
 /**
