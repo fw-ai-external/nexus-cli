@@ -98,7 +98,12 @@ export function findManagedCliProcesses(home, rows, { pid = process.pid, ppid = 
  * With tasklist alone these names are the provable set.
  */
 function managedImageNames() {
-  return new Set(["nexus-desktop.exe", path.win32.basename(process.execPath).toLowerCase()]);
+  const names = new Set(["nexus-desktop.exe"]);
+  const cliImage = path.win32.basename(process.execPath).toLowerCase();
+  // A generic Node host is not a CLI-specific image: counting it would make
+  // every Node process a proven blocker. Packaged CLI images (nexus.exe) count.
+  if (cliImage !== "node.exe" && cliImage !== "node") names.add(cliImage);
+  return names;
 }
 
 /**
@@ -170,20 +175,23 @@ export async function assertWindowsUninstallSafe(home, {
   }
 
   const blockers = findManagedCliProcesses(home, rows, { pid, ppid });
-  // Managed image names are proven blockers too (desktop app, CLI executable).
-  const managedImages = managedImageNames();
-  const blocked = new Set(blockers.map((row) => row.pid));
-  for (const row of rows) {
-    if (row.ProcessId === pid || row.ProcessId === ppid) continue;
-    if (!managedImages.has((row.Name ?? "").toLowerCase())) continue;
-    if (blocked.has(row.ProcessId)) continue;
-    blocked.add(row.ProcessId);
-    blockers.push({
-      pid: row.ProcessId,
-      name: processName(row.Name),
-      parentPid: row.ParentProcessId,
-      desktop: desktopProcess(row, byPid),
-    });
+  if (!moduleInspectionAvailable) {
+    // Tasklist-only: loaded modules are invisible, so managed image names
+    // (desktop app, CLI executable) are the provable set — any match refuses.
+    const managedImages = managedImageNames();
+    const blocked = new Set(blockers.map((row) => row.pid));
+    for (const row of rows) {
+      if (row.ProcessId === pid || row.ProcessId === ppid) continue;
+      if (!managedImages.has((row.Name ?? "").toLowerCase())) continue;
+      if (blocked.has(row.ProcessId)) continue;
+      blocked.add(row.ProcessId);
+      blockers.push({
+        pid: row.ProcessId,
+        name: processName(row.Name),
+        parentPid: row.ParentProcessId,
+        desktop: desktopProcess(row, byPid),
+      });
+    }
   }
 
   if (blockers.length === 0) {
