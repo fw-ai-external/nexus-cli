@@ -87,6 +87,7 @@ export const NEXUS_OWNED_FILENAMES = Object.freeze([
   "ultrafast-boost.json",
   SET_ASIDE_RECORD_FILENAME,
   MERGE_CLAIM_MARKER,
+  "windows-install.json",
 ]);
 
 /**
@@ -105,6 +106,7 @@ export const NEXUS_STRONG_FILENAMES = Object.freeze([
   "minted-key.json",
   ".secret-memory",
   MERGE_CLAIM_MARKER,
+  "windows-install.json",
 ]);
 
 function readSetAsideRecord(home) {
