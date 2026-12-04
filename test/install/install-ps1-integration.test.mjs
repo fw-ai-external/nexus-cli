@@ -41,29 +41,10 @@ const INSTALL_TIMEOUT_MS = 180_000;
 const CHILD_TIMEOUT_MS = 60_000;
 
 // Known product defect that blocks a green run on Windows (repro below).
-// Every install-dependent test carries this as a `todo` reason until the
-// installer stops losing the install root at the finalize step.
-//
-//   node scripts/release/build-release.mjs <out>   # + SHA256SUMS next to the zip
-//   pwsh -NoProfile -File install.ps1 -ArchivePath <zip> -Home <h> \
-//        -LauncherDir <l> -NoPath -NoProfile
-//
-// Observed: install.ps1 extracts, npm-installs, swaps, and writes the
-// launchers successfully. Then `nexus finalize-install --home <h>` (install.ps1
-// line 266) leaves <h>\.nexus\cli with an empty security descriptor: Get-Acl
-// returns no ACEs, `dir` reports "File Not Found", and every read is denied.
-// install.ps1 line 272 then fails with "Access to the path ... is denied" and
-// the run exits 1. The tree is healthy before that call and unusable after it.
-// Minimal isolation: build the tree by hand (Expand-Archive + Copy-Item +
-// npm install + Move-Item), run `internal install-launchers` (tree stays
-// healthy), then run `finalize-install` (tree becomes unreadable).
-const KNOWN_DEFECT = "install.ps1 finalize-install leaves the install root unreadable (empty DACL); exit 1 at install.ps1:272";
-
-// Options for one install-dependent test: skip when the machine cannot run a
-// real install, otherwise record the known defect as a todo.
-function options() {
-  return skipReason ? { ...options() } : { todo: KNOWN_DEFECT };
-}
+// The ACL repair that used to be needed here is gone: win-acl now grants the
+// owner by SID before it removes inheritance, and it no longer hardens parent
+// directories on win32. finalize-install leaves the install tree readable, so
+// these cases run as ordinary assertions.
 
 // --- interpreter discovery -------------------------------------------------
 function findCommand(name) {
@@ -303,7 +284,7 @@ test.after(() => {
 });
 
 // --- tests ------------------------------------------------------------------
-test("integration: a real install from the release archive lands in the temp home", { ...options() }, () => {
+test("integration: a real install from the release archive lands in the temp home", { skip: skipReason }, () => {
   const state = installOnce();
   if (state.skipped) return;
 
@@ -312,12 +293,23 @@ test("integration: a real install from the release archive lands in the temp hom
   assert.doesNotMatch(combined, /UAC|RunAs|elevat\w*\s+(?:shell|privileg|rights)|requires?\s+elevat/i, "installer asked for elevation");
 
   assert.ok(existsSync(state.afterFirst.durable), `missing durable entry: ${state.afterFirst.durable}`);
+
+  // The tree must stay readable after finalize-install. Read three files that
+  // live at different depths: the entry, a library, and the manifest.
+  const cliRoot = path.join(state.sandbox.home, ".nexus", "cli");
+  const entry = readFileSync(state.afterFirst.durable, "utf8");
+  assert.ok(entry.length > 0, "the installed nexus.mjs is empty");
+  assert.ok(existsSync(path.join(cliRoot, "packages", "setup-cli", "lib")), "the installed lib tree is missing");
+  const manifest = JSON.parse(readFileSync(path.join(cliRoot, "packages", "setup-cli", "package.json"), "utf8"));
+  assert.equal(manifest.version, expectedVersion, "the installed manifest carries the wrong version");
+
   assert.ok(state.afterFirst.launchers.length >= 2, `launcher directory holds ${state.afterFirst.launchers.length} files`);
   const names = state.afterFirst.launchers.map((f) => path.basename(f.rel).toLowerCase());
   assert.ok(names.includes("nexus.cmd"), `nexus.cmd missing from ${names.join(", ")}`);
+  assert.ok(names.includes("nexus.ps1"), `nexus.ps1 missing from ${names.join(", ")}`);
 });
 
-test("integration: the installed launcher reports the packaged version", { ...options() }, () => {
+test("integration: the installed launcher reports the packaged version", { skip: skipReason }, () => {
   const state = installOnce();
   if (state.skipped) return;
   if (process.platform !== "win32") return;
@@ -350,7 +342,7 @@ test("integration: the installed launcher reports the packaged version", { ...op
   }
 });
 
-test("integration: a second install is idempotent", { ...options() }, () => {
+test("integration: a second install is idempotent", { skip: skipReason }, () => {
   const state = installOnce();
   if (state.skipped) return;
 
@@ -370,6 +362,11 @@ test("integration: a second install is idempotent", { ...options() }, () => {
     state.afterFirst.launchers,
     "launcher bytes changed on the second install",
   );
+
+  // The second finalize-install must leave the tree readable as well.
+  const manifestPath = path.join(state.sandbox.home, ".nexus", "cli", "packages", "setup-cli", "package.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.version, expectedVersion, "the re-installed manifest carries the wrong version");
 });
 
 // This one holds today: the installer runs under NEXUS_TEST=1 and -NoPath, so
