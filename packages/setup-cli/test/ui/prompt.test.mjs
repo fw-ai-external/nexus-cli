@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { promptCheckbox, promptSearch, promptSelect, splitKeys, createKeyParser } from "../../lib/ui/prompt.mjs";
+import { promptYesNo } from "../../lib/auth/login/prompts.mjs";
 
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
@@ -16,7 +17,7 @@ class FakeInput extends EventEmitter {
   setEncoding() { return this; }
 }
 
-class FakeOutput {
+class FakeOutput extends EventEmitter {
   isTTY = true;
   columns = 100;
   chunks = [];
@@ -209,5 +210,30 @@ describe("promptSearch", () => {
       ["z", ENTER, ESC],
     );
     assert.equal(value, null);
+  });
+});
+
+describe("promptYesNo SIGINT", () => {
+  it("writes ^C and exits with code 130 when Ctrl-C interrupts the prompt", async () => {
+    const input = new FakeInput();
+    const output = new FakeOutput();
+    const realExit = process.exit;
+    const EXITED = Symbol("exit");
+    let exitCode = null;
+    process.exit = (code) => { exitCode = code; throw EXITED; };
+    try {
+      promptYesNo("Proceed?", { stdin: input, stdout: output }).catch(() => {});
+      // Feed Ctrl-C on a later turn so readline's data listener is attached.
+      setImmediate(() => {
+        try { input.emit("data", "\x03"); } catch (err) { if (err !== EXITED) throw err; }
+      });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(exitCode, 130);
+      assert.ok(output.text().includes("^C\n"));
+      assert.match(output.text(), /Proceed\? \[Y\/n\]: /);
+    } finally {
+      process.exit = realExit;
+    }
   });
 });
