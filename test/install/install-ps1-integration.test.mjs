@@ -111,6 +111,8 @@ function makeSandbox(tag) {
   setVar("TEMP", dirs.tmp);
   // Keep the CLI on its in-memory Path store: never the real user registry.
   setVar("NEXUS_TEST", "1");
+  // Child processes must not run the postinstall finalize step.
+  setVar("NEXUS_SKIP_POSTINSTALL_FINALIZE", "1");
   return { ...dirs, env };
 }
 
