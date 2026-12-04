@@ -1418,6 +1418,12 @@ test("shimNotReadyMessage names the cause: port conflict, crash output, or a sil
   assert.match(shimNotReadyMessage({ port: 8799, newErrors: "", platform: "linux" }), /systemctl --user status /);
 });
 
+test("shimNotReadyMessage prints the Windows status command on win32", () => {
+  const win = shimNotReadyMessage({ port: 8799, newErrors: "", platform: "win32" });
+  assert.match(win, /nexus claude-desktop status/);
+  assert.doesNotMatch(win, /launchctl|systemctl/);
+});
+
 test("shim identity: an impostor answering on the port is never taken for the shim", async () => {
   const { home, cleanup } = await tempHome();
   const dataDir = path.join(home, ".nexus", "claude-desktop");
