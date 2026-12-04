@@ -17,7 +17,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { shellQuote } from "../../cli/path.mjs";
+import { quoteCommandForPlatform } from "../../cli/path.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 import { stableNodeExec } from "../../system/node-exec.mjs";
 import { keyExpiresSoon, readMintedKeyState } from "../../keys/mint-api-key.mjs";
@@ -83,9 +83,14 @@ const STATUSLINE_MARKER = "bin/claude-statusline.mjs";
  * `process.execPath` rather than a bare `node`: Claude Code spawns the status
  * line through a shell whose PATH may not include the Node that runs the CLI
  * (same reason apiKeyHelper embeds it — see fireconnectExportCommand).
+ *
+ * quoteCommandForPlatform quotes each value for the host shell: cmd on win32
+ * (values are always double-quoted), POSIX shell elsewhere. It throws on a
+ * value that cannot be quoted safely (e.g. one containing "%"), so a bad
+ * command aborts before any settings file is written.
  */
 export function claudeStatusLineCommand() {
-  return `${shellQuote(stableNodeExec(process.execPath))} ${shellQuote(statusLineScript())}`;
+  return quoteCommandForPlatform([stableNodeExec(process.execPath), statusLineScript()]);
 }
 
 /**
