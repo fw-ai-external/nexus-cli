@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -119,6 +119,103 @@ export async function readUserPath() {
   }
   const stdout = runPowerShell(READ_USER_PATH_SCRIPT);
   return stdout.replace(/\r?\n$/, "");
+}
+
+const READ_REGISTRY_PATH_SCRIPT = [
+  "$ErrorActionPreference='Stop';",
+  "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);",
+  "$keys=@(",
+  "  [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$false),",
+  "  [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',$false)",
+  ");",
+  "foreach ($key in $keys) {",
+  "  if ($null -eq $key) { continue }",
+  "  try {",
+  // No RegistryValueOptions: a %USERPROFILE% entry is worthless as a search
+  // directory unless the value is expanded, and only REG_EXPAND_SZ is.
+  "    $v=$key.GetValue('Path',$null);",
+  "    if ($null -ne $v) { [string]$v }",
+  "  } catch { }",
+  "  finally { try { $key.Close() } catch { } }",
+  "}",
+].join(" ");
+
+/**
+ * Run a PowerShell snippet in a child and resolve its stdout. Rejects on a
+ * spawn error, a non-zero exit, or a timeout, so a caller that must not fail
+ * has to catch.
+ * @param {string} script
+ * @param {number} timeoutMs
+ * @returns {Promise<string>}
+ */
+function runPowerShellAsync(script, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn("powershell.exe", [...POWERSHELL_ARGS, script], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* already gone */ }
+      finish(new Error(`powershell.exe timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        finish(new Error(`powershell.exe exited with status ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+        return;
+      }
+      finish(null, stdout);
+    });
+  });
+}
+
+/**
+ * The user and machine `Path` registry values, user entries first, merged
+ * without duplicates and joined with ";". Never throws: a missing value, a
+ * denied read, or a timeout resolves to "", so the caller keeps whatever
+ * fallback directories it already had.
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<string>}
+ */
+export async function readRegistryPathAsync({ timeoutMs = 1000 } = {}) {
+  if (usesMemoryPathStore()) {
+    return "";
+  }
+  try {
+    const stdout = await runPowerShellAsync(READ_REGISTRY_PATH_SCRIPT, timeoutMs);
+    const seen = new Set();
+    const dirs = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      for (const part of line.split(";")) {
+        const dir = part.trim();
+        const key = dir.toLowerCase();
+        if (!dir || seen.has(key)) continue;
+        seen.add(key);
+        dirs.push(dir);
+      }
+    }
+    return dirs.join(";");
+  } catch {
+    return "";
+  }
 }
 
 /**
