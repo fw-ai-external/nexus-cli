@@ -37,7 +37,7 @@ import { copyPrivateTree, ensurePrivateParent, restoreTreeModes, writePrivateFil
 import { printBody, printNote } from "../../cli/messages.mjs";
 import { claudeDesktopDataDir } from "./core.mjs";
 import {
-  SHIM_AGENT_LABEL, SUPPORTED_PLATFORMS, buildShimServiceFile, launchAgentPlistPath,
+  assertDesktopPlatformSupported, SHIM_AGENT_LABEL, buildShimServiceFile, launchAgentPlistPath,
   retireLegacyShimAgent, shimServiceFilePath, shimTrustOptions, startShimService, stopShimService,
 } from "./platform.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
@@ -1238,9 +1238,7 @@ async function enableProfileLaneSteps(home, {
   log = (line) => console.log(line),
   progress = { shimRestarted: false },
 } = {}) {
-  if (!SUPPORTED_PLATFORMS.includes(process.platform)) {
-    throw new Error("Claude Desktop support requires macOS or Linux.");
-  }
+  assertDesktopPlatformSupported();
   const key = await resolveFireworksKeyWithSource({ home });
   if (!key.key) {
     throw keyStoreUnreadableError()
