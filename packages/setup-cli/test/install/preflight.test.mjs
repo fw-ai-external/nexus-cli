@@ -690,9 +690,20 @@ describe("install.sh download", { skip: GIT_BASH_SKIP }, () => {
       const npmLog = path.join(root, "npm-calls.log");
       const npm = path.join(stubBin, "npm");
       await mkdir(stubBin);
-      // Git Bash's $PWD reads `/tmp/...`; `pwd -W` gives the Windows path node sees.
+      // Git Bash's $PWD reads `/tmp/...`; `pwd -W` gives the Windows path node
+      // sees. Resolve it with fs.realpathSync.native inside the stub, so an 8.3
+      // short path (C:\Users\RWBASK~1\...) is logged as the same long path the
+      // test expects, and only when it names the very same file.
       const pwd = IS_WINDOWS ? "$(pwd -W)" : "$PWD";
-      await writeFile(npm, `#!/usr/bin/env bash\nprintf '%s\\n' "${pwd}" >> '${npmLog}'\n`);
+      await writeFile(
+        npm,
+        `#!/usr/bin/env bash\n`
+        + `out="${pwd}"\n`
+        + `if command -v node >/dev/null 2>&1; then\n`
+        + `  resolved="$(node -e 'process.stdout.write(require("fs").realpathSync.native(process.argv[1]))' "${pwd}")" && out="\${resolved}"\n`
+        + `fi\n`
+        + `printf '%s\\n' "\${out}" >> '${npmLog}'\n`,
+      );
       await chmod(npm, 0o755);
 
       const result = await runDownload(
