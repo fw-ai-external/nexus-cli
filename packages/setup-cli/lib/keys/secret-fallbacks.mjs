@@ -27,7 +27,7 @@ export function warnStaleSecretCopy() {
  * @property {(home?: string) => Promise<void>} deleteSecretFromSecureBackend
  * @property {(resolvedHome: string, account: string, value: string) => void} primeSecureReadCache
  * @property {() => void} clearLastReadError
- * @property {string} secretService
+ * @property {(resolvedHome: string) => string} secretServiceFor
  * @property {string} secretAccount
  */
 
@@ -52,7 +52,7 @@ export function createSecretFallbackHandlers(deps) {
 
     try {
       await deps.withHomeScopedEnv(resolvedHome, async () => {
-        await storeBuiltinFileSecretVerified(deps.secretService, account, trimmed);
+        await storeBuiltinFileSecretVerified(deps.secretServiceFor(resolvedHome), account, trimmed);
       });
     } catch (error) {
       // The store exists under another master key: stop rather than try plaintext.
