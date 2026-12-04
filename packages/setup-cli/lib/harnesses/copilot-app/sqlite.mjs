@@ -3,7 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { spawnSyncCommand } from "../../system/win-command.mjs";
-import { loadNodeSqlite, sqlText } from "../../io/sqlite.mjs";
+import { openWithBusyTimeout, sqlText, withWriteRetry } from "../../io/sqlite.mjs";
 import { ensureIdeStopped, isIdeRunning, quitInstruction } from "../../io/ide-running.mjs";
 import { activeAccountResidency, fireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
@@ -43,9 +43,26 @@ function isMissingTableError(error) {
 }
 
 /**
+ * Open the app's data.db for writing: `?mode=rw` refuses to create a database
+ * the app has never made, which is the safe behavior. Current Node builds
+ * interpret file: URIs; a build that does not fails the URI open, so fall
+ * back to the plain path. A SQLITE_READONLY from either open is a real
+ * condition (read-only file or store) and propagates to the caller.
+ * @param {string} dbPath
+ */
+async function openCopilotDatabase(dbPath) {
+  const databaseUri = `${pathToFileURL(path.resolve(dbPath)).href}?mode=rw`;
+  try {
+    return await openWithBusyTimeout(databaseUri);
+  } catch {
+    return await openWithBusyTimeout(dbPath);
+  }
+}
+
+/**
  * Execute a batch of SQL statements (no results) as one atomic unit.
- * node:sqlite: explicit BEGIN/COMMIT. sqlite3 CLI: whole stdin input is one
- * implicit transaction. Both fail the whole batch on any error.
+ * node:sqlite: explicit BEGIN IMMEDIATE/COMMIT. sqlite3 CLI: whole stdin
+ * input is one explicit transaction. Both fail the whole batch on any error.
  * @param {string} dbPath
  * @param {string[]} statements
  */
@@ -55,12 +72,15 @@ export async function execCopilotSql(dbPath, statements) {
   }
   await requireCopilotDatabase(dbPath);
   const databaseUri = `${pathToFileURL(path.resolve(dbPath)).href}?mode=rw`;
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openCopilotDatabase(dbPath);
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(databaseUri);
-      db.exec("BEGIN");
+      // BEGIN IMMEDIATE takes the write lock up front, so a conflicting
+      // writer is resolved (or retried) before any statement runs.
+      db.exec("BEGIN IMMEDIATE");
       try {
         for (const statement of statements) {
           db.exec(statement);
@@ -71,15 +91,18 @@ export async function execCopilotSql(dbPath, statements) {
         throw err;
       }
     } finally {
-      db?.close();
+      db.close();
     }
+    return true;
+  }, { application: "GitHub Copilot" });
+  if (viaNodeSqlite) {
     return;
   }
   // sqlite3 auto-commits each statement by default, so an explicit
   // BEGIN/COMMIT is what makes the batch atomic — a mid-batch failure rolls
   // the whole set back, matching the node:sqlite path above.
   const result = spawnSyncCommand("sqlite3", ["-bail", databaseUri], {
-    input: `BEGIN;\n${statements.join("\n")}\nCOMMIT;`,
+    input: `.timeout 5000\nBEGIN IMMEDIATE;\n${statements.join("\n")}\nCOMMIT;`,
     encoding: "utf8",
   });
   if (result.error) {
@@ -101,23 +124,28 @@ export async function queryCopilotSql(dbPath, sql) {
   if (!dbPath || !existsSync(dbPath)) {
     return [];
   }
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  // Reads retry at most once; busy_timeout (5 s) absorbs the common case.
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openWithBusyTimeout(dbPath, { readOnly: true });
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
       const rows = db.prepare(sql).all();
       return rows.map((row) => Object.values(row).map((v) => (v == null ? "" : String(v))));
-    } catch (error) {
-      if (isMissingTableError(error)) {
-        return [];
-      }
-      throw error;
     } finally {
-      db?.close();
+      db.close();
     }
+  }, { application: "GitHub Copilot", retries: 1 }).catch((error) => {
+    if (isMissingTableError(error)) {
+      return [];
+    }
+    throw error;
+  });
+  if (viaNodeSqlite !== false) {
+    return viaNodeSqlite;
   }
-  const result = spawnSyncCommand("sqlite3", ["-readonly", dbPath, sql], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSyncCommand("sqlite3", ["-readonly", dbPath, ".timeout 5000", sql], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (result.error) {
     throw result.error;
   }
