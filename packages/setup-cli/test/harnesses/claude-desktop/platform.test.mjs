@@ -6,7 +6,6 @@ import path from "node:path";
 import process from "node:process";
 
 import {
-  EXPERIMENTAL_PLATFORM_ENV,
   SHIM_AGENT_LABEL,
   SHIM_RESTART_COUNT,
   SHIM_RESTART_INTERVAL,
@@ -201,7 +200,7 @@ test("shim service file lives in LaunchAgents on macOS and systemd/user on Linux
   const xdg = { XDG_CONFIG_HOME: "/xdg/cfg" };
   assert.equal(slashes(shimServiceFilePath("/home/u", { platform: "linux", env: xdg, realHome: "/home/u" })), `/xdg/cfg/systemd/user/${SHIM_AGENT_LABEL}.service`);
   assert.equal(slashes(shimServiceFilePath("/tmp/box", { platform: "linux", env: xdg, realHome: "/home/u" })), `/tmp/box/.config/systemd/user/${SHIM_AGENT_LABEL}.service`);
-  assert.deepEqual(SUPPORTED_PLATFORMS, ["darwin", "linux"]);
+  assert.deepEqual(SUPPORTED_PLATFORMS, ["darwin", "linux", "win32"]);
 });
 
 test("systemd unit is deterministic, quoted, restarts always, and carries no credentials", () => {
@@ -406,8 +405,8 @@ test("desktop data dirs use %LOCALAPPDATA% on win32 and keep the macOS/Linux lay
   assert.equal(slashes(thirdPartyDir(home, { platform: "darwin" })), `${slashes(home)}/Library/Application Support/Claude-3p`);
   assert.equal(slashes(firstPartyDir(home, { platform: "linux", env: {} })), `${slashes(home)}/.config/Claude`);
   assert.equal(slashes(thirdPartyDir(home, { platform: "linux", env: {} })), `${slashes(home)}/.config/Claude-3p`);
-  // win32 stays out of the supported-platform list.
-  assert.ok(!SUPPORTED_PLATFORMS.includes("win32"));
+  // win32 is in the supported-platform list.
+  assert.ok(SUPPORTED_PLATFORMS.includes("win32"));
 });
 
 test("firstPartyDir scans only <LOCALAPPDATA>\\Claude-Data and ignores non-claude_ entries", () => {
@@ -727,22 +726,18 @@ test("win32 task helpers stay gated under NEXUS_TEST=1", async () => {
   await assert.rejects(startScheduledTask({ run, allowSystemChanges: true }), /NEXUS_TEST=1/);
 });
 
-test("the platform gate rejects win32 and admits it only under the experimental env", () => {
-  assert.throws(() => assertDesktopPlatformSupported({ platform: "win32", env: {} }), { message: "Claude Desktop support requires macOS or Linux." });
-  assert.throws(() => assertDesktopPlatformSupported({ platform: "win32", env: { [EXPERIMENTAL_PLATFORM_ENV]: "0" } }), { message: "Claude Desktop support requires macOS or Linux." });
-  assert.throws(() => assertDesktopPlatformSupported({ platform: "win32", env: { [EXPERIMENTAL_PLATFORM_ENV]: "" } }), { message: "Claude Desktop support requires macOS or Linux." });
-  // The override is temporary and does not widen SUPPORTED_PLATFORMS.
-  assert.equal(assertDesktopPlatformSupported({ platform: "win32", env: { [EXPERIMENTAL_PLATFORM_ENV]: "1" } }), undefined);
-  assert.equal(isDesktopPlatformSupported({ platform: "win32", env: { [EXPERIMENTAL_PLATFORM_ENV]: "1" } }), true);
+test("the platform gate admits win32", () => {
+  assert.equal(assertDesktopPlatformSupported({ platform: "win32" }), undefined);
+  assert.equal(isDesktopPlatformSupported({ platform: "win32" }), true);
 });
 
-test("darwin and linux keep passing the platform gate without the override", () => {
-  assert.equal(isDesktopPlatformSupported({ platform: "darwin", env: {} }), true);
-  assert.equal(isDesktopPlatformSupported({ platform: "linux", env: {} }), true);
-  assert.equal(assertDesktopPlatformSupported({ platform: "darwin", env: {} }), undefined);
-  assert.equal(assertDesktopPlatformSupported({ platform: "linux", env: {} }), undefined);
-  assert.throws(() => assertDesktopPlatformSupported({ platform: "freebsd", env: {} }), { message: "Claude Desktop support requires macOS or Linux." });
-  assert.deepEqual(SUPPORTED_PLATFORMS, ["darwin", "linux"]);
+test("darwin, linux, and win32 pass the platform gate", () => {
+  assert.equal(isDesktopPlatformSupported({ platform: "darwin" }), true);
+  assert.equal(isDesktopPlatformSupported({ platform: "linux" }), true);
+  assert.equal(assertDesktopPlatformSupported({ platform: "darwin" }), undefined);
+  assert.equal(assertDesktopPlatformSupported({ platform: "linux" }), undefined);
+  assert.throws(() => assertDesktopPlatformSupported({ platform: "freebsd" }), { message: "Claude Desktop support requires macOS, Linux, or Windows." });
+  assert.deepEqual(SUPPORTED_PLATFORMS, ["darwin", "linux", "win32"]);
 });
 
 test("win32 handlers default the Startup folder and the task definition path", () => {

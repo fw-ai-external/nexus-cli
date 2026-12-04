@@ -746,16 +746,16 @@ describe("harness lane status (M10)", () => {
     });
   });
 
-  it("keeps the Claude Desktop row not supported on Windows", async () => {
+  it("reports the Claude Desktop row as supported on Windows", async () => {
     if (!IS_WINDOWS) return; // Windows-only case: skips cleanly elsewhere.
     await withTempHome("lane-desktop-win32-", async (home) => {
       const rows = await harnessRows({ home }, home);
-      assert.equal(rows.find((row) => row.id === "claude-desktop").supported, false);
+      assert.equal(rows.find((row) => row.id === "claude-desktop").supported, true);
       const { env } = await laneBinEnv(home);
       const result = await runCli(["status"], { home, env });
       assert.match(
         result.stdout,
-        /claude-desktop\s+Claude Desktop \(Limited\)\s+off\s+not supported on Windows/,
+        /claude-desktop\s+Claude Desktop \(Limited\)\s+off\s+not detected/,
       );
     });
   });

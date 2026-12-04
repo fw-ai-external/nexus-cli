@@ -29,33 +29,25 @@ export const SHIM_RESTART_COUNT = 3;
 export const SHIM_RESTART_INTERVAL = "PT1M";
 
 /** Platforms the shim service can be installed on. */
-export const SUPPORTED_PLATFORMS = ["darwin", "linux"];
+export const SUPPORTED_PLATFORMS = ["darwin", "linux", "win32"];
 
 /**
- * Temporary probe override: admits win32 without widening SUPPORTED_PLATFORMS.
- */
-export const EXPERIMENTAL_PLATFORM_ENV = "NEXUS_CLAUDE_DESKTOP_EXPERIMENTAL";
-
-/**
- * Returns true when the platform is supported, either directly or via the
- * experimental env override for win32.
- * @param {{ platform?: string, env?: Record<string, string | undefined> }} [opts]
+ * Returns true when the platform is supported by the Claude Desktop lane.
+ * @param {{ platform?: string }} [opts]
  * @returns {boolean}
  */
-export function isDesktopPlatformSupported({ platform = process.platform, env = process.env } = {}) {
-  if (SUPPORTED_PLATFORMS.includes(platform)) return true;
-  if (platform === "win32" && env[EXPERIMENTAL_PLATFORM_ENV] === "1") return true;
-  return false;
+export function isDesktopPlatformSupported({ platform = process.platform } = {}) {
+  return SUPPORTED_PLATFORMS.includes(platform);
 }
 
 /**
  * Throws when the platform is not supported.
- * @param {{ platform?: string, env?: Record<string, string | undefined> }} [opts]
+ * @param {{ platform?: string }} [opts]
  * @returns {void}
  */
-export function assertDesktopPlatformSupported({ platform = process.platform, env = process.env } = {}) {
-  if (!isDesktopPlatformSupported({ platform, env })) {
-    throw new Error("Claude Desktop support requires macOS or Linux.");
+export function assertDesktopPlatformSupported({ platform = process.platform } = {}) {
+  if (!isDesktopPlatformSupported({ platform })) {
+    throw new Error("Claude Desktop support requires macOS, Linux, or Windows.");
   }
 }
 

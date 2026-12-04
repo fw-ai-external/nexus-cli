@@ -170,8 +170,8 @@ describe("structured harness status output", () => {
 });
 
 describe("claude-desktop platform gate", () => {
-  it("keeps win32 out of the supported platforms (gate closed)", () => {
-    assert.ok(!SUPPORTED_PLATFORMS.includes("win32"), "win32 must stay unsupported");
+  it("admits win32 to the supported platforms (gate open)", () => {
+    assert.ok(SUPPORTED_PLATFORMS.includes("win32"), "win32 must be supported");
     assert.ok(SUPPORTED_PLATFORMS.includes("darwin"));
     assert.ok(SUPPORTED_PLATFORMS.includes("linux"));
   });
