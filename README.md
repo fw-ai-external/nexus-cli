@@ -4,7 +4,7 @@
 
 > **One key. Ten harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Cursor, VS Code, GitHub Copilot (app and CLI), and DeepSeek Harness.
 
-Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd/systemd user unit) and is covered under [Claude Desktop](#claude-desktop).
+Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd agent on macOS, a systemd user unit on Linux, or a Windows Task Scheduler task that falls back to the Startup folder) and is covered under [Claude Desktop](#claude-desktop).
 
 - **`nexus <harness>`** routes it through Fireworks and registers Fireworks models in its picker.
 - **`nexus <harness> off`** puts your original settings back **exactly as they were**, byte for byte.

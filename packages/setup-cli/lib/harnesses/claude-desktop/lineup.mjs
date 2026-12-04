@@ -29,7 +29,7 @@ import { autoCatalogEntryId } from "../../fireworks/models.mjs";
  * home: `--home <dir>` redirects everything under that dir (tests, sandboxes),
  * and an inherited value would escape it.
  * Platforms absent from this list keep the macOS layout; `on` refuses them
- * before any write (`SUPPORTED_PLATFORMS` still excludes win32 until M10.R18).
+ * before any write (`SUPPORTED_PLATFORMS` lists darwin, linux, and win32).
  * @param {string} home
  * @param {string} name
  * @param {{ platform?: string, env?: Record<string, string | undefined>, realHome?: string,

@@ -313,12 +313,23 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
       ],
       extensions(/^anthropic\.claude-code-/i),
     ),
-    // Desktop's harness runs on macOS and Linux only (`on` refuses Windows).
+    // Windows has no Claude Desktop command, and detection never scans the
+    // WindowsApps store root. The MSIX build leaves one `claude_*`
+    // package-family directory under %LOCALAPPDATA%\Claude-Data, and the
+    // classic installer writes %LOCALAPPDATA%\AnthropicClaude. Either one is
+    // the app.
     [HARNESS.CLAUDE_DESKTOP]: darwin
       ? spec("Claude.app", [], [...apps("Claude"), path.join(home, "Library", "Logs", "Claude")])
       : linux
         ? spec("the `claude-desktop` command", ["claude-desktop"], [path.join(desktopDataDir(home, "Claude", { platform, env }), "logs")])
-        : null,
+        : win
+          ? spec(
+            "Claude Desktop's user data under %LOCALAPPDATA%\\Claude-Data or %LOCALAPPDATA%\\AnthropicClaude",
+            [],
+            [path.join(localAppData, "AnthropicClaude")],
+            [{ dir: path.join(localAppData, "Claude-Data"), pattern: /^claude_/i }],
+          )
+          : null,
     // OpenCode keeps sessions under ~/.local/share/opencode on every platform.
     [HARNESS.OPENCODE]: spec(win
       ? "the `opencode` command, the OpenCode app, or OpenCode's session data"

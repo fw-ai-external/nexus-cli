@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   checkHarnessInstall,
@@ -20,8 +20,8 @@ import { itIfPosix, slashes, withTempHome } from "../helpers.mjs";
 const ALL = HARNESSES;
 
 // Harnesses whose absence is inconclusive: never refused when not detected.
-const UNKNOWN = { darwin: [], linux: [], win32: ["claude-desktop", "copilot-app"] };
-const NULL_SPECS = { darwin: [], linux: [], win32: ["claude-desktop"] };
+const UNKNOWN = { darwin: [], linux: [], win32: ["copilot-app"] };
+const NULL_SPECS = { darwin: [], linux: [], win32: [] };
 
 /**
  * Options that hide the host's own installs: PATH is one empty dir, the
@@ -231,14 +231,38 @@ describe("detectInstalledHarnesses", () => {
     });
   });
 
-  it("win32: Claude Desktop is never refused, nor shown as detected", async () => {
+  it("win32: Claude Desktop stays missing on a clean machine, so `on` is refused", async () => {
     await withTempHome("detect-win-desktop-", async (home) => {
       const { options } = sandbox(home, "win32");
       const found = detected(home, options);
       for (const id of ["claude-desktop"]) {
-        assert.ok(isHarnessInstalled(home, id, options), id);
         assert.ok(!found.has(id), id);
+        assert.equal(checkHarnessInstall(home, id, options).state, "missing", id);
+        assert.ok(!isHarnessInstalled(home, id, options), id);
       }
+    });
+  });
+
+  it("win32: finds Claude Desktop from MSIX user data or the classic installer folder", async () => {
+    await withTempHome("detect-win-desktop-dirs-", async (home) => {
+      const { localAppData, options } = sandbox(home, "win32");
+      const state = () => checkHarnessInstall(home, "claude-desktop", options).state;
+      assert.equal(state(), "missing");
+
+      // The MSIX build leaves one `claude_*` package-family directory under
+      // %LOCALAPPDATA%\Claude-Data. WindowsApps is never scanned.
+      await fakeDir(path.join(localAppData, "Claude-Data", "claude_pzs8sxrjxfjjc"));
+      assert.equal(state(), "installed");
+      assert.ok(detected(home, options).has("claude-desktop"));
+      // A non-`claude_` entry in the same folder is not a Claude install.
+      await rm(path.join(localAppData, "Claude-Data", "claude_pzs8sxrjxfjjc"), { recursive: true, force: true });
+      await fakeDir(path.join(localAppData, "Claude-Data", "Temp"));
+      assert.equal(state(), "missing");
+
+      // The classic installer writes %LOCALAPPDATA%\AnthropicClaude.
+      await rm(path.join(localAppData, "Claude-Data"), { recursive: true, force: true });
+      await fakeDir(path.join(localAppData, "AnthropicClaude"));
+      assert.equal(state(), "installed");
     });
   });
 
