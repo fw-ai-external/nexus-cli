@@ -7,6 +7,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { claudePathsFor } from "../harness/context.mjs";
+import { resolveHarnessCommand } from "../harness/spawn-command.mjs";
 import { mappingFromSettings, providerStatusFromEnv } from "../harnesses/claude/core.mjs";
 import { resolveFireworksApiKey } from "../keys/harness-api-key.mjs";
 import { readJsonIfExists } from "../io/json.mjs";
@@ -40,7 +41,7 @@ export async function assessDemoReadiness({ home = "", settingsPath = "", apiKey
   const settings = await readJsonIfExists(resolvedSettingsPath);
   const claudeOn = providerStatusFromEnv(settings?.env ?? {}) === "fireworks";
   const fwKey = await resolveFireworksApiKey({ apiKey, home: resolvedHome });
-  const claudeBinary = commandOnPath("claude");
+  const claudeBinary = Boolean(resolveHarnessCommand("claude", { home: resolvedHome }));
   return {
     ok: claudeOn && Boolean(fwKey) && claudeBinary,
     claudeOn,
@@ -48,10 +49,6 @@ export async function assessDemoReadiness({ home = "", settingsPath = "", apiKey
     claudeBinary,
     mapping: mappingFromSettings(settings ?? {}),
   };
-}
-
-function commandOnPath(name) {
-  return spawnSync("sh", ["-c", `command -v ${name}`], { stdio: "ignore" }).status === 0;
 }
 
 function statusMark(ok) {
