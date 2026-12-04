@@ -22,9 +22,12 @@ export function ensurePrivateParent(filePath, { create = true, root, platform = 
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Invalid private directory boundary");
   if (platform === "win32") {
     if (create) {
+      // Create the directory but leave its ACL alone. Stripping inheritance
+      // here would also empty the DACLs of the children that already exist,
+      // making them unreadable. M4.R9 requires the secret FILE to be
+      // owner-only; directory ACLs are not required (writePrivateFileAtomic
+      // and copyTreeEntry harden the files they create).
       mkdirSync(parent, { recursive: true, mode: 0o700 });
-      // Tighten the private directory itself; failures never throw here.
-      applyOwnerOnlyAcl(parent, { platform });
     }
     return;
   }
