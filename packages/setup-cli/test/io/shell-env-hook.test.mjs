@@ -14,7 +14,22 @@ import {
 } from "../../lib/io/shell-env-hook.mjs";
 import { seedKeychainConfig } from "../helpers.mjs";
 
+/**
+ * Remove a temp home. Some hosts deny deletion of protected secret files
+ * (EPERM/EBUSY); temp cleanup must not fail an otherwise passing test.
+ * @param {string} home
+ */
+async function cleanupHome(home) {
+  try {
+    await rm(home, { recursive: true, force: true });
+  } catch (error) {
+    if (error?.code !== "EPERM" && error?.code !== "EBUSY") throw error;
+  }
+}
+
 describe("shell-env-hook", () => {
+  const PLATFORM = "linux";
+
   it("keeps a symlinked rc and updates its existing target", { skip: process.platform === "win32" }, async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-shell-hook-link-"));
     process.env.HOME = home;
@@ -25,12 +40,12 @@ describe("shell-env-hook", () => {
       await writeFile(target, "export PATH=/usr/bin\n");
       await symlink(path.relative(home, target), path.join(home, ".zshrc"));
 
-      await installShellEnvHook(home);
+      await installShellEnvHook(home, PLATFORM);
 
       assert.equal((await lstat(path.join(home, ".zshrc")).then((info) => info.isSymbolicLink())), true);
       assert.match(await readFile(target, "utf8"), /# >>> nexus >>>/);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -43,12 +58,12 @@ describe("shell-env-hook", () => {
       await mkdir(path.dirname(target), { recursive: true });
       await symlink(path.relative(home, target), path.join(home, ".zshrc"));
 
-      await installShellEnvHook(home);
+      await installShellEnvHook(home, PLATFORM);
 
       assert.equal((await lstat(path.join(home, ".zshrc")).then((info) => info.isSymbolicLink())), true);
       assert.match(await readFile(target, "utf8"), /# >>> nexus >>>/);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -66,7 +81,7 @@ describe("shell-env-hook", () => {
       await symlink("dotfiles/zsh", path.join(home, ".config"), "dir");
       await symlink(".config/rc", path.join(home, ".zshrc"));
 
-      await installShellEnvHook(home);
+      await installShellEnvHook(home, PLATFORM);
 
       assert.match(await readFile(target, "utf8"), /# >>> nexus >>>/);
       await assert.rejects(lstat(path.join(home, "shared/zshrc")), { code: "ENOENT" });
@@ -74,7 +89,7 @@ describe("shell-env-hook", () => {
         assert.equal((await lstat(link)).isSymbolicLink(), true);
       }
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -83,8 +98,8 @@ describe("shell-env-hook", () => {
     process.env.HOME = home;
     process.env.SHELL = "/bin/zsh";
     try {
-      const firstPath = await installShellEnvHook(home);
-      const secondPath = await installShellEnvHook(home);
+      const firstPath = await installShellEnvHook(home, PLATFORM);
+      const secondPath = await installShellEnvHook(home, PLATFORM);
       assert.equal(firstPath, secondPath);
 
       const raw = await readFile(path.join(home, ".zshrc"), "utf8");
@@ -92,17 +107,17 @@ describe("shell-env-hook", () => {
       assert.match(raw, /export FIREWORKS_API_KEY="\$\(/);
       assert.equal((raw.match(/# >>> nexus >>>/g) ?? []).length, 1);
 
-      assert.equal(await removeShellEnvHook(home), true);
+      assert.equal(await removeShellEnvHook(home, PLATFORM), true);
       assert.doesNotMatch(await readFile(path.join(home, ".zshrc"), "utf8"), /nexus/);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
   it("stripShellHookBlock removes only the marked region", () => {
     const raw = [
       "export PATH=/usr/bin",
-      shellHookBlock("/tmp/home").trimEnd(),
+      shellHookBlock("/tmp/home", PLATFORM).trimEnd(),
       "alias ll='ls -la'",
     ].join("\n");
     const stripped = stripShellHookBlock(raw);
@@ -138,17 +153,17 @@ describe("shell-env-hook", () => {
         "# <<< fireconnect <<<",
         "",
       ].join("\n"));
-      await installShellEnvHook(home);
+      await installShellEnvHook(home, PLATFORM);
       const raw = await readFile(path.join(home, ".zshrc"), "utf8");
       assert.doesNotMatch(raw, /fireconnect >>>/);
       assert.equal((raw.match(/# >>> nexus >>>/g) ?? []).length, 1);
       assert.match(raw, /export PATH=\/usr\/bin/);
 
       await writeFile(path.join(home, ".zshrc"), "# >>> fireconnect >>>\nx\n# <<< fireconnect <<<\n");
-      assert.equal(await removeShellEnvHook(home), true);
+      assert.equal(await removeShellEnvHook(home, PLATFORM), true);
       assert.doesNotMatch(await readFile(path.join(home, ".zshrc"), "utf8"), /fireconnect/);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -178,9 +193,9 @@ describe("shell-env-hook", () => {
         harnesses: { claude: { enabled: true } },
       });
 
-      assert.equal(await reconcileShellEnvHook(home), null);
+      assert.equal(await reconcileShellEnvHook(home, PLATFORM), null);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -210,9 +225,9 @@ describe("shell-env-hook", () => {
         harnesses: { opencode: { enabled: true } },
       });
 
-      assert.equal(await reconcileShellEnvHook(home), null);
+      assert.equal(await reconcileShellEnvHook(home, PLATFORM), null);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -241,9 +256,9 @@ describe("shell-env-hook", () => {
         harnesses: { claude: { enabled: true } },
       });
 
-      assert.equal(await reconcileShellEnvHook(home), null);
+      assert.equal(await reconcileShellEnvHook(home, PLATFORM), null);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 
@@ -259,12 +274,12 @@ describe("shell-env-hook", () => {
           FILE_CONFIG_HARNESS_IDS.map((id) => [id, { enabled: false }]),
         ),
       });
-      await installShellEnvHook(home);
+      await installShellEnvHook(home, PLATFORM);
 
-      assert.equal(await reconcileShellEnvHook(home), null);
+      assert.equal(await reconcileShellEnvHook(home, PLATFORM), null);
       assert.doesNotMatch(await readFile(path.join(home, ".zshrc"), "utf8"), /fireconnect/);
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await cleanupHome(home);
     }
   });
 });

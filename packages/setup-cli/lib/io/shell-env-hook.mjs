@@ -23,8 +23,8 @@ function usesPosixShellEnv() {
  * True when hooks belong in the current-user PowerShell profile: Windows
  * without a POSIX shell signal.
  */
-function isPowerShellTarget() {
-  return process.platform === "win32" && !usesPosixShellEnv();
+function isPowerShellTarget(platform = process.platform) {
+  return platform === "win32" && !usesPosixShellEnv();
 }
 
 /**
@@ -74,28 +74,31 @@ const SHELL_HOOK_MARKERS = [
 
 /**
  * @param {string} [home]
+ * @param {string} [platform] defaults to the host platform
  */
-export function resolveShellConfigPath(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
-  if (!home) {
+export function resolveShellConfigPath(home, platform = process.platform) {
+  const dir = home ?? resolveHomeDirOrEmpty(process.env, platform);
+  if (!dir) {
     throw new Error("HOME is required to resolve shell config path");
   }
   if (process.env.ZSH_VERSION || (process.env.SHELL ?? "").includes("zsh")) {
-    return path.join(home, ".zshrc");
+    return path.join(dir, ".zshrc");
   }
   if (process.env.BASH_VERSION || (process.env.SHELL ?? "").includes("bash")) {
-    if (process.platform === "darwin") {
-      return path.join(home, ".bash_profile");
+    if (platform === "darwin") {
+      return path.join(dir, ".bash_profile");
     }
-    return path.join(home, ".bashrc");
+    return path.join(dir, ".bashrc");
   }
-  return path.join(home, ".zshrc");
+  return path.join(dir, ".zshrc");
 }
 
 /**
  * @param {string} home
+ * @param {string} [platform] defaults to the host platform
  */
-export function shellHookBlock(home) {
-  const exportCmd = keyExportCommand(home);
+export function shellHookBlock(home, platform = process.platform) {
+  const exportCmd = keyExportCommand(home, platform);
   // Capture the key from `nexus key export`. If the command fails or
   // returns nothing (e.g. node not on PATH in a non-interactive sandbox, or no
   // key stored), print a one-time hint to stderr — but only in interactive
@@ -169,10 +172,11 @@ function stripMarkedBlock(raw, beginMarker, endMarker) {
  * shell's: they call the removed `fireconnect` launcher. Reconcile then writes
  * a `nexus` block where one is still needed.
  * @param {string} home
+ * @param {string} [platform] defaults to the host platform
  * @returns {Promise<boolean>} true when any file changed
  */
-export async function removeLegacyShellHooks(home) {
-  if (isPowerShellTarget()) return false;
+export async function removeLegacyShellHooks(home, platform = process.platform) {
+  if (isPowerShellTarget(platform)) return false;
   let changed = false;
   for (const name of [".zshrc", ".bashrc", ".bash_profile"]) {
     const filePath = path.join(home, name);
@@ -193,9 +197,10 @@ export async function removeLegacyShellHooks(home) {
 
 /**
  * @param {string} home
+ * @param {string} [platform] defaults to the host platform
  */
-export async function readShellConfig(home) {
-  const filePath = resolveShellConfigPath(home);
+export async function readShellConfig(home, platform = process.platform) {
+  const filePath = resolveShellConfigPath(home, platform);
   try {
     return { filePath, raw: await readFile(filePath, "utf8") };
   } catch (error) {
@@ -208,13 +213,14 @@ export async function readShellConfig(home) {
 
 /**
  * @param {string} home
+ * @param {string} [platform] defaults to the host platform
  */
-export async function installShellEnvHook(home) {
-  if (isPowerShellTarget()) {
+export async function installShellEnvHook(home, platform = process.platform) {
+  if (isPowerShellTarget(platform)) {
     return (await installPowerShellHook(home)).profilePath;
   }
-  const { filePath, raw } = await readShellConfig(home);
-  const block = shellHookBlock(home);
+  const { filePath, raw } = await readShellConfig(home, platform);
+  const block = shellHookBlock(home, platform);
   const without = stripShellHookBlock(raw);
   const separator = without && !without.endsWith("\n") ? "\n" : "";
   const next = `${without}${separator}${without ? "\n" : ""}${block}`;
@@ -224,12 +230,13 @@ export async function installShellEnvHook(home) {
 
 /**
  * @param {string} home
+ * @param {string} [platform] defaults to the host platform
  */
-export async function removeShellEnvHook(home) {
-  if (isPowerShellTarget()) {
+export async function removeShellEnvHook(home, platform = process.platform) {
+  if (isPowerShellTarget(platform)) {
     return removePowerShellHook(home);
   }
-  const { filePath, raw } = await readShellConfig(home);
+  const { filePath, raw } = await readShellConfig(home, platform);
   if (!SHELL_HOOK_MARKERS.some(([begin]) => raw.includes(begin))) {
     return false;
   }
@@ -245,8 +252,9 @@ export async function removeShellEnvHook(home) {
 /**
  * Reconcile the singleton shell block from all managed consumers.
  * @param {string} home
+ * @param {string} [platform] defaults to the host platform
  */
-export async function reconcileShellEnvHook(home) {
+export async function reconcileShellEnvHook(home, platform = process.platform) {
   const config = await readGlobalConfig(home);
   // Harness configs bake literals, provider keys included; only a legacy
   // env-ref harness config still needs FIREWORKS_API_KEY in the shell.
@@ -256,8 +264,8 @@ export async function reconcileShellEnvHook(home) {
     shouldInstallShellEnvHook(config.apiKey),
   );
   if (!includeFireworks) {
-    await removeShellEnvHook(home);
+    await removeShellEnvHook(home, platform);
     return null;
   }
-  return installShellEnvHook(home);
+  return installShellEnvHook(home, platform);
 }
