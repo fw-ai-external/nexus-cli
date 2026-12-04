@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 
 import {
   keyExportCommand,
+  quoteCommandForPlatform,
   resolveCliPath,
   shellQuote,
 } from "../../lib/cli/path.mjs";
@@ -97,9 +98,13 @@ describe("cli-path", () => {
             await mkdir(path.dirname(stable), { recursive: true });
             await writeFile(stable, "");
           }
-          const expected = `${shellQuote(available ? stable : cellar)} `;
+          // keyExportCommand is pinned to darwin, so shellQuote is the right
+          // expectation there. The status-line command quotes for the host
+          // shell, so build its prefix with quoteCommandForPlatform.
+          const node = available ? stable : cellar;
+          const expected = `${shellQuote(node)} `;
           assert.ok(keyExportCommand(home, "darwin").startsWith(expected));
-          assert.ok(claudeStatusLineCommand().startsWith(expected));
+          assert.ok(claudeStatusLineCommand().startsWith(`${quoteCommandForPlatform([node])} `));
         }
       } finally { process.execPath = previous; undo(); }
     });
