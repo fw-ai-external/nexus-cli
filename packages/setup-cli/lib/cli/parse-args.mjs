@@ -1,4 +1,5 @@
 import process from "node:process";
+import { resolveHomeDir, resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { warnInsecureUrlOverride } from "../system/url-override-warning.mjs";
 import { FIREWORKS_BASE_URL } from "../fireworks/model-id.mjs";
 import { AZURE_ON_HARNESS_SET, HARNESSES, HARNESS_ALIASES, AMBIGUOUS_COPILOT_MESSAGE, resolveHarnessAlias } from "../harness/id.mjs";
@@ -86,7 +87,8 @@ function withContextualHelp(message, positionals = []) {
  */
 export function createBaseContext() {
   return {
-    home: process.env.HOME ?? "",
+    home: resolveHomeDirOrEmpty(process.env, process.platform),
+    homeFromFlag: false,
     settingsPath: "",
     configPath: "",
     dataDir: "",
@@ -241,7 +243,10 @@ export function applyGlobalFlag(ctx, arg, next) {
       return false;
     case "--providers": ctx.providers = requireValue(arg, next); ctx.providersFromFlag = true; return true;
     case "--reset": ctx.autoReset = true; return false;
-    case "--home": ctx.home = requireValue(arg, next); return true;
+    case "--home":
+      ctx.home = resolveHomeDir(process.env, { home: requireValue(arg, next) }, process.platform);
+      ctx.homeFromFlag = true;
+      return true;
     case "--data-dir": ctx.dataDir = requireValue(arg, next); return true;
     case "--api-key": ctx.apiKey = requireValue(arg, next); ctx.apiKeyFromFlag = true; return true;
     case "--base-url":

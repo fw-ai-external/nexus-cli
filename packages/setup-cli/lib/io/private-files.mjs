@@ -11,13 +11,15 @@ export async function writePrivateFileAtomic(filePath, data, { root, ...options 
 
 export function ensurePrivateParent(filePath, { create = true, root, platform = process.platform, uid = process.getuid?.() } = {}) {
   const parent = path.dirname(path.resolve(filePath));
+  const boundary = root ? path.resolve(root) : parent;
+  const relative = path.relative(boundary, parent);
+  // The boundary check runs before the win32 shortcut so an explicit root
+  // protects Windows callers too (M2.R19 / M2.A14).
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Invalid private directory boundary");
   if (platform === "win32") {
     if (create) mkdirSync(parent, { recursive: true, mode: 0o700 });
     return;
   }
-  const boundary = root ? path.resolve(root) : parent;
-  const relative = path.relative(boundary, parent);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Invalid private directory boundary");
   if (create) mkdirSync(path.dirname(boundary), { recursive: true, mode: 0o700 });
   const dirs = [boundary];
   for (const part of path.relative(boundary, parent).split(path.sep).filter(Boolean)) {

@@ -7,7 +7,7 @@ import { MISSING_FIREWORKS_API_KEY_MESSAGE } from "../../keys/key-type.mjs";
 export async function runGlobalModelListCommand(ctx) {
   const keyArgs = {
     apiKey: ctx.apiKey,
-    home: ctx.home || process.env.HOME || "",
+    home: ctx.home || "",
   };
   if (!await fireworksKeyPresent(keyArgs)) {
     throw new Error(MISSING_FIREWORKS_API_KEY_MESSAGE);

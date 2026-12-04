@@ -675,3 +675,23 @@ describe("migrateLegacyDataDir after a crash", () => {
     });
   });
 });
+
+describe("migrateLegacyDataDir junction casing", () => {
+  // M2.A13: a junction can store its target with different drive/directory
+  // casing than the lookup path. It must still count as the target, or every
+  // run sets the data aside again.
+  it("recognizes a differently-cased junction without moving again (M2.A13)", { skip: !IS_WINDOWS }, async () => {
+    await withTempHome("data-dir-case-", async (home) => {
+      await mkdir(path.join(home, ".nexus"));
+      await writeFile(path.join(home, ".nexus/config.json"), NEXUS_CONFIG);
+      const target = path.join(home, ".nexus");
+      const variant = target === target.toUpperCase() ? target.toLowerCase() : target.toUpperCase();
+      await symlink(variant, path.join(home, ".fireconnect"), "junction");
+
+      assert.equal(migrateLegacyDataDir(home), "none");
+      assert.deepEqual(setAsideDirs(home), []);
+      assert.equal((await lstat(path.join(home, ".fireconnect"))).isSymbolicLink(), true);
+      assert.equal(migrateLegacyDataDir(home), "none");
+    });
+  });
+});

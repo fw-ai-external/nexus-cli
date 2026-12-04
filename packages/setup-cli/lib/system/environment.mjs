@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
+import { resolveHomeDirOrEmpty } from "./home-dir.mjs";
 import { readLocalVersion } from "./version.mjs";
 import { shouldPreferFileBackendOnLinux, remoteSecretStorageDetail } from "../config/secret-storage-policy.mjs";
 
@@ -21,7 +22,7 @@ export const ENVIRONMENT_SCHEMA_VERSION = 1;
  * @returns {string}
  */
 function resolveHome(home = "") {
-  return home || process.env.HOME || os.homedir() || "";
+  return home || resolveHomeDirOrEmpty(process.env, process.platform);
 }
 
 /**

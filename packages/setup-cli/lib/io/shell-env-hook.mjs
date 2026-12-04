@@ -3,6 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import { keyExportCommand } from "../cli/path.mjs";
 import { readGlobalConfig } from "../config/global-config.mjs";
+import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { shouldInstallShellEnvHook } from "../keys/api-key.mjs";
 import { needsFireworksShellExport } from "./shell-fireworks-consumers.mjs";
 import { writeFileAtomic } from "./atomic-write.mjs";
@@ -55,7 +56,7 @@ const SHELL_HOOK_MARKERS = [
 /**
  * @param {string} [home]
  */
-export function resolveShellConfigPath(home = process.env.HOME ?? "") {
+export function resolveShellConfigPath(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   if (!home) {
     throw new Error("HOME is required to resolve shell config path");
   }

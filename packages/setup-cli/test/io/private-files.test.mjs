@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import fs, { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -124,6 +124,19 @@ test("Windows parent checks leave POSIX ownership and modes alone", async () => 
   await chmod(directory, 0o777);
   ensurePrivateParent(path.join(directory, "secret"), { platform: "win32", uid: -1 });
   if (process.platform !== "win32") assert.equal((await lstat(directory)).mode & 0o777, 0o777);
+});
+
+// M2.R19 / M2.A14: the root boundary runs before the win32 shortcut, so a
+// Windows call cannot create outside an explicit root.
+test("win32 root boundary is enforced before any directory is created", { skip: process.platform !== "win32" }, async () => {
+  const root = path.join(home, "root");
+  await mkdir(root);
+  const outside = path.join(home, "outside", "nested", "secret");
+  assert.throws(
+    () => ensurePrivateParent(outside, { root, platform: "win32" }),
+    /Invalid private directory boundary/,
+  );
+  assert.equal(existsSync(path.join(home, "outside")), false);
 });
 
 test("private tree backups preserve content including empty files and never overwrite", posix, async () => {
