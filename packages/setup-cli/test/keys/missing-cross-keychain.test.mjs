@@ -237,3 +237,57 @@ describe("dep-less checkout configure", () => {
     );
   });
 });
+
+describe("status with cross-keychain absent and file storage forced", () => {
+  let home;
+  let setupDir;
+  let savedHome;
+
+  beforeEach(async () => {
+    savedHome = process.env.HOME;
+    home = await mkdtemp(path.join(os.tmpdir(), "fc-status-fallback-"));
+    process.env.HOME = home;
+    resetSecretStoreForTests();
+
+    // Copy the checkout WITH node_modules (a few MB) and break only
+    // cross-keychain's ESM entry point: the runtime import fails while the
+    // startup dependency guard still sees the package as installed. No npm
+    // install needed, so this spec runs on every platform.
+    setupDir = await mkdtemp(path.join(os.tmpdir(), "fc-status-setup-"));
+    await cp(resolveSetupCliDir(), setupDir, { recursive: true });
+    await rm(path.join(setupDir, "node_modules", "cross-keychain", "dist", "index.js"), { force: true });
+  });
+
+  afterEach(async () => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    resetSecretStoreForTests();
+    await rm(home, { recursive: true, force: true });
+    await rm(setupDir, { recursive: true, force: true });
+  });
+
+  it("`nexus status` reports the encrypted-file backend id", () => {
+    const env = {
+      ...process.env,
+      HOME: home,
+      XDG_DATA_HOME: path.join(home, "data"),
+      XDG_CONFIG_HOME: path.join(home, "cfg"),
+      [KEY_STORAGE_ENV]: "file",
+      KEYRING_FILE_MASTER_KEY: "a".repeat(64),
+    };
+    // Exercise the real backend, never the in-memory test seam.
+    delete env.NEXUS_SECRET_STORE;
+    delete env.NEXUS_TEST;
+    delete env.FIREWORKS_API_KEY;
+
+    const res = spawnSync(
+      process.execPath,
+      [path.join(setupDir, "bin/nexus.mjs"), "--home", home, "status"],
+      { env, encoding: "utf8", timeout: 60000 },
+    );
+    // No key is stored, so status may exit 1 ("not signed in"); the storage
+    // report still prints. Assert on the report itself.
+    assert.match(res.stdout, /Secret backend/);
+    assert.match(res.stdout, /encrypted-file/);
+  });
+});
