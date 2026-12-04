@@ -732,9 +732,16 @@ NODE
 # Stop before changing anything if another program owns a name Nexus needs.
 check_names_are_ours() {
   local file
-  local launchers=("${HOME}/.local/bin/nexus" "${HOME}/.local/bin/nexus.cmd")
+  local launchers=("${HOME}/.local/bin/nexus")
   case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) launchers+=("${HOME}/.local/bin/nexus.ps1") ;;
+    MINGW*|MSYS*|CYGWIN*)
+      # Windows launchers live in %LOCALAPPDATA%\nexus\bin, not in ~/.local/bin.
+      local win_appdata="${LOCALAPPDATA:-${HOME}/AppData/Local}"
+      if command -v cygpath >/dev/null 2>&1; then
+        win_appdata="$(cygpath -u "${win_appdata}" 2>/dev/null || printf '%s' "${win_appdata}")"
+      fi
+      launchers=("${win_appdata}/nexus/bin/nexus.cmd" "${win_appdata}/nexus/bin/nexus.ps1")
+      ;;
   esac
   for file in "${launchers[@]}"; do
     if foreign_launcher "${file}"; then
@@ -750,9 +757,11 @@ check_names_are_ours() {
 
 # On Windows (Git Bash / MSYS / Cygwin) the bash launcher above only works from
 # a POSIX shell. The CLI is the single writer of `nexus.cmd` and `nexus.ps1`, so
-# ask the installed CLI to write them instead of hand-rolling a shim here.
-# Best-effort and Windows-only: it needs `cygpath` to translate the Unix paths
-# to Windows paths, and silently no-ops otherwise so it can never break a
+# ask the installed CLI to write them instead of hand-rolling a shim here. The
+# CLI writes them to its default launcher directory (%LOCALAPPDATA%\nexus\bin),
+# which is the directory `resolveCliPath` searches, so pass no --launcher-dir.
+# Best-effort and Windows-only: it needs `cygpath` to translate the Unix home
+# path to a Windows path, and silently no-ops otherwise so it can never break a
 # macOS/Linux install.
 install_windows_cmd_shim() {
   local node_bin="$1"
@@ -762,18 +771,14 @@ install_windows_cmd_shim() {
   esac
   command -v cygpath >/dev/null 2>&1 || return 0
 
-  local bin_dir="${HOME}/.local/bin"
-  local node_src home_win bin_dir_win
+  local node_src home_win
   node_src="${node_bin:-$(command -v node 2>/dev/null || true)}"
   [[ -n "${node_src}" ]] || return 0
   home_win="$(cygpath -w "${HOME}" 2>/dev/null || true)"
-  bin_dir_win="$(cygpath -w "${bin_dir}" 2>/dev/null || true)"
-  [[ -n "${home_win}" && -n "${bin_dir_win}" ]] || return 0
+  [[ -n "${home_win}" ]] || return 0
 
-  mkdir -p "${bin_dir}"
-  if "${node_src}" "${CLI}" internal install-launchers \
-    --home "${home_win}" --launcher-dir "${bin_dir_win}"; then
-    install_note "Installed Windows launchers in ${bin_dir}."
+  if "${node_src}" "${CLI}" internal install-launchers --home "${home_win}"; then
+    install_note "Installed Windows launchers (default launcher directory)."
   else
     install_note "Windows launchers were not installed; rerun: nexus internal install-launchers" >&2
   fi
