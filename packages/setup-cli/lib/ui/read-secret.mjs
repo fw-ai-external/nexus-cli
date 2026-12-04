@@ -3,7 +3,7 @@ import { stdin, stdout } from "node:process";
 
 /**
  * Read a single line of visible (echoed) input from stdin. Used by `readSecret`
- * on the non-TTY / Windows path, and by the IDE-running guard to wait for the
+ * on the non-TTY path, and by the IDE-running guard to wait for the
  * user to press Enter.
  * @param {string} prompt
  * @param {{ stdin?: NodeJS.ReadStream, stdout?: NodeJS.WriteStream }} [streams]
@@ -19,17 +19,14 @@ export async function readLineVisible(prompt, { stdin: in_ = stdin, stdout: out_
 }
 
 /**
- * Read a secret from stdin, echoing a `*` mask per character on Unix TTYs so a
+ * Read a secret from stdin, echoing a `*` mask per character on TTYs so a
  * paste is visible (and a backspace erases one mask char) without revealing the
- * key. Non-TTY/Windows falls back to ordinary visible input.
+ * key. Non-TTY falls back to ordinary visible input.
  * @param {string} prompt
  * @param {{ allowEmpty?: boolean }} [options]
  */
 export async function readSecret(prompt, { allowEmpty = false } = {}) {
-  if (!stdin.isTTY || process.platform === "win32") {
-    if (stdin.isTTY && process.platform === "win32") {
-      stdout.write("Note: API key input is visible on Windows.\n");
-    }
+  if (!stdin.isTTY) {
     const line = (await readLineVisible(prompt)).trim();
     if (!allowEmpty && !line) {
       throw new Error("Input required");
