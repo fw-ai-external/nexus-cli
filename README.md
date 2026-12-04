@@ -131,6 +131,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 `Unblock-File` removes the Mark-of-the-Web that Windows puts on files you download. Without it, the default `RemoteSigned` policy blocks the script.
 
+Windows SmartScreen can block an unsigned or new installer and show "Windows protected your PC". SmartScreen reputation builds with the download count, so a new release can trip it even when the file is safe. The release installer is signed with a timestamp; see docs/RELEASE.md for the signing rule. Trust the source first: check the SHA-256 in SHA256SUMS, then run `Unblock-File`. Do not turn off SmartScreen or antivirus protection globally. Verify the hash, then retry.
+
 Pick one execution policy option:
 
 | Option | Command | Effect |
