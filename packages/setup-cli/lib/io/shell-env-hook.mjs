@@ -7,6 +7,25 @@ import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { shouldInstallShellEnvHook } from "../keys/api-key.mjs";
 import { needsFireworksShellExport } from "./shell-fireworks-consumers.mjs";
 import { writeFileAtomic } from "./atomic-write.mjs";
+import { installPowerShellHook, removePowerShellHook } from "./powershell-profile.mjs";
+
+/**
+ * True when the process carries an explicit POSIX shell signal. Tests and
+ * some wrappers set these so the POSIX rc path stays exercised on any platform.
+ */
+function usesPosixShellEnv() {
+  if (process.env.ZSH_VERSION || (process.env.SHELL ?? "").includes("zsh")) return true;
+  if (process.env.BASH_VERSION || (process.env.SHELL ?? "").includes("bash")) return true;
+  return false;
+}
+
+/**
+ * True when hooks belong in the current-user PowerShell profile: Windows
+ * without a POSIX shell signal.
+ */
+function isPowerShellTarget() {
+  return process.platform === "win32" && !usesPosixShellEnv();
+}
 
 /**
  * Rewrite a shell config atomically, so a crash never truncates it. A
@@ -153,6 +172,7 @@ function stripMarkedBlock(raw, beginMarker, endMarker) {
  * @returns {Promise<boolean>} true when any file changed
  */
 export async function removeLegacyShellHooks(home) {
+  if (isPowerShellTarget()) return false;
   let changed = false;
   for (const name of [".zshrc", ".bashrc", ".bash_profile"]) {
     const filePath = path.join(home, name);
@@ -190,6 +210,9 @@ export async function readShellConfig(home) {
  * @param {string} home
  */
 export async function installShellEnvHook(home) {
+  if (isPowerShellTarget()) {
+    return (await installPowerShellHook(home)).profilePath;
+  }
   const { filePath, raw } = await readShellConfig(home);
   const block = shellHookBlock(home);
   const without = stripShellHookBlock(raw);
@@ -203,6 +226,9 @@ export async function installShellEnvHook(home) {
  * @param {string} home
  */
 export async function removeShellEnvHook(home) {
+  if (isPowerShellTarget()) {
+    return removePowerShellHook(home);
+  }
   const { filePath, raw } = await readShellConfig(home);
   if (!SHELL_HOOK_MARKERS.some(([begin]) => raw.includes(begin))) {
     return false;
