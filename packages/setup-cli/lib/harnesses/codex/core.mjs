@@ -14,6 +14,7 @@ import {
 } from "../../fireworks/model-id.mjs";
 import { isFirerouterModelPattern } from "../../fireworks/model-specs.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { preflightLongPath } from "../../ui/prompt.mjs";
 import {
   isFireworksShapedKey,
   MISSING_FIREWORKS_API_KEY_MESSAGE,
@@ -208,6 +209,7 @@ function assertCodexConfigWritable(configPath, raw) {
  */
 async function writeCodexConfig(configPath, raw, options) {
   assertCodexConfigWritable(configPath, raw);
+  preflightLongPath(configPath);
   await writeFileAtomic(configPath, raw, options);
 }
 
