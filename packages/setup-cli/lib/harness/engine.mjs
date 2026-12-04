@@ -1,5 +1,6 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import {
   printAzureConnected,
   printNote,
@@ -35,6 +36,7 @@ import {
 } from "../config/global-config.mjs";
 import { autoHarnessSupported, nexusProvidersHeaders } from "../config/auto-providers.mjs";
 import { reconcileShellEnvHook } from "../io/shell-env-hook.mjs";
+import { removePowerShellHook } from "../io/powershell-profile.mjs";
 import { resolveHarnessResidency } from "../fireworks/residency.mjs";
 import { ensureHomeForHarness, harnessPathOverrides, withoutPathOverrides } from "./context.mjs";
 import { defineHarness } from "./types.mjs";
@@ -497,6 +499,13 @@ export async function engineOff(profile, ctx) {
   await setHarnessEnabled(ctx.home, profile.id, defaultStillRouted, defaultOnFireworks ? "fireworks" : "");
   if (profile.envHookOff !== false) {
     await reconcileShellEnvHook(ctx.home);
+  } else if (process.platform === "win32") {
+    // Cursor/VS Code/Copilot keep their key out of the shell, so they skip the
+    // reconcile above. On win32 the managed shell block lives in the
+    // current-user PowerShell profile, not an rc file, and an older install
+    // still left one there — drop it here so `off` leaves nothing behind.
+    // POSIX keeps its existing behaviour: no rc file is touched.
+    await removePowerShellHook(ctx.home);
   }
   // `ctx.quiet` suppresses the per-harness narration. Used by `uninstall`,
   // which restores every harness in one run and prints its own checklist plus a
