@@ -1,0 +1,24 @@
+{
+  // Typecheck config for `npm run typecheck`. tsconfig.json extends
+  // ./.claude-plugin/types/tsconfig.json, a file Claude Code writes when it
+  // loads the mod; that directory is gitignored, so a clean checkout has no
+  // base config and tsc exits 1 before it reads a single source file. This
+  // config carries the same settings inline so the gate runs anywhere, and it
+  // maps the `claude-code` SDK to types/claude-code-shim.d.ts for the same
+  // reason.
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "preserve",
+    "strict": false,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": false,
+    "types": []
+  },
+  "include": ["hooks", "types"]
+}
