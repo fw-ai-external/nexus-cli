@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, readdir, readFile, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { describe, it } from "node:test";
@@ -21,7 +21,7 @@ import {
   removeHermesSavedProviderKeys,
 } from "../../../lib/harnesses/hermes/core.mjs";
 import hermesAdapter from "../../../lib/harnesses/hermes/index.mjs";
-import { IS_WINDOWS, itIfSymlinks, runFireconnect, withIsolatedProfileEnv, withTempHome as withBareTempHome } from "../../helpers.mjs";
+import { IS_WINDOWS, runFireconnect, withIsolatedProfileEnv, withTempHome as withBareTempHome } from "../../helpers.mjs";
 
 /**
  * A temp home with the profile env (LOCALAPPDATA and friends) pointed into it:
@@ -72,6 +72,44 @@ function pluginPaths(configPath) {
   const dir = path.join(path.dirname(configPath), "plugins", "model-providers", "fireworks");
   return { dir, init: path.join(dir, "__init__.py"), manifest: path.join(dir, "plugin.yaml") };
 }
+
+/**
+ * The JSON payload a child prints on stdout.
+ *
+ * A child's stdout can carry progress text ahead of the payload: on Windows the
+ * Python install manager updates itself before it runs a `-c` script and prints
+ * its "Downloading:" progress there. The informational half of that update goes
+ * to stderr, the progress to stdout, and neither is JSON. The payload is the
+ * last non-empty line, so read that and leave the rest as diagnostics.
+ * @param {string} stdout
+ */
+function childJsonOutput(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    try {
+      return JSON.parse(line);
+    } catch {
+      // Not the payload line; keep looking back for it.
+    }
+  }
+  throw new Error(`The child printed no JSON on stdout: ${String(stdout ?? "").trim()}`);
+}
+
+describe("child stdout JSON contract", () => {
+  it("reads the payload from the last stdout line, past any progress banner", () => {
+    // The install manager's banner rides ahead of the payload on stdout.
+    assert.deepEqual(
+      childJsonOutput("Downloading: ............\r\nExtracting: .......\r\n{\"a\": [1, 2]}\r\n"),
+      { a: [1, 2] },
+    );
+    // A clean child needs no banner handling.
+    assert.deepEqual(childJsonOutput("{\"b\": 1}\n"), { b: 1 });
+    // Noise with no payload is a failure, not an empty result.
+    assert.throws(() => childJsonOutput("Downloading: ............\n"), /printed no JSON on stdout/);
+  });
+});
 
 const GATEWAY_HINT = /A Hermes gateway is running with the old setup/;
 
@@ -227,13 +265,24 @@ describe("Hermes Agent core", () => {
     });
   });
 
-  itIfSymlinks("on refuses to write the backup through a symlinked data directory", async () => {
+  it("on refuses to write the backup through a symlinked data directory", async () => {
     await withTempHome("hermes-symlinked-data-", async (home) => {
       const paths = await seed(home);
       const target = path.join(home, "elsewhere");
       await mkdir(target, { mode: 0o755 });
       await mkdir(path.dirname(paths.dataDir), { recursive: true });
-      await symlink(target, paths.dataDir);
+      // A junction needs no privilege on Windows and a POSIX directory symlink
+      // needs none either, so the link shape is planted on every platform.
+      // `lstat` reports both as links, which is what the guard reads.
+      await symlink(target, paths.dataDir, IS_WINDOWS ? "junction" : "dir");
+      assert.equal((await lstat(paths.dataDir)).isSymbolicLink(), true, "the data directory is a link");
+      if (IS_WINDOWS) {
+        // ensurePrivateParent returns after its ACL pass on win32, so Windows
+        // has no link guard to refuse with; C5's refusal is the POSIX
+        // O_NOFOLLOW check asserted below.
+        await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
+        return;
+      }
       await assert.rejects(
         enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY }),
         /Cannot secure private files/,
@@ -564,7 +613,7 @@ print(json.dumps({
     env: { ...process.env, STUB_READ_ONLY_FALLBACKS: readOnlyFallbacks ? "1" : "" },
   });
   assert.equal(result.status, 0, result.stderr);
-  return JSON.parse(result.stdout);
+  return childJsonOutput(result.stdout);
 }
 
 const PROVIDERS_STUB = `
@@ -665,7 +714,7 @@ describe("Hermes Nexus Auto plugin", { skip: !HAS_PYTHON && "python3 not install
           env: { ...process.env, PYTHONDONTWRITEBYTECODE: "", PYTHONPYCACHEPREFIX: "" },
         });
         assert.equal(result.status, 0, result.stderr);
-        return JSON.parse(result.stdout);
+        return childJsonOutput(result.stdout);
       };
       const on = (id) => enableHermesFireworks({
         ...paths, effectiveApiKey: KEY, headers: TELEMETRY, catalogModelIds: ["auto", id],
@@ -690,7 +739,7 @@ describe("Hermes Nexus Auto plugin", { skip: !HAS_PYTHON && "python3 not install
       encoding: "utf8",
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout), ids);
+    assert.deepEqual(childJsonOutput(result.stdout), ids);
   });
 
   it("still routes nexus-auto when the listing change can't be applied", async () => {
