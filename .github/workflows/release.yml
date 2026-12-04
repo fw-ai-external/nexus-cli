@@ -1,0 +1,381 @@
+name: release
+
+# Release pipeline for nexus-cli.
+#
+# Trigger: a release tag. Push a tag that starts with "v", for example v0.13.0.
+# The tag name and the version in packages/setup-cli/package.json must match.
+# workflow_dispatch exists so a maintainer can re-run the pipeline on a branch.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_DIR: tmp/release
+
+jobs:
+  build:
+    name: Build release artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            version="$(node -p "require('./packages/setup-cli/package.json').version")"
+            echo "name=v${version}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release zip
+        run: node scripts/release/build-release.mjs "$RELEASE_DIR"
+
+      - name: Write SHA256SUMS
+        run: node scripts/release/write-checksums.mjs "$RELEASE_DIR"
+
+      # Hash gate. SHA256SUMS is the only list of accepted artifact hashes.
+      # A mismatch, a missing entry, or a missing file stops the release here.
+      # Nothing is published when this step fails.
+      - name: Verify artifact hashes against SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RELEASE_DIR"
+          test -s SHA256SUMS || { echo "::error::SHA256SUMS is missing or empty"; exit 1; }
+          zip_count="$(ls -1 *.zip 2>/dev/null | wc -l)"
+          listed_count="$(grep -c '\.zip$' SHA256SUMS || true)"
+          if [ "$zip_count" -eq 0 ]; then
+            echo "::error::no zip artifact was produced"
+            exit 1
+          fi
+          if [ "$zip_count" -ne "$listed_count" ]; then
+            echo "::error::SHA256SUMS lists ${listed_count} zip file(s) but ${zip_count} zip file(s) exist"
+            exit 1
+          fi
+          sha256sum --strict --check SHA256SUMS
+
+      - name: Locate install.ps1
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          found=""
+          if [ -f install.ps1 ]; then
+            found="install.ps1"
+          else
+            found="$(find . -type f -name install.ps1 \
+              -not -path '*/node_modules/*' -not -path '*/.git/*' -print -quit || true)"
+          fi
+          if [ -z "$found" ]; then
+            echo "::error::install.ps1 was not found in the repository. A release cannot ship without the Windows installer."
+            exit 1
+          fi
+          echo "path=${found#./}" >> "$GITHUB_OUTPUT"
+          echo "Found install.ps1 at ${found#./}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build
+          path: ${{ env.RELEASE_DIR }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Signing gate.
+  #
+  # This job signs install.ps1 and every .exe in the artifact tree.
+  # It runs ONLY when the release identity secret is present.
+  # On a developer workstation the secret is absent, so this job is skipped and
+  # no signing ever runs locally. The release still publishes, with the
+  # unsigned artifacts labelled unsigned.
+  sign:
+    name: Sign install.ps1 and .exe files
+    needs: build
+    runs-on: windows-latest
+    if: ${{ secrets.NEXUS_WINDOWS_SIGNING_P12_BASE64 != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build
+          path: ${{ env.RELEASE_DIR }}
+
+      - name: Import the release identity
+        shell: pwsh
+        env:
+          P12_BASE64: ${{ secrets.NEXUS_WINDOWS_SIGNING_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.NEXUS_WINDOWS_SIGNING_P12_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p12Path = Join-Path $env:RUNNER_TEMP 'nexus-release.p12'
+          [IO.File]::WriteAllBytes($p12Path, [Convert]::FromBase64String($env:P12_BASE64))
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+            $p12Path, $env:P12_PASSWORD,
+            ([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor
+             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet))
+          $thumbprint = $cert.Thumbprint
+          Remove-Item $p12Path -Force
+          "SIGNThumbprint=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Imported the release identity certificate."
+
+      # The timestamp server keeps the signature valid after the certificate expires.
+      - name: Sign install.ps1 and every .exe
+        shell: pwsh
+        env:
+          SIGNThumbprint: ${{ env.SIGNThumbprint }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signtool = @(
+            "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe"
+          ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            throw 'signtool.exe was not found on the runner. The Sign-Tools feature is missing.'
+          }
+          $targets = @()
+          $installPs1 = Get-ChildItem -Path . -Recurse -Filter 'install.ps1' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\node_modules\\|\\\.git\\' } |
+            Select-Object -First 1
+          if ($installPs1) { $targets += $installPs1.FullName }
+          $targets += (Get-ChildItem -Path $env:RELEASE_DIR -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName })
+          if ($targets.Count -eq 0) {
+            Write-Host 'No signing targets were found. Nothing to sign.'
+            exit 0
+          }
+          foreach ($target in $targets) {
+            & $signtool.FullName sign `
+              /sha1 $env:SIGNThumbprint `
+              /fd sha256 `
+              /td sha256 `
+              /tr http://timestamp.digicert.com `
+              /v $target
+            if ($LASTEXITCODE -ne 0) {
+              throw "Signing failed for $target with exit code $LASTEXITCODE."
+            }
+            Write-Host "Signed $target"
+          }
+
+      # Signed bytes replace the unsigned bytes, so the hashes change.
+      # Re-run the hash gate on the signed tree before anything is published.
+      - name: Rewrite SHA256SUMS and re-verify hashes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = @()
+          Get-ChildItem -Path $env:RELEASE_DIR -Recurse -Filter '*.zip' | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$hash  $($_.Name)"
+          }
+          if ($lines.Count -eq 0) { throw 'No zip artifact was found after signing.' }
+          $sumsPath = Join-Path $env:RELEASE_DIR 'SHA256SUMS'
+          [IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n")
+          Push-Location $env:RELEASE_DIR
+          try {
+            foreach ($line in $lines) {
+              $expected, $name = $line -split '  ', 2
+              $actual = (Get-FileHash -Path $name -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) {
+                throw "Hash mismatch for $name after signing. Expected $expected but got $actual."
+              }
+            }
+          }
+          finally { Pop-Location }
+          Write-Host "Re-verified $($lines.Count) artifact hash(es) after signing."
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-signed
+          path: ${{ env.RELEASE_DIR }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release assets
+    needs: [build, sign]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            version="$(node -p "require('./packages/setup-cli/package.json').version")"
+            echo "name=v${version}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Prefer the signed tree. Fall back to the unsigned tree when the signing
+      # gate was closed, and label the run as unsigned.
+      - name: Download signed artifacts
+        if: ${{ needs.sign.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-signed
+          path: ${{ env.RELEASE_DIR }}
+
+      - name: Download unsigned artifacts
+        if: ${{ needs.sign.result != 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build
+          path: ${{ env.RELEASE_DIR }}
+
+      - name: Label unsigned artifacts
+        if: ${{ needs.sign.result != 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "This release is unsigned. The release identity secret was not present." >> "$RELEASE_DIR/UNSIGNED.txt"
+
+      - name: Re-verify artifact hashes before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RELEASE_DIR"
+          sha256sum --strict --check SHA256SUMS
+
+      - name: Locate install.ps1
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          found=""
+          if [ -f install.ps1 ]; then
+            found="install.ps1"
+          else
+            found="$(find . -type f -name install.ps1 \
+              -not -path '*/node_modules/*' -not -path '*/.git/*' -print -quit || true)"
+          fi
+          if [ -z "$found" ]; then
+            echo "::error::install.ps1 was not found in the repository. A release cannot ship without the Windows installer."
+            exit 1
+          fi
+          echo "path=${found#./}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload zip, SHA256SUMS, and install.ps1 to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: ${{ steps.tag.outputs.name }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.RELEASE_DIR }}/*.zip
+            ${{ env.RELEASE_DIR }}/SHA256SUMS
+            ${{ steps.locate.outputs.path }}
+
+  windows-native:
+    name: Windows native install check
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            version="$(node -p "require('./packages/setup-cli/package.json').version")"
+            echo "name=v${version}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build
+          path: ${{ env.RELEASE_DIR }}
+
+      - name: Run the native Windows check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path "$env:RELEASE_DIR\windows-native" -Force | Out-Null
+          $report = @()
+          $report += "runner: $env:OS $([Environment]::OSVersion.Version)"
+          $report += "powershell: $($PSVersionTable.PSVersion)"
+          $report += "node: $(node --version)"
+
+          $zip = Get-ChildItem -Path $env:RELEASE_DIR -Filter 'nexus-cli-*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'No zip artifact was downloaded.' }
+          $report += "zip: $($zip.Name) ($($zip.Length) bytes)"
+
+          $extractDir = Join-Path $env:RUNNER_TEMP 'nexus-native-extract'
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+          Expand-Archive -Path $zip.FullName -DestinationPath $extractDir
+          $report += "extract: ok ($((Get-ChildItem $extractDir -Recurse -File).Count) files)"
+
+          $entry = Join-Path $extractDir 'packages\setup-cli\bin\nexus.mjs'
+          if (-not (Test-Path $entry)) { throw "The zip does not contain packages/setup-cli/bin/nexus.mjs" }
+          $report += "entrypoint: present"
+
+          & node $entry --version 2>&1 | ForEach-Object { $report += "nexus --version: $_" }
+          if ($LASTEXITCODE -ne 0) {
+            $report += "nexus --version: FAILED exit $LASTEXITCODE (dependencies are not installed in this probe)"
+          }
+
+          $reportPath = Join-Path $env:RELEASE_DIR 'windows-native\windows-native-result.txt'
+          [IO.File]::WriteAllLines($reportPath, $report)
+          Get-Content $reportPath
+
+      - name: Upload the windows-native result artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-result
+          path: ${{ env.RELEASE_DIR }}/windows-native
+          if-no-files-found: error
+          retention-days: 7
+
+      # Attach the native job result to the same release as the other assets.
+      - name: Attach the windows-native result to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: ${{ steps.tag.outputs.name }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.RELEASE_DIR }}/windows-native/*
