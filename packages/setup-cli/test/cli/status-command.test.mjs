@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { statSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { after, before, describe, it } from "node:test";
@@ -503,6 +504,178 @@ describe("fireconnect status", () => {
       });
     } finally {
       await new Promise((resolve) => creditGateway.close(resolve));
+    }
+  });
+});
+
+/**
+ * Windows install facts. `nexus status` reports six extra environment fields on
+ * win32 only, so these specs pin their value domains and their printed labels.
+ */
+describe("status win32 install facts", { skip: process.platform !== "win32" }, () => {
+  const HOME_SOURCES = ["flag", "HOME", "USERPROFILE", "os.homedir", "none"];
+  const PROTECTION_STATES = ["owner-only", "inherited", "failed", "posix-mode", "unknown"];
+  const PROTECTION_LABELS = {
+    "owner-only": "owner-only (proven)",
+    inherited: "inherited from parent folders",
+    failed: "probe failed",
+    "posix-mode": "posix-mode",
+    unknown: "unknown",
+  };
+
+  /**
+   * @param {string} home
+   * @param {string} pathEntry
+   */
+  async function writeInstallRecord(home, pathEntry) {
+    const dataDir = path.join(home, ".nexus");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      path.join(dataDir, "windows-install.json"),
+      JSON.stringify({ schemaVersion: 1, platform: "win32", pathEntry }, null, 2),
+    );
+  }
+
+  it("reports the six win32 install fields in --json", async () => {
+    await withTempHome("status-win32-json-", async (home) => {
+      const result = await runCliJson(["status", "--json"], { home });
+      assert.ok(result.json, result.stderr);
+      const environment = result.json.environment;
+      assert.equal(environment.platform, "win32");
+      assert.ok(HOME_SOURCES.includes(environment.homeSource), `homeSource: ${environment.homeSource}`);
+      assert.ok(Array.isArray(environment.launcherPaths));
+      for (const launcher of environment.launcherPaths) {
+        assert.ok(path.isAbsolute(launcher), `launcher is not absolute: ${launcher}`);
+      }
+      assert.equal(typeof environment.secretBackend, "string");
+      assert.ok(environment.secretBackend.length > 0);
+      assert.ok(PROTECTION_STATES.includes(environment.effectiveProtection));
+      const entry = environment.recordedPathEntry;
+      assert.deepEqual(Object.keys(entry).sort(), ["inUserPath", "pathEntry", "probed"]);
+      assert.ok(entry.pathEntry === null || typeof entry.pathEntry === "string");
+      assert.equal(typeof entry.inUserPath, "boolean");
+      assert.equal(typeof entry.probed, "boolean");
+    });
+  });
+
+  it("keeps the C10 fields next to the new ones", async () => {
+    await withTempHome("status-win32-c10-", async (home) => {
+      const result = await runCliJson(["status", "--json"], { home });
+      assert.ok(result.json, result.stderr);
+      const environment = result.json.environment;
+      assert.equal(environment.kind, "windows");
+      assert.equal(environment.secretStorage.probed, true);
+      assert.equal(environment.secretStorage.backend, result.json.backendId);
+    });
+  });
+
+  it("prints the win32 install fields in the Environment section", async () => {
+    await withTempHome("status-win32-text-", async (home) => {
+      // Signed out is enough: the Environment section renders either way.
+      const result = await runCli(["status"], { home });
+      assert.ok(result.stdout.length > 0, result.stderr);
+      assert.match(result.stdout, /^Platform:/m);
+      assert.match(result.stdout, /^Home source: \S/m);
+      assert.match(result.stdout, /^Launchers: .+/m);
+      assert.match(result.stdout, /^Secret backend: \S/m);
+      assert.match(result.stdout, /^Protection: .+/m);
+      assert.match(result.stdout, /^Path entry: .+/m);
+    });
+  });
+
+  it("prints the recorded Path entry and says whether it is in the user Path", async () => {
+    const entry = path.join(os.tmpdir(), "fc-status-recorded-bin");
+    await withTempHome("status-win32-path-", async (home) => {
+      await writeInstallRecord(home, entry);
+      const json = await runCliJson(["status", "--json"], { home });
+      // The test child reads an empty in-memory user Path, so the entry is absent.
+      assert.deepEqual(json.json.environment.recordedPathEntry, {
+        pathEntry: entry,
+        inUserPath: false,
+        probed: true,
+      });
+      const human = await runCli(["status"], { home });
+      assert.ok(human.stdout.includes(`${entry} (missing from user Path)`), human.stdout);
+    });
+
+    await withTempHome("status-win32-nopath-", async (home) => {
+      const json = await runCliJson(["status", "--json"], { home });
+      assert.deepEqual(json.json.environment.recordedPathEntry, {
+        pathEntry: null,
+        inUserPath: false,
+        probed: false,
+      });
+      const human = await runCli(["status"], { home });
+      assert.match(human.stdout, /^Path entry: \(not recorded\)$/m);
+    });
+  });
+
+  it("never prints owner-only without proof", async () => {
+    await withTempHome("status-win32-acl-", async (home) => {
+      // Give the ACL probe a real folder to inspect.
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      const json = await runCliJson(["status", "--json"], { home });
+      const state = json.json.environment.effectiveProtection;
+      assert.ok(PROTECTION_STATES.includes(state), `state: ${state}`);
+      const human = await runCli(["status"], { home });
+      assert.ok(human.stdout.includes(`Protection: ${PROTECTION_LABELS[state]}`), human.stdout);
+      if (state !== "owner-only") {
+        assert.doesNotMatch(human.stdout, /owner-only \(proven\)/);
+      }
+      if (state === "inherited") {
+        assert.match(human.stdout, /inherited/);
+      }
+    });
+  });
+
+  it("does not leak a key into the win32 fields", async () => {
+    await withTempHome("status-win32-leak-", async (home) => {
+      await writeInstallRecord(home, path.join(os.tmpdir(), "fc-status-leak-bin"));
+      // Nexus never reads FIREWORKS_API_KEY, so a key in the environment must
+      // never reach the report, win32 fields included.
+      const env = { FIREWORKS_API_KEY: VALID_KEY };
+      const json = await runCliJson(["status", "--json"], { home, env });
+      const human = await runCli(["status"], { home, env });
+      const environment = json.json.environment;
+      const reported = JSON.stringify({
+        platform: environment.platform,
+        homeSource: environment.homeSource,
+        launcherPaths: environment.launcherPaths,
+        secretBackend: environment.secretBackend,
+        effectiveProtection: environment.effectiveProtection,
+        recordedPathEntry: environment.recordedPathEntry,
+      });
+      for (const output of [human.stdout, JSON.stringify(json.json), reported]) {
+        assert.equal(output.includes(VALID_KEY), false, "the key value leaked");
+        assert.equal(output.includes(VALID_KEY.slice(0, 8)), false, "a key prefix leaked");
+      }
+    });
+  });
+});
+
+describe("status POSIX output is unchanged", () => {
+  // The win32 print block is gated on environment.platform, and detection adds
+  // nothing on darwin/linux, so POSIX human and JSON output stay byte-identical.
+  const BASE_KEYS = [
+    "schemaVersion",
+    "detectedAt",
+    "cliVersion",
+    "kind",
+    "os",
+    "node",
+    "shell",
+    "secretStorage",
+    "fireconnect",
+  ];
+
+  it("adds no win32 field for darwin or linux", async () => {
+    const { detectEnvironment } = await import("../../lib/system/environment.mjs");
+    for (const platform of ["darwin", "linux"]) {
+      const environment = await detectEnvironment({ platform, home: "/tmp/whatever" });
+      assert.deepEqual(Object.keys(environment), BASE_KEYS, `${platform} gained or reordered keys`);
+      for (const key of ["platform", "homeSource", "launcherPaths", "secretBackend", "effectiveProtection", "recordedPathEntry"]) {
+        assert.equal(key in environment, false, `${platform} must not report ${key}`);
+      }
     }
   });
 });

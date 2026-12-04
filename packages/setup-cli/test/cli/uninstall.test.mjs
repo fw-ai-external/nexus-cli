@@ -1086,7 +1086,7 @@ describe("uninstall --help", () => {
     assert.match(help, /--force\b/);
     assert.match(help, /--force-cleanup/);
     assert.match(help, /Does not skip process checks\./);
-    assert.match(help, /Does not bypass a proven blocker\./);
+    assert.match(help, /A proven blocker still refuses the uninstall\./);
     assert.match(help, /NEXUS_FORCE_UNINSTALL=1/);
     assert.match(help, /only tasklist succeeded/);
   });
@@ -1097,7 +1097,7 @@ describe("uninstall --help", () => {
     assert.equal(result.code, 0, result.stderr);
     const out = result.stdout + result.stderr;
     assert.match(out, /--force-cleanup/);
-    assert.match(out, /Does not bypass a proven blocker\./);
+    assert.match(out, /A proven blocker still refuses the uninstall\./);
     assert.match(out, /Does not skip process checks\./);
   });
 });

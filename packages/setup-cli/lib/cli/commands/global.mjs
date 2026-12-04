@@ -511,7 +511,7 @@ export function printHelp(topic = "") {
       "",
       optBlock("Options", [
         ["--force", "Without a terminal (CI, scripts): force-restore every harness without waiting, then remove files unless a restore failed. Does not skip process checks."],
-        ["--force-cleanup", "Continue when loaded-module inspection is unavailable (e.g., only tasklist succeeded). Does not bypass a proven blocker. Also enabled by NEXUS_FORCE_UNINSTALL=1."],
+        ["--force-cleanup", "Continue when loaded-module inspection is unavailable (e.g., only tasklist succeeded). A proven blocker still refuses the uninstall. Also enabled by NEXUS_FORCE_UNINSTALL=1."],
       ]),
     ),
     update: helpLines(
