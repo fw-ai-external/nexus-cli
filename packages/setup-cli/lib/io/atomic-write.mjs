@@ -4,6 +4,26 @@ import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
+/**
+ * Refuse a relative destination that lives under a `.nexus` path. Such a
+ * write would create `.nexus` in the caller's current directory (B-02). Only
+ * the async writer is guarded here; the sync writer keeps its historical
+ * contract (M2.R12).
+ * @param {string} filePath
+ */
+function assertNoRelativeNexusDestination(filePath) {
+  if (path.isAbsolute(filePath)) {
+    return;
+  }
+  const segments = String(filePath).split(/[\\/]+/);
+  if (segments.includes(".nexus")) {
+    throw new Error(
+      `Refusing to write "${filePath}": a .nexus destination must be an absolute path. `
+      + "Pass an absolute home directory with --home or set HOME.",
+    );
+  }
+}
+
 async function existingFileMode(filePath) {
   try {
     return (await stat(filePath)).mode & 0o777;
@@ -28,6 +48,7 @@ async function existingFileMode(filePath) {
  * @param {{ mode?: number }} [options]
  */
 export async function writeFileAtomic(filePath, data, { mode } = {}) {
+  assertNoRelativeNexusDestination(filePath);
   await mkdir(path.dirname(filePath), { recursive: true });
   const targetMode = mode ?? await existingFileMode(filePath) ?? (0o666 & ~process.umask());
   const tempPath = path.join(

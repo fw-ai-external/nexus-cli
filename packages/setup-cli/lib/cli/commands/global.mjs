@@ -4,6 +4,7 @@ import { readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
+import { resolveHomeDirOrEmpty } from "../../system/home-dir.mjs";
 import { npmCommand, safeCommand } from "../../system/win-command.mjs";
 import { removeUninstallPaths } from "../../system/windows-uninstall.mjs";
 import { assertWindowsUninstallSafe } from "../../system/windows-uninstall-processes.mjs";
@@ -601,7 +602,7 @@ export function runBannerCommand() {
  * @param {{ home?: string }} [ctx]
  */
 export async function runFinalizeInstallCommand(ctx = {}) {
-  const home = ctx.home || process.env.HOME || "";
+  const home = ctx.home || resolveHomeDirOrEmpty(process.env, process.platform);
   const installDir = home ? path.join(home, DATA_DIRNAME, "cli") : "";
   const result = await finalizeInstallOrUpgrade({ home, installDir });
   if (result.renameBlocked) {
@@ -884,7 +885,7 @@ async function runTarballUpdate({
  * }} [dependencies]
  */
 export async function runUpgradeCommand({
-  home = process.env.HOME ?? "",
+  home = resolveHomeDirOrEmpty(process.env, process.platform),
   execFile = execFileSync,
   exists = existsSync,
   readVersion = readInstalledVersion,
@@ -1398,11 +1399,11 @@ function printUninstallSummary({ offErrors, removalFailures }) {
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
 export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallPaths, checkProcesses = assertWindowsUninstallSafe } = {}) {
-  const home = process.env.HOME ?? "";
+  const home = ctx.home || resolveHomeDirOrEmpty(process.env, process.platform);
   if (!home) {
     throw new Error("HOME is not set; uninstall requires HOME to be set.");
   }
-  if (ctx.home && ctx.home !== home) {
+  if (ctx.homeFromFlag) {
     throw new Error("uninstall does not support --home");
   }
   if (ctx.settingsPath || ctx.configPath || ctx.dataDir) {
@@ -1606,7 +1607,7 @@ export async function runGlobalCommand(parsed) {
   }
 
   if (command === "update") {
-    await runUpgradeCommand();
+    await runUpgradeCommand({ home: ctx.home });
     return;
   }
 

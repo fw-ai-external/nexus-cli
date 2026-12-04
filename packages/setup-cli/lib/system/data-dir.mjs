@@ -258,15 +258,31 @@ function linkLegacyToTarget(legacy, platform) {
 }
 
 /**
+ * A path identity for comparisons. On win32 the filesystem is
+ * case-insensitive, and a junction can store its target with different drive
+ * or directory casing than the lookup path, so fold case before comparing
+ * (M2.R18).
+ * @param {string} value
+ * @param {NodeJS.Platform} [platform]
+ */
+function canonicalPath(value, platform = process.platform) {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const resolved = p.resolve(value);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
  * True when `link` is a symlink (or junction) whose own target is `dest`,
  * as opposed to merely resolving to the same place through other links.
  * @param {string} link
  * @param {string} dest
+ * @param {NodeJS.Platform} [platform]
  */
-function linksTo(link, dest) {
+function linksTo(link, dest, platform = process.platform) {
   try {
     return lstatSync(link).isSymbolicLink()
-      && path.resolve(path.dirname(link), readlinkSync(link)) === path.resolve(dest);
+      && canonicalPath(path.resolve(path.dirname(link), readlinkSync(link)), platform)
+        === canonicalPath(dest, platform);
   } catch {
     return false;
   }
@@ -278,11 +294,11 @@ function linksTo(link, dest) {
  * @param {string} legacy
  * @param {string} target
  */
-function alreadyMoved(legacy, target) {
-  if (!statOrNull(target)?.isDirectory() || linksTo(target, legacy)) {
+function alreadyMoved(legacy, target, platform = process.platform) {
+  if (!statOrNull(target)?.isDirectory() || linksTo(target, legacy, platform)) {
     return false;
   }
-  return !lstatOrNull(legacy) || linksTo(legacy, target);
+  return !lstatOrNull(legacy) || linksTo(legacy, target, platform);
 }
 
 /**
@@ -349,27 +365,27 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
   if (!statOrNull(legacy)?.isDirectory()) {
     return "none";
   }
-  if (linksTo(legacy, target)) {
+  if (linksTo(legacy, target, platform)) {
     return "none";
   }
   const targetStat = lstatOrNull(target);
-  if (linksTo(target, legacy)) {
+  if (linksTo(target, legacy, platform)) {
     // A deferred move: retry it.
     try {
       unlinkSync(target);
     } catch {
-      if (linksTo(target, legacy)) {
+      if (linksTo(target, legacy, platform)) {
         return "deferred";
       }
     }
   } else if (targetStat) {
-    if (alreadyMoved(legacy, target)) {
+    if (alreadyMoved(legacy, target, platform)) {
       return "none";
     }
     if (!isNexusDataDir(target)) {
       return "foreign";
     }
-    if (linksTo(legacy, target)) {
+    if (linksTo(legacy, target, platform)) {
       return "none";
     }
     // A linked ~/.fireconnect (a dotfiles checkout) is set aside whole, so
@@ -392,7 +408,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
         // directory aside (seen on macOS). Then the directory still exists
         // under a recorded set-aside name, or that run already made the link;
         // either way that run did the work, not this one.
-        if (stillSetAside(home, legacyDir) || (!linked && linksTo(legacy, target))) {
+        if (stillSetAside(home, legacyDir) || (!linked && linksTo(legacy, target, platform))) {
           return "none";
         }
         return "moved";
@@ -414,7 +430,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
       const now = lstatOrNull(legacy);
       return !now || now.isSymbolicLink() ? "none" : "failed";
     }
-    if (linksTo(aside, target)) {
+    if (linksTo(aside, target, platform)) {
       // Another run set the old directory aside first; this one took its link.
       try {
         renameSync(aside, legacy);
@@ -431,7 +447,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
   try {
     rename(legacy, target);
   } catch {
-    if (alreadyMoved(legacy, target)) {
+    if (alreadyMoved(legacy, target, platform)) {
       linkLegacyToTarget(legacy, platform);
       return "none";
     }
@@ -444,7 +460,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
       }
       return "deferred";
     } catch {
-      return alreadyMoved(legacy, target) ? "none" : "failed";
+      return alreadyMoved(legacy, target, platform) ? "none" : "failed";
     }
   }
   linkLegacyToTarget(legacy, platform);
@@ -458,16 +474,16 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
  * directory instead of discovering it after the new code is already on disk.
  * @param {string} home
  */
-export function hasForeignDataDir(home) {
+export function hasForeignDataDir(home, { platform = process.platform } = {}) {
   if (!home) {
     return false;
   }
   const legacy = path.join(home, LEGACY_DATA_DIRNAME);
   const target = path.join(home, DATA_DIRNAME);
-  if (!statOrNull(legacy)?.isDirectory() || linksTo(legacy, target)) {
+  if (!statOrNull(legacy)?.isDirectory() || linksTo(legacy, target, platform)) {
     return false;
   }
-  if (!lstatOrNull(target) || linksTo(target, legacy) || alreadyMoved(legacy, target)) {
+  if (!lstatOrNull(target) || linksTo(target, legacy, platform) || alreadyMoved(legacy, target, platform)) {
     return false;
   }
   return !isNexusDataDir(target);

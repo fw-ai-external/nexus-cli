@@ -104,7 +104,7 @@ const KEY_CHOICES = [
  * @returns {Promise<string>} direct CLI equivalent for teachFastPath
  */
 async function dispatchKeyAction(subcommand, ctx) {
-  const home = ctx.home || process.env.HOME || "";
+  const home = ctx.home || "";
   switch (subcommand) {
     case "status": {
       const { runStatusCommand } = await import("./status.mjs");
@@ -154,7 +154,7 @@ export async function runLauncherCommand(ctx, overrides = {}) {
     return;
   }
 
-  const home = ctx.home || process.env.HOME || "";
+  const home = ctx.home || "";
   const harnessMap = home ? (await readGlobalConfig(home)).harnesses ?? {} : {};
   const detectedIds = home ? detectInstalledHarnesses(home) : [];
   const adapters = listHarnesses();

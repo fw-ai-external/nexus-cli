@@ -8,6 +8,7 @@ import {
   normalizeAzureBaseUrl,
 } from "../fireworks/azure-core.mjs";
 import { readJsonIfExists, writeJson } from "../io/json.mjs";
+import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
 import { isFireworksShapedKey } from "../keys/key-type.mjs";
 import { HARNESS, HARNESSES } from "../harness/id.mjs";
@@ -47,8 +48,12 @@ export function isEnabledFireworksHarness(harnesses, harnessId) {
  * copy, not just the default one. */
 /** @typedef {Record<string, HarnessConfigEntry>} HarnessConfigMap */
 
-export function globalConfigPath(home) {
-  return path.join(home, GLOBAL_CONFIG_RELATIVE_PATH);
+export function globalConfigPath(home = "") {
+  // An empty value goes through the single resolver, so on win32 USERPROFILE
+  // fills in and a command that forgot `--home` cannot write `.nexus` into the
+  // current directory. Off win32 an unset HOME keeps its historical form.
+  const base = home || resolveHomeDirOrEmpty(process.env, process.platform);
+  return path.join(base, GLOBAL_CONFIG_RELATIVE_PATH);
 }
 
 /**

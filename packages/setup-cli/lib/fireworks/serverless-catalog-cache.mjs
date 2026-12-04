@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { writeFileAtomicSync } from "../io/atomic-write.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
-import os from "node:os";
+import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import path from "node:path";
 
 /** @typedef {{ slug: string, label: string, input: number, cachedInput: number, output: number, tier: string, source: string }} ServerlessPricing */
@@ -30,13 +30,14 @@ export function catalogTtlMs() {
 // ~/.nexus. When set, it's scoped by HOME so spawned CLI children (which
 // inherit NEXUS_CACHE_DIR but each get their own temp HOME) read their own
 // cache file instead of all colliding on one.
-export function scopedCacheFilePath(filename, home = process.env.HOME ?? os.homedir()) {
+export function scopedCacheFilePath(filename, home = "") {
+  const baseHome = home || resolveHomeDirOrEmpty(process.env, process.platform);
   let dir = process.env.NEXUS_CACHE_DIR;
   if (dir) {
-    const scope = createHash("sha1").update(home).digest("hex").slice(0, 12);
+    const scope = createHash("sha1").update(baseHome).digest("hex").slice(0, 12);
     dir = path.join(dir, scope);
   } else {
-    dir = path.join(home, ".nexus");
+    dir = path.join(baseHome, ".nexus");
   }
   return path.join(dir, filename);
 }

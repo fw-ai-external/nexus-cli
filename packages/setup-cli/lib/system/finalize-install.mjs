@@ -13,6 +13,7 @@ import { isEnabledFireworksHarness, readGlobalConfig } from "../config/global-co
 import { HARNESS } from "../harness/id.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
 import { hasForeignDataDir } from "./data-dir.mjs";
+import { resolveHomeDirOrEmpty } from "./home-dir.mjs";
 import { runRenameMigration } from "./rename-migration.mjs";
 import { ensureCliDependencies, resolveSetupCliDir } from "./ensure-cli-deps.mjs";
 import { formatNexusAutoMoves, isNexusAutoMoveNote, runHarnessForwardMigrations } from "./forward-migrations.mjs";
@@ -77,7 +78,7 @@ export async function refreshModelSources(home) {
  * @returns {Promise<{ notes: string[], migrated: boolean, setupDir: string, renameBlocked: boolean }>}
  */
 export async function finalizeInstallOrUpgrade({
-  home = process.env.HOME ?? "",
+  home = resolveHomeDirOrEmpty(process.env, process.platform),
   installDir = home ? path.join(home, ".nexus/cli") : "",
   setupDir = "",
   log = console.log,

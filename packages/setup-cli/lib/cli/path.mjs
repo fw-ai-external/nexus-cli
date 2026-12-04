@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { stableNodeExec } from "../system/node-exec.mjs";
 
 /**
@@ -11,7 +12,7 @@ import { stableNodeExec } from "../system/node-exec.mjs";
  * when `node` is not on the subprocess PATH — e.g. Claude Code's apiKeyHelper).
  * @param {string} [home]
  */
-export function resolveCliPath(home = process.env.HOME ?? "") {
+export function resolveCliPath(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   const launcher = home ? path.join(home, ".local/bin/nexus") : "";
   if (launcher && existsSync(launcher)) {
     return realpath(launcher);
@@ -31,7 +32,7 @@ export function resolveCliPath(home = process.env.HOME ?? "") {
  * environment — no HOME and no FIREWORKS_API_KEY — so embed `--home`.
  * @param {string} [home]
  */
-export function keyExportCommand(home = process.env.HOME ?? "") {
+export function keyExportCommand(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   const cliPath = resolveCliPath(home);
   const homeFlag = home ? ` --home ${shellQuote(home)}` : "";
   if (cliPath.endsWith(".mjs")) {

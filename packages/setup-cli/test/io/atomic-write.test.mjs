@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { itIfPosix } from "../platform.mjs";
 
 import { writeFileAtomic } from "../../lib/io/atomic-write.mjs";
+import { writeJson } from "../../lib/io/json.mjs";
 
 test("writes file content", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
@@ -44,6 +45,20 @@ itIfPosix("preserves an existing target's mode when mode is omitted", async () =
   await writeFile(target, "old", { mode: 0o600 });
   await writeFileAtomic(target, "new");
   assert.equal((await stat(target)).mode & 0o777, 0o600);
+});
+
+// M2.R12: an empty home must not turn `.nexus` into a relative destination.
+test("refuses a relative .nexus destination (M2.R12)", async () => {
+  const relative = path.join("relative-home", ".nexus", "config.json");
+  await assert.rejects(writeFileAtomic(relative, "x"), (error) => /absolute path/.test(error.message) && error.message.includes(relative));
+  await assert.rejects(writeJson(relative, { a: 1 }), /absolute path/);
+});
+
+test("still writes an absolute .nexus destination", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
+  const target = path.join(dir, ".nexus", "config.json");
+  await writeFileAtomic(target, "x");
+  assert.equal(await readFile(target, "utf8"), "x");
 });
 
 test("leaves no temp files behind", async () => {

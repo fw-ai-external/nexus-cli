@@ -13,6 +13,7 @@ import {
   storeBuiltinFileSecretVerified,
 } from "./builtin-file-secret-store.mjs";
 import { ensureCliDependencies } from "../system/ensure-cli-deps.mjs";
+import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import {
   deletePlaintextSecret,
   hasPlaintextSecret,
@@ -114,7 +115,7 @@ function resolveHome(home) {
   if (home) {
     return home;
   }
-  return process.env.HOME?.trim() ?? "";
+  return resolveHomeDirOrEmpty(process.env, process.platform);
 }
 
 /**
@@ -1028,7 +1029,7 @@ function friendlySecretError(error, home) {
  *   error?: string,
  * }>}
  */
-export async function detectSecretBackend(home = process.env.HOME ?? "") {
+export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   if (useMemoryStore()) {
     return {
       backend: "memory",
