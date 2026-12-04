@@ -73,9 +73,13 @@ export function createSecretFallbackHandlers(deps) {
     const location = secretsFilePath() ?? "~/.local/share/keyring/secrets.json";
     if (!quiet) {
       console.warn(uiWarn(
-        `OS keychain storage was unavailable (${reason}); stored the Fireworks API key `
-          + `in an encrypted file at ${location} (AES-256-GCM, 0600). Run ${accent("nexus update")} once an OS `
-          + "keychain is available to move it back to secure storage.",
+        process.platform === "win32"
+          ? `OS keychain storage was unavailable (${reason}); stored the Fireworks API key `
+            + `in an encrypted file at ${location} (AES-256-GCM). The Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring. `
+            + `Run ${accent("nexus update")} once Windows Credential Manager is available to move it back to secure storage.`
+          : `OS keychain storage was unavailable (${reason}); stored the Fireworks API key `
+            + `in an encrypted file at ${location} (AES-256-GCM, 0600). Run ${accent("nexus update")} once an OS `
+            + "keychain is available to move it back to secure storage.",
       ));
     }
     try {
@@ -125,9 +129,12 @@ export function createSecretFallbackHandlers(deps) {
     deps.clearLastReadError();
     const location = plaintextSecretPath(home) ?? "~/.nexus/.api-key";
     console.warn(uiWarn(
-      `secure storage was unavailable (${reason}); stored the Fireworks API key `
-        + `in a plaintext file at ${location} (0600). Run ${accent("nexus update")} once an OS `
-        + "keychain is available to move it back to secure storage.",
+      process.platform === "win32"
+        ? `secure storage was unavailable (${reason}); stored the Fireworks API key `
+          + `in a plaintext file at ${location}. Run ${accent("nexus update")} once Windows Credential Manager is available to move it back to secure storage.`
+        : `secure storage was unavailable (${reason}); stored the Fireworks API key `
+          + `in a plaintext file at ${location} (0600). Run ${accent("nexus update")} once an OS `
+          + "keychain is available to move it back to secure storage.",
     ));
   }
 

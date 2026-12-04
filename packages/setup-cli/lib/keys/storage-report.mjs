@@ -71,9 +71,23 @@ export function storedKeyMessage(backend) {
   if (backend.backend === "file") {
     const where = backend.location ?? "an encrypted file";
     if (backend.error?.includes("cross-keychain")) {
+      if (process.platform === "win32") {
+        return (
+          `Stored Fireworks API key in an encrypted file at ${where} `
+          + "(AES-256-GCM). The Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring. "
+          + "Re-run `nexus update` to restore Windows Credential Manager support."
+        );
+      }
       return (
         `Stored Fireworks API key in an encrypted file at ${where} `
         + "(AES-256-GCM, 0600). Re-run `nexus update` to restore OS keychain support."
+      );
+    }
+    if (process.platform === "win32") {
+      return (
+        `No OS keychain detected; stored Fireworks API key in an encrypted file at ${where} `
+        + "(AES-256-GCM). The Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring. "
+        + "Enable Windows Credential Manager, then run `nexus update` to move it to the OS keychain."
       );
     }
     return (
@@ -87,6 +101,12 @@ export function storedKeyMessage(backend) {
   }
   if (backend.backend === "plaintext") {
     const where = backend.location ?? "~/.nexus/.api-key";
+    if (process.platform === "win32") {
+      return (
+        `Stored Fireworks API key in a plaintext fallback file at ${where}. `
+        + "Secure storage failed; run `nexus update` when Windows Credential Manager access is restored."
+      );
+    }
     return (
       `Stored Fireworks API key in a plaintext fallback file at ${where} `
       + "(0600). Secure storage failed; run `nexus update` when keychain access is restored."

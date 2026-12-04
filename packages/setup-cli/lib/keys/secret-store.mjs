@@ -1147,7 +1147,9 @@ async function ensureBackendEnv(keychain) {
     if (!nativeId) {
       throw new Error(
         `${formatKeyStorageOverrideHint("keychain")} but no OS keychain was detected on this system. `
-          + "Unset it to allow the encrypted-file fallback, or install a keychain (gnome-keyring + secret-service on Linux).",
+          + (process.platform === "win32"
+            ? "Unset it to allow the encrypted-file fallback (%LOCALAPPDATA%\\Keyring), or enable Windows Credential Manager."
+            : "Unset it to allow the encrypted-file fallback, or install a keychain (gnome-keyring + secret-service on Linux)."),
       );
     }
     applyCrossKeychainBackend(nativeId);
@@ -1196,7 +1198,9 @@ function friendlySecretError(error, home) {
   if (name === "NoKeyringError" || name === "InitError") {
     return new Error(
       "No OS keychain is available and the encrypted-file fallback could not be initialized. "
-        + "Set HOME and ensure ~/.local/share is writable (or set XDG_DATA_HOME), or install a keychain (gnome-keyring + secret-service on Linux).",
+        + (process.platform === "win32"
+  ? "Set HOME to a writable path or enable Windows Credential Manager; the Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring."
+  : "Set HOME and ensure ~/.local/share is writable (or set XDG_DATA_HOME), or install a keychain (gnome-keyring + secret-service on Linux)."),
     );
   }
   if (name === "PasswordSetError") {
@@ -1265,7 +1269,9 @@ export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.e
   ) {
     return {
       backend: "plaintext",
-      label: "Plaintext file (0600, last-resort fallback)",
+      label: process.platform === "win32"
+        ? "Plaintext file (last-resort fallback)"
+        : "Plaintext file (0600, last-resort fallback)",
       location: plaintextSecretPath(home) ?? undefined,
       error: "Secure storage failed earlier; using ~/.nexus/.api-key. Run `nexus update` to move the key to the OS keychain.",
     };
@@ -1371,7 +1377,9 @@ export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.e
   if (plaintextSecretStoreAvailable(home) && await hasPlaintextSecret(home)) {
     return {
       backend: "plaintext",
-      label: "Plaintext file (0600, last-resort fallback)",
+      label: process.platform === "win32"
+        ? "Plaintext file (last-resort fallback)"
+        : "Plaintext file (0600, last-resort fallback)",
       location: plaintextSecretPath(home) ?? undefined,
       error: "Secure storage is unavailable; reading from ~/.nexus/.api-key.",
     };
@@ -1379,7 +1387,9 @@ export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.e
   return {
     backend: "unavailable",
     label: "Unavailable",
-    error: "No secret storage backend is available. Set HOME / XDG_DATA_HOME to a writable path, or install a keychain (gnome-keyring + secret-service on Linux).",
+    error: process.platform === "win32"
+      ? "No secret storage backend is available. Set HOME to a writable path or enable Windows Credential Manager; the Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring."
+      : "No secret storage backend is available. Set HOME / XDG_DATA_HOME to a writable path, or install a keychain (gnome-keyring + secret-service on Linux).",
   };
 }
 
