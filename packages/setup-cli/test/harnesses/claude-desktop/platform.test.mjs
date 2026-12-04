@@ -18,6 +18,7 @@ import {
   buildShimServiceFile,
   buildSystemdUnit,
   createScheduledTask,
+  defaultWin32StartupDir,
   installShimServiceWin32,
   installStartupLauncher,
   isDesktopPlatformSupported,
@@ -36,6 +37,7 @@ import {
   stopShimService,
   stopShimServiceWin32,
   stopSystemdUnit,
+  win32TaskXmlPath,
 } from "../../../lib/harnesses/claude-desktop/platform.mjs";
 import { desktopDataDir, firstPartyDir, thirdPartyDir } from "../../../lib/harnesses/claude-desktop/lineup.mjs";
 import { IS_WINDOWS, slashes } from "../../platform.mjs";
@@ -524,6 +526,10 @@ test("start/stop/status map to schtasks /Run, /End, and /Query and report state"
   const absent = new Error("schtasks failed");
   absent.stderr = "ERROR: The task cannot be found.";
   assert.equal(await statusScheduledTask({ run: fakeRunner({ "schtasks /Query": absent }).run }), null);
+  // The wording schtasks really prints for a task that is not registered.
+  const fileGone = new Error("schtasks failed");
+  fileGone.stderr = "ERROR: The system cannot find the file specified.";
+  assert.equal(await statusScheduledTask({ run: fakeRunner({ "schtasks /Query": fileGone }).run }), null);
 
   const start = fakeRunner();
   await startScheduledTask({ run: start.run, allowSystemChanges: true });
@@ -537,6 +543,7 @@ test("start/stop/status map to schtasks /Run, /End, and /Query and report state"
   const idle = new Error("schtasks failed");
   idle.stderr = "ERROR: The task is not running.";
   await stopScheduledTask({ run: fakeRunner({ "schtasks /End": idle }).run, allowSystemChanges: true });
+  await stopScheduledTask({ run: fakeRunner({ "schtasks /End": fileGone }).run, allowSystemChanges: true });
 }));
 
 test("statusScheduledTask is read-only: it needs no opt-in even under NEXUS_TEST=1", async () => {
@@ -578,6 +585,9 @@ test("the Startup-folder fallback is installed and reported when Task Scheduler 
     const started = fakeRunner({ "schtasks /Query": absent });
     await startShimServiceWin32({ startupDir, run: started.run, allowSystemChanges: true });
     assert.ok(started.calls.some((c) => c.startsWith("cmd.exe /c ")), started.calls.join("\n"));
+    const startCmd = started.calls.find((c) => c.startsWith("cmd.exe /c "));
+    assert.ok(startCmd, started.calls.join("\n"));
+    assert.ok(!startCmd.includes('\\"'), `cmd.exe args must not carry escaped quotes: ${startCmd}`);
     await stopShimServiceWin32({ startupDir, run: fakeRunner({ "schtasks /Query": absent }).run, allowSystemChanges: true });
     await assert.rejects(stat(launcher), /ENOENT/);
   } finally {
@@ -667,3 +677,29 @@ test("darwin and linux keep passing the platform gate without the override", () 
   assert.throws(() => assertDesktopPlatformSupported({ platform: "freebsd", env: {} }), { message: "Claude Desktop support requires macOS or Linux." });
   assert.deepEqual(SUPPORTED_PLATFORMS, ["darwin", "linux"]);
 });
+
+test("win32 handlers default the Startup folder and the task definition path", () => {
+  const startup = defaultWin32StartupDir({ APPDATA: "C:\\Users\\u\\AppData\\Roaming" });
+  assert.equal(
+    slashes(startup),
+    slashes(path.join("C:\\Users\\u\\AppData\\Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup")),
+  );
+  // No %APPDATA%: the home-relative Roaming folder is the fallback.
+  const fallback = defaultWin32StartupDir({}, path.join("C:", "Users", "u"));
+  assert.ok(slashes(fallback).includes("AppData/Roaming"), fallback);
+  const xml = slashes(win32TaskXmlPath(path.join("C:", "home")));
+  assert.ok(xml.endsWith("/.nexus/claude-desktop/shim-task.xml"), xml);
+});
+
+test("startShimService and stopShimService dispatch win32 to schtasks, never launchctl", withoutTestGate(async () => {
+  const query = "Status: Running";
+  const start = fakeRunner({ "schtasks /Query": query });
+  await startShimService(undefined, { platform: "win32", run: start.run, allowSystemChanges: true });
+  assert.ok(start.calls.some((c) => c.startsWith(`schtasks /Run /TN ${SHIM_TASK_NAME}`)), start.calls.join("\n"));
+  assert.ok(!start.calls.some((c) => /launchctl/.test(c)), "launchctl is never reached on win32");
+
+  const stop = fakeRunner({ "schtasks /Query": query });
+  await stopShimService({ platform: "win32", run: stop.run, allowSystemChanges: true });
+  assert.ok(stop.calls.some((c) => c.startsWith(`schtasks /End /TN ${SHIM_TASK_NAME}`)), stop.calls.join("\n"));
+  assert.ok(!stop.calls.some((c) => /launchctl/.test(c)), "launchctl is never reached on win32");
+}));

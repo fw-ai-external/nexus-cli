@@ -14,8 +14,9 @@ import {
   detectConnectors, migrateSkillsPlugin, DEFAULT_MODEL_MAP, firstPartyDir, thirdPartyDir,
   disableProfileLane, egressHosts, enableProfileLane, readProfileStatus, restartShim, shimNotReadyMessage, waitForShim,
   detectShimProfileId, readClaudeDesktopProfileKey, readProfileState, readWrittenProfiles,
-  syncReportLines,
+  shimPlistPath, syncReportLines,
 } from "../../../lib/harnesses/claude-desktop/profile-lane.mjs";
+import { SHIM_TASK_NAME, win32TaskXmlPath } from "../../../lib/harnesses/claude-desktop/platform.mjs";
 import { ensureShimSecret, readShimSecret, shimSecretPath } from "../../../lib/harnesses/claude-desktop/shim-auth.mjs";
 import { migrateClaudeDesktopEgressOnUpgrade } from "../../../lib/harnesses/claude-desktop/upgrade-migrations.mjs";
 import { CAN_SYMLINK, IS_WINDOWS, seedKeychainConfig, withoutEnvFireworksKey } from "../../helpers.mjs";
@@ -34,6 +35,33 @@ const SYMLINKS = { skip: !CAN_SYMLINK && "creating symlinks needs Developer Mode
 async function tempHome() {
   const home = await mkdtemp(path.join(tmpdir(), "fc-profile-lane-"));
   return { home, cleanup: () => rm(home, { recursive: true, force: true }) };
+}
+
+/** Fake command runner: records invocations, replays scripted outputs. */
+function fakeRunner(script = {}) {
+  const calls = [];
+  const run = async (cmd, args) => {
+    const argv = [cmd, ...args];
+    calls.push(argv.join(" "));
+    const key = argv.slice(0, 2).join(" ");
+    const reply = script[key] ?? script[argv.join(" ")];
+    if (reply instanceof Error) throw reply;
+    return { stdout: typeof reply === "string" ? reply : "", stderr: "" };
+  };
+  return { run, calls };
+}
+
+/** Lift the NEXUS_TEST gate for injected fakes only; no real system change. */
+function withoutTestGate(fn) {
+  return async () => {
+    const prev = process.env.NEXUS_TEST;
+    delete process.env.NEXUS_TEST;
+    try {
+      await fn();
+    } finally {
+      if (prev !== undefined) process.env.NEXUS_TEST = prev;
+    }
+  };
 }
 
 async function writeSession(home, deployment, account, name, servers) {
@@ -1933,7 +1961,7 @@ async function seedConnectedLane(home, port = 8811) {
   return dataDir;
 }
 
-test("restartShim rewrites the service file and restarts the shim, leaving the profile alone", async () => {
+test("restartShim rewrites the service file and restarts the shim, leaving the profile alone", { skip: IS_WINDOWS && "win32 covers the scheduled-task path in its own specs" }, async () => {
   const { home, cleanup } = await tempHome();
   try {
     const dataDir = await seedConnectedLane(home);
@@ -1969,7 +1997,7 @@ test("restartShim refuses when Claude Desktop isn't connected, without starting 
   }
 });
 
-test("restartShim reports a shim that still doesn't come up", async () => {
+test("restartShim reports a shim that still doesn't come up", { skip: IS_WINDOWS && "win32 covers the scheduled-task path in its own specs" }, async () => {
   const { home, cleanup } = await tempHome();
   try {
     await seedConnectedLane(home);
@@ -1985,6 +2013,81 @@ test("restartShim reports a shim that still doesn't come up", async () => {
     await cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// win32 shim service: scheduled task via injected schtasks runner (NEXUS_TEST
+// lifted only so the injected fakes stand in for real system changes; no real
+// task is ever created).
+// ---------------------------------------------------------------------------
+
+test("restartShim on win32 rewrites the task definition and starts the shim with schtasks /Run", withoutTestGate(async () => {
+  const { home, cleanup } = await tempHome();
+  try {
+    const dataDir = await seedConnectedLane(home);
+    const stateBefore = await readFile(path.join(dataDir, "profile-state.json"), "utf8");
+    const startupDir = path.join(home, "Startup");
+    await mkdir(startupDir, { recursive: true });
+    const { run, calls } = fakeRunner({ "schtasks /Query": "Status: Running" });
+    await restartShim(home, { allowSystemChanges: true, run, startupDir, wait: async () => {} });
+    assert.ok(calls.some((c) => c.startsWith("schtasks /Create /XML ")), calls.join("\n"));
+    assert.ok(calls.some((c) => c.startsWith(`schtasks /Run /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+    assert.ok(!calls.some((c) => /launchctl|systemctl/.test(c)), calls.join("\n"));
+    // The task definition is the service file: written under the Claude data
+    // dir, never a launchd plist.
+    const xml = await readFile(win32TaskXmlPath(home), "utf16le");
+    assert.match(xml, /shim\.mjs/);
+    await assert.rejects(stat(shimPlistPath(home)), /ENOENT/);
+    assert.equal(await readFile(path.join(dataDir, "profile-state.json"), "utf8"), stateBefore,
+      "the profile is left alone");
+  } finally {
+    await cleanup();
+  }
+}));
+
+test("a first win32 install that fails to start the shim removes the task it created", withoutTestGate(async () => {
+  const { home, cleanup } = await tempHome();
+  try {
+    await seedConnectedLane(home);
+    const startupDir = path.join(home, "Startup");
+    await mkdir(startupDir, { recursive: true });
+    const { run, calls } = fakeRunner({ "schtasks /Query": "Status: Running" });
+    await assert.rejects(
+      restartShim(home, {
+        allowSystemChanges: true, run, startupDir,
+        wait: async () => { throw new Error(shimNotReadyMessage({ port: 8811 })); },
+      }),
+      /did not start on 127\.0\.0\.1:8811/,
+    );
+    assert.ok(calls.some((c) => c.startsWith("schtasks /Create /XML ")), calls.join("\n"));
+    assert.ok(calls.some((c) => c.startsWith(`schtasks /End /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+    assert.ok(calls.some((c) => c.startsWith(`schtasks /Delete /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+    await assert.rejects(stat(win32TaskXmlPath(home)), /ENOENT/, "the task definition goes with the task");
+  } finally {
+    await cleanup();
+  }
+}));
+
+test("off on win32 ends and removes the scheduled task, never touching a launchd file", withoutTestGate(async () => {
+  const { home, cleanup } = await tempHome();
+  const lib = path.join(thirdPartyDir(home), "configLibrary");
+  try {
+    await seedConnectedLane(home);
+    await mkdir(lib, { recursive: true });
+    await writeFile(path.join(lib, "_meta.json"), JSON.stringify({
+      appliedId: "prof-1", entries: [{ id: "prof-1", name: "Fireworks" }],
+    }));
+    const { run, calls } = fakeRunner({ "schtasks /Query": "Status: Running" });
+    await disableProfileLane(home, { allowSystemChanges: true, log: () => {}, run });
+    assert.ok(calls.some((c) => c.startsWith(`schtasks /End /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+    assert.ok(calls.some((c) => c.startsWith(`schtasks /Delete /TN ${SHIM_TASK_NAME}`)), calls.join("\n"));
+    assert.ok(!calls.some((c) => /launchctl|systemctl/.test(c)), calls.join("\n"));
+    assert.equal(await readProfileState(home), null);
+    await assert.rejects(stat(win32TaskXmlPath(home)), /ENOENT/);
+    await assert.rejects(stat(shimPlistPath(home)), /ENOENT/);
+  } finally {
+    await cleanup();
+  }
+}));
 
 test("off undoes an on that failed before the shim service was set up", { skip: process.platform === "win32" }, async () => {
   const { home, cleanup } = await tempHome();

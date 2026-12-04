@@ -6,6 +6,7 @@ import { rm } from "node:fs/promises";
 import { promisify } from "node:util";
 
 import { desktopDataDir } from "./lineup.mjs";
+import { claudeDesktopDataDir } from "./core.mjs";
 import { stableNodeExec } from "../../system/node-exec.mjs";
 
 export { stableNodeExec } from "../../system/node-exec.mjs";
@@ -459,7 +460,9 @@ function firstLine(error) {
 /** True for "that task is not registered", which every mutation treats as done. */
 function taskAbsent(error) {
   const message = String(error?.stderr ?? error?.message ?? "");
-  return /cannot (be )?found|not found|does not (exist|reference)|0x80070001|\(1:/i.test(message);
+  // schtasks prints "ERROR: The system cannot find the file specified." for a
+  // task that is not registered (older wording: "The task cannot be found.").
+  return /cannot (be )?(found|find)|not found|does not (exist|reference)|0x80070001|\(1:/i.test(message);
 }
 
 /**
@@ -516,30 +519,48 @@ export async function removeStartupLauncher(options = {}) {
   return file;
 }
 
+/** Default location of the Startup-folder fallback: the user's Startup folder. */
+export function defaultWin32StartupDir(env = process.env, home = os.homedir()) {
+  const appData = env.APPDATA || path.join(home, "AppData", "Roaming");
+  return path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup");
+}
+
+/** Default task definition path: under the Claude Desktop data directory. */
+export function win32TaskXmlPath(home = os.homedir()) {
+  return path.join(claudeDesktopDataDir(home), "shim-task.xml");
+}
+
 /**
  * Make the shim come back at logon. Task Scheduler is tried first; when policy
  * blocks it, the same command line goes into the user's Startup folder. The
  * returned `mechanism` is what every other win32 handler reads back, so
  * `status` can never report a mechanism that is not installed.
- * @param {Parameters<typeof buildScheduledTaskXml>[0] & { xmlPath: string,
- *   startupDir: string, taskName?: string, run?: typeof runExec,
+ * @param {Parameters<typeof buildScheduledTaskXml>[0] & { xmlPath?: string,
+ *   startupDir?: string, taskName?: string, run?: typeof runExec,
  *   allowSystemChanges?: boolean }} options
+ *   `xmlPath` and `startupDir` are optional; they default to win32TaskXmlPath()
+ *   and defaultWin32StartupDir().
  * @returns {Promise<{ mechanism: "taskscheduler" | "startup-folder", reason?: string }>}
  */
 export async function installShimServiceWin32(options = {}) {
   const taskName = options.taskName ?? SHIM_TASK_NAME;
-  systemChangesAllowed(options);
-  const xml = buildScheduledTaskXml(options);
+  const opts = {
+    ...options,
+    startupDir: options.startupDir ?? defaultWin32StartupDir(),
+    xmlPath: options.xmlPath ?? win32TaskXmlPath(),
+  };
+  systemChangesAllowed(opts);
+  const xml = buildScheduledTaskXml(opts);
   try {
-    await writeTaskDefinition(options.xmlPath, xml);
-    await createScheduledTask(options.xmlPath, { ...options, taskName });
+    await writeTaskDefinition(opts.xmlPath, xml);
+    await createScheduledTask(opts.xmlPath, { ...opts, taskName });
     // Both mechanisms live: the logon would start the shim twice.
-    await removeStartupLauncher({ ...options, taskName }).catch(() => {});
+    await removeStartupLauncher({ ...opts, taskName }).catch(() => {});
     return { mechanism: "taskscheduler" };
   } catch (error) {
     if (!schedulerBlocked(error)) throw error;
-    await installStartupLauncher({ ...options, taskName });
-    await removeScheduledTask({ ...options, taskName }).catch(() => {});
+    await installStartupLauncher({ ...opts, taskName });
+    await removeScheduledTask({ ...opts, taskName }).catch(() => {});
     return { mechanism: "startup-folder", reason: firstLine(error) };
   }
 }
@@ -622,8 +643,9 @@ async function hasStartupLauncher(options = {}) {
  * @param {{ taskName?: string, startupDir?: string, run?: typeof runExec }} [options]
  */
 export async function statusShimServiceWin32(options = {}) {
-  const task = await statusScheduledTask(options);
-  const startupLauncher = await hasStartupLauncher(options);
+  const opts = { ...options, startupDir: options.startupDir ?? defaultWin32StartupDir() };
+  const task = await statusScheduledTask(opts);
+  const startupLauncher = await hasStartupLauncher(opts);
   return {
     ...(task ?? {}),
     registered: Boolean(task?.registered),
@@ -635,13 +657,15 @@ export async function statusShimServiceWin32(options = {}) {
 
 /** Start the shim through whichever mechanism `on` installed. */
 export async function startShimServiceWin32(options = {}) {
-  const status = await statusShimServiceWin32(options);
-  if (status.mechanism === "taskscheduler") return startScheduledTask(options);
+  const opts = { ...options, startupDir: options.startupDir ?? defaultWin32StartupDir() };
+  const status = await statusShimServiceWin32(opts);
+  if (status.mechanism === "taskscheduler") return startScheduledTask(opts);
   if (status.mechanism === "startup-folder") {
-    systemChangesAllowed(options);
-    const run = options.run ?? runExec;
-    const file = await startupLauncherPath(options.startupDir, options.taskName);
-    await run("cmd.exe", ["/c", `"${file}"`], {
+    systemChangesAllowed(opts);
+    const run = opts.run ?? runExec;
+    const file = await startupLauncherPath(opts.startupDir, opts.taskName);
+    // Pass the launcher path bare because execFile quotes it and cmd.exe rejects escaped quotes.
+    await run("cmd.exe", ["/c", file], {
       timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES,
     });
     return { mechanism: status.mechanism };
@@ -659,13 +683,14 @@ export async function startShimServiceWin32(options = {}) {
  *   allowSystemChanges?: boolean }} [options]
  */
 export async function stopShimServiceWin32(options = {}) {
-  const status = await statusShimServiceWin32(options);
+  const opts = { ...options, startupDir: options.startupDir ?? defaultWin32StartupDir() };
+  const status = await statusShimServiceWin32(opts);
   if (status.mechanism === "taskscheduler") {
-    await stopScheduledTask(options);
+    await stopScheduledTask(opts);
     return { mechanism: status.mechanism };
   }
   if (status.mechanism === "startup-folder") {
-    await removeStartupLauncher(options);
+    await removeStartupLauncher(opts);
     return { mechanism: status.mechanism };
   }
   return { mechanism: "none" };
@@ -681,6 +706,9 @@ export function buildShimServiceFile(args, { platform = process.platform } = {})
 
 export async function startShimService(servicePath, options = {}) {
   const platform = options.platform ?? process.platform;
+  // Windows has no POSIX uid and no launchd/systemd: the win32 handlers run
+  // schtasks instead, so process.getuid is never reached on that platform.
+  if (platform === "win32") return startShimServiceWin32(options);
   return platform === "linux"
     ? startSystemdUnit(servicePath, options)
     : startLaunchAgent(servicePath, options);
@@ -688,6 +716,7 @@ export async function startShimService(servicePath, options = {}) {
 
 export async function stopShimService(options = {}) {
   const platform = options.platform ?? process.platform;
+  if (platform === "win32") return stopShimServiceWin32(options);
   return platform === "linux"
     ? stopSystemdUnit(options)
     : stopLaunchAgent(options);
