@@ -5,6 +5,7 @@ import { readGlobalConfig } from "../../config/global-config.mjs";
 import { promptSelect } from "../../ui/prompt.mjs";
 import { accent, bold, dim } from "../../ui.mjs";
 import { readLocalVersion } from "../../system/version.mjs";
+import { ensureLauncher } from "../../system/launchers.mjs";
 import { runHarnessCommand } from "./harness.mjs";
 import { printHelp } from "./global.mjs";
 
@@ -242,5 +243,45 @@ export async function runLauncherCommand(ctx, overrides = {}) {
       : `nexus ${picked.id}${action.noun ? ` ${action.noun}` : ""} ${action.verb}`;
     teachFastPath(output, directCommand);
     return;
+  }
+}
+
+/**
+ * Hidden internal command the Windows installer calls once the CLI is on disk:
+ * `nexus internal install-launchers --home <path> --launcher-dir <path>`.
+ * ensureLauncher is the same writer the finalize and update paths use, so one
+ * call writes the launchers, the user Path entry, and the install record, and
+ * a second call changes nothing.
+ *
+ * Exit codes: 0 on success, 1 on refusal (a foreign launcher, a bad path) or
+ * on a platform where the Windows launchers do not apply.
+ *
+ * @param {string|undefined} subcommand
+ * @param {import("../../harness/types.mjs").HarnessContext & { launcherDir?: string }} ctx
+ * @param {NodeJS.WriteStream} [output] test seam; production callers pass nothing.
+ */
+export async function runInternalCommand(subcommand, ctx, output = process.stdout) {
+  if (subcommand !== "install-launchers") {
+    output.write(`Unknown internal command: ${subcommand ?? "(missing)"}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  if (process.platform !== "win32") {
+    output.write("nexus launchers are Windows-only.\n");
+    process.exitCode = 1;
+    return;
+  }
+  const home = ctx.home || "";
+  if (!home) {
+    output.write("HOME is not set; internal install-launchers requires --home.\n");
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const result = await ensureLauncher(home, { launcherDir: ctx.launcherDir });
+    output.write(`Launcher installed: ${result.launcherDir}\n`);
+  } catch (error) {
+    output.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
   }
 }
