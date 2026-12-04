@@ -374,6 +374,35 @@ describe("parseCli", () => {
       /Unexpected model subcommand: select.*Run: nexus help/,
     );
   });
+
+  it("parses the hidden installer flags on internal install-launchers", () => {
+    const parsed = parseCli(["internal", "install-launchers", "--no-path", "--with-profile"]);
+    assert.equal(parsed.kind, "global");
+    assert.equal(parsed.command, "internal");
+    assert.equal(parsed.internalSubcommand, "install-launchers");
+    assert.equal(parsed.ctx.noPath, true);
+    assert.equal(parsed.ctx.withProfile, true);
+  });
+
+  it("refuses --no-path and --with-profile outside internal install-launchers", () => {
+    assert.throws(() => parseCli(["status", "--no-path"]), /--no-path applies only to/);
+    assert.throws(() => parseCli(["status", "--with-profile"]), /--with-profile applies only to/);
+  });
+
+  it("refuses a duplicate installer flag", () => {
+    assert.throws(
+      () => parseCli(["internal", "install-launchers", "--no-path", "--no-path"]),
+      /--no-path applies only to/,
+    );
+  });
+
+  it("keeps the installer flags out of help", () => {
+    // parseCli never advertises them; the help text check lives in
+    // install-launchers.test.mjs. Here only the parse contract is pinned.
+    const parsed = parseCli(["internal", "install-launchers"]);
+    assert.equal(parsed.ctx.noPath, undefined);
+    assert.equal(parsed.ctx.withProfile, undefined);
+  });
 });
 
 describe("parseCli typo suggestions", () => {

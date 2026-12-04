@@ -328,8 +328,12 @@ export async function writeWindowsLaunchers(home, options = {}) {
  * it is a no-op: it returns `{ skipped: true, reason: "windows-only" }` and
  * performs no filesystem, Path, registry, or record writes.
  *
+ * With `options.skipPathEntry` set, the user Path entry is never touched:
+ * the launchers and the record are still written, and the record reports
+ * `pathEntryAdded: false`. This is the installer's `--no-path` contract.
+ *
  * @param {string} home
- * @param {{launcherDir?: string, cliPath?: string, nodePath?: string, installRoot?: string}} [options]
+ * @param {{launcherDir?: string, cliPath?: string, nodePath?: string, installRoot?: string, skipPathEntry?: boolean}} [options]
  * @returns {Promise<{launcherDir: string, pathEntry: string, pathEntryScope: string, pathEntryAdded: boolean, launchers: string[], record: object} | {skipped: true, reason: string}>}
  */
 export async function ensureLauncher(home, options = {}) {
@@ -337,7 +341,10 @@ export async function ensureLauncher(home, options = {}) {
     return { skipped: true, reason: "windows-only" };
   }
   const result = await writeWindowsLaunchers(home, options);
-  const pathResult = await addUserPathEntry(result.launcherDir);
+  // `--no-path` (installer) still records the install, but never touches Path.
+  const pathResult = options.skipPathEntry === true
+    ? { changed: false, value: "" }
+    : await addUserPathEntry(result.launcherDir);
   const record = {
     schemaVersion: 1,
     version: windowsCliVersion(),
