@@ -40,6 +40,7 @@ const SKIP_UPDATE_CHECK_COMMANDS = new Set([
   "version",
   "banner",
   "finalize-install",
+  "internal",
 ]);
 
 export { isUpgradePromptSnoozed } from "./update-cache.mjs";

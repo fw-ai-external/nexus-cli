@@ -56,7 +56,7 @@ import { finalizeInstallOrUpgrade } from "../../system/finalize-install.mjs";
 import { runUpgradeFinalize } from "../../system/upgrade-finalize.mjs";
 import { downloadCliTarball, fetchLatestVersion, fetchPinnedRelease, isReleaseVersion } from "../../system/tarball-update.mjs";
 import { runtimeDepsInstalled } from "../../system/ensure-cli-deps.mjs";
-import { COMMAND, ownedLaunchers } from "../../system/launchers.mjs";
+import { COMMAND, ensureLauncher, ownedLaunchers } from "../../system/launchers.mjs";
 import {
   DATA_DIRNAME,
   hasForeignDataDir,
@@ -832,6 +832,19 @@ async function runTarballUpdate({
   }
   await rm(previous, { recursive: true, force: true });
 
+  // Rebake the Windows launchers against the release that just took its place:
+  // both the CLI entry the launchers point at and the recorded version moved
+  // with the swap. ensureLauncher is a no-op off win32 and rewrites nothing
+  // when the launchers already match.
+  if (home) {
+    try {
+      await ensureLauncher(home);
+    } catch {
+      // Best-effort: the new install is already in place and usable, so a
+      // launcher rebake failure must not fail the update.
+    }
+  }
+
   // Finalize first: it runs the rename and the harness migrations the new
   // version needs. Only once it completes is the update done, so success
   // and the release notes print after it, not before.
@@ -1559,6 +1572,12 @@ export async function runGlobalCommand(parsed) {
   if (command === "launcher") {
     const { runLauncherCommand } = await import("./launcher.mjs");
     await runLauncherCommand(ctx);
+    return;
+  }
+
+  if (command === "internal") {
+    const { runInternalCommand } = await import("./launcher.mjs");
+    await runInternalCommand(parsed.internalSubcommand, ctx);
     return;
   }
 

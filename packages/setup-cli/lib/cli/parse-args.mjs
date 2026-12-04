@@ -321,6 +321,16 @@ function parseFlagsAndPositionals(argv) {
     }
 
     let consumed;
+    // Hidden plumbing flag: only `internal install-launchers` takes it, so it
+    // is refused everywhere else instead of becoming a global flag.
+    if (arg === "--launcher-dir") {
+      if (positional[0] !== "internal" || ctx.launcherDir) {
+        throw new Error("--launcher-dir applies only to `nexus internal install-launchers`.");
+      }
+      ctx.launcherDir = requireValue(arg, next);
+      i += 1;
+      continue;
+    }
     try {
       consumed = applyGlobalFlag(ctx, arg, next);
     } catch (error) {
@@ -513,6 +523,19 @@ export function parseCli(argv) {
       throw new Error(`usage-data does not accept positional arguments. ${helpHint()}`);
     }
     return { kind: "global", command: "usage-data", ctx };
+  }
+
+  // Hidden internal plumbing for the Windows installer: kept out of
+  // GLOBAL_COMMANDS so it never shows up in help or did-you-mean suggestions.
+  if (first === "internal") {
+    const subcommand = rest[0];
+    if (subcommand !== "install-launchers") {
+      throw new Error(`Unknown internal command: ${subcommand ?? "(missing)"}. ${helpHint()}`);
+    }
+    if (rest.length > 1) {
+      throw new Error(`internal ${subcommand} does not accept positional arguments. ${helpHint()}`);
+    }
+    return { kind: "global", command: "internal", internalSubcommand: subcommand, ctx };
   }
 
   if (GLOBAL_COMMANDS.has(first)) {
