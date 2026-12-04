@@ -2,65 +2,39 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
+import { listProcesses } from "./process-inspect.mjs";
 import { windowsSystem32 } from "./win-command.mjs";
 
 const execFileAsync = promisify(execFile);
-function processQuery(root, pid, ppid) {
-  const config = Buffer.from(JSON.stringify({ root, pid, ppid, commandPattern: commandPathPattern(root) }), "utf8").toString("base64");
+
+/**
+ * Loaded-module inspection for candidate PIDs: list every module whose file
+ * lives under the CLI install root. Kept separate from the process scan
+ * (process-inspect.mjs) because only this step needs per-module detail.
+ */
+function moduleQuery(root, pids) {
+  const config = Buffer.from(JSON.stringify({ root, pids }), "utf8").toString("base64");
   return `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $config = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${config}')) | ConvertFrom-Json
 $root = $config.root.TrimEnd('\\') + '\\'
-$commandPath = [regex]::new($config.commandPattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-$processes = @(Get-CimInstance Win32_Process -OperationTimeoutSec 3 -ErrorAction Stop |
-  Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine)
-$desktop = @{}
-foreach ($record in $processes) {
-  if ($record.Name -ieq 'nexus-desktop.exe') { $desktop[[int]$record.ProcessId] = $true }
-}
-$candidates = @{}
-foreach ($record in $processes) {
-  if ($record.ProcessId -eq $config.pid) { continue }
-  $executable = ([string]$record.ExecutablePath).Replace('/', '\\')
-  $command = ([string]$record.CommandLine).Replace('/', '\\')
-  $managedExecutable = $executable -ieq $config.root -or $executable.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
-  $managedCommand = $commandPath.IsMatch($command)
-  $suspect = $desktop.ContainsKey([int]$record.ProcessId) -or $desktop.ContainsKey([int]$record.ParentProcessId) -or
-    $managedExecutable -or ($record.ProcessId -ne $config.ppid -and $managedCommand)
-  if ($suspect -or $record.Name -imatch '^node(?:\\.exe)?$' -or $managedCommand) {
-    $candidates[[int]$record.ProcessId] = [bool]$suspect
-  }
-}
-$native = @{}
-if ($candidates.Count -gt 0) {
-  try {
-    Get-Process -Id @($candidates.Keys) -ErrorAction SilentlyContinue | ForEach-Object { $native[$_.Id] = $_ }
-  } catch {}
-}
-$rows = @($processes | ForEach-Object {
-  $record = $_
+$rows = @()
+foreach ($procId in @($config.pids)) {
   $modules = @()
   $failed = $false
-  if ($candidates.ContainsKey([int]$record.ProcessId)) {
-    try {
-      $live = $native[[int]$record.ProcessId]
-      if ($null -eq $live) { throw 'Candidate process unavailable' }
-      $loaded = $live.Modules
-      if ($null -eq $loaded) { throw 'Candidate modules unavailable' }
-      $modules = @($loaded |
-        Where-Object { $_.FileName -and $_.FileName.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } |
-        ForEach-Object { $_.FileName })
-    } catch {
-      $failed = $candidates[[int]$record.ProcessId]
-    }
+  try {
+    $live = Get-Process -Id $procId -ErrorAction Stop
+    $loaded = $live.Modules
+    if ($null -eq $loaded) { throw 'Candidate modules unavailable' }
+    $modules = @($loaded |
+      Where-Object { $_.FileName -and $_.FileName.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } |
+      ForEach-Object { $_.FileName })
+  } catch {
+    $failed = $true
   }
-  [PSCustomObject]@{
-    ProcessId = $record.ProcessId; ParentProcessId = $record.ParentProcessId; Name = $record.Name
-    ExecutablePath = $record.ExecutablePath; CommandLine = $record.CommandLine
-    ModulePaths = $modules; ModuleInspectionFailed = $failed
-  }
-})
+  $rows += [PSCustomObject]@{ ProcessId = $procId; ModulePaths = @($modules); ModuleInspectionFailed = $failed }
+}
 ConvertTo-Json -InputObject $rows -Depth 4 -Compress
 `;
 }
@@ -78,16 +52,6 @@ function processName(value) {
   return value.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 160);
 }
 
-function validProcess(row) {
-  return row && Number.isSafeInteger(row.ProcessId) && row.ProcessId >= 0
-    && Number.isSafeInteger(row.ParentProcessId) && row.ParentProcessId >= 0
-    && typeof row.Name === "string" && row.Name.length > 0
-    && (row.ExecutablePath === null || typeof row.ExecutablePath === "string")
-    && (row.CommandLine === null || typeof row.CommandLine === "string")
-    && Array.isArray(row.ModulePaths) && row.ModulePaths.every((file) => typeof file === "string")
-    && typeof row.ModuleInspectionFailed === "boolean";
-}
-
 function managedCliReference(row, root, commandPath, ppid) {
   const executable = normalized(row.ExecutablePath ?? "");
   return executable === root || executable.startsWith(root + "\\")
@@ -97,6 +61,20 @@ function managedCliReference(row, root, commandPath, ppid) {
 function desktopProcess(row, byPid) {
   return /^nexus-desktop(?:\.exe)?$/i.test(row.Name)
     || /^nexus-desktop(?:\.exe)?$/i.test(byPid.get(row.ParentProcessId)?.Name ?? "");
+}
+
+/**
+ * A process is worth a loaded-module check when it looks related to Nexus:
+ * desktop parent/name, an executable or command line under the install root,
+ * or a plain node host.
+ */
+function candidateProcess(row, byPid, root, commandPath, ppid) {
+  const executable = normalized(row.ExecutablePath ?? "");
+  const managedExecutable = executable === root || executable.startsWith(root + "\\");
+  const managedCommand = commandPath.test(normalized(row.CommandLine ?? ""));
+  const suspect = desktopProcess(row, byPid) || managedExecutable
+    || (row.ProcessId !== ppid && managedCommand);
+  return suspect || managedCommand || /^node(?:\.exe)?$/i.test(row.Name);
 }
 
 export function findManagedCliProcesses(home, rows, { pid = process.pid, ppid = process.ppid } = {}) {
@@ -115,36 +93,109 @@ export function findManagedCliProcesses(home, rows, { pid = process.pid, ppid = 
   }));
 }
 
+/**
+ * Managed image names: the desktop app and the executable running the CLI.
+ * With tasklist alone these names are the provable set.
+ */
+function managedImageNames() {
+  return new Set(["nexus-desktop.exe", path.win32.basename(process.execPath).toLowerCase()]);
+}
+
+/**
+ * Fail closed before uninstalling on Windows: every other process that uses
+ * ~/.nexus/cli (loaded modules, managed image name, desktop parentage) must
+ * stop first. Returns { moduleInspection } — false means only tasklist
+ * worked, so loaded modules could not be checked. Throws on any proven
+ * blocker; when no inspection tool works the error carries .failures (or
+ * .tool) so callers can name the failed tools.
+ */
 export async function assertWindowsUninstallSafe(home, {
   platform = process.platform,
   pid = process.pid,
   ppid = process.ppid,
   env = process.env,
   run = execFileAsync,
+  list = listProcesses,
 } = {}) {
-  if (platform !== "win32") return;
-  let rows;
+  if (platform !== "win32") return { moduleInspection: true };
+  const root = path.win32.normalize(path.join(home, ".nexus", "cli"));
+  const rootNorm = normalized(root);
+  const commandPath = new RegExp(commandPathPattern(rootNorm), "i");
+  let listed;
   try {
-    const powershell = path.win32.join(windowsSystem32({ env }), "WindowsPowerShell", "v1.0", "powershell.exe");
-    const root = path.win32.normalize(path.join(home, ".nexus", "cli"));
-    const { stdout } = await run(powershell, [
-      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(processQuery(root, pid, ppid), "utf16le").toString("base64"),
-    ], { encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024, cwd: path.win32.dirname(windowsSystem32({ env })) });
-    rows = JSON.parse(stdout.replace(/^\uFEFF/, ""));
-    if (!Array.isArray(rows) || !rows.every(validProcess)) throw new Error("Invalid process listing");
-  } catch {
+    listed = await list();
+  } catch (error) {
+    // Every inspection tool failed or timed out: stay fail-closed and let the
+    // caller name the failed tools.
+    if (error && (Array.isArray(error.failures) || error.tool)) throw error;
     throw new Error("Cannot safely uninstall Nexus CLI: Windows process inspection failed or timed out. Quit Nexus Desktop and any other Nexus CLI processes, then rerun `nexus uninstall`. Uninstall stopped before file cleanup.");
+  }
+  // tasklist rows are flagged moduleInspection:false; PowerShell rows omit it.
+  const moduleInspectionAvailable = !listed.some((proc) => proc.moduleInspection === false);
+  const rows = listed.map((proc) => ({
+    ProcessId: Number(proc.pid),
+    ParentProcessId: proc.parentPid == null ? -1 : Number(proc.parentPid),
+    Name: proc.name ?? "",
+    ExecutablePath: proc.executablePath ?? null,
+    CommandLine: proc.commandLine ?? null,
+    ModulePaths: [],
+    ModuleInspectionFailed: false,
+  }));
+  const byPid = new Map(rows.map((row) => [row.ProcessId, row]));
+
+  if (moduleInspectionAvailable) {
+    const candidateIds = rows
+      .filter((row) => row.ProcessId !== pid && candidateProcess(row, byPid, rootNorm, commandPath, ppid))
+      .map((row) => row.ProcessId);
+    if (candidateIds.length > 0) {
+      try {
+        const powershell = path.win32.join(windowsSystem32({ env }), "WindowsPowerShell", "v1.0", "powershell.exe");
+        const { stdout } = await run(powershell, [
+          "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(moduleQuery(root, candidateIds), "utf16le").toString("base64"),
+        ], { encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024, cwd: path.win32.dirname(windowsSystem32({ env })) });
+        const inspected = JSON.parse(stdout.replace(/^\uFEFF/, ""));
+        const byId = new Map((Array.isArray(inspected) ? inspected : []).map((entry) => [entry.ProcessId, entry]));
+        for (const row of rows) {
+          const entry = byId.get(row.ProcessId);
+          if (!entry) continue;
+          if (Array.isArray(entry.ModulePaths)) row.ModulePaths = entry.ModulePaths;
+          if (typeof entry.ModuleInspectionFailed === "boolean") row.ModuleInspectionFailed = entry.ModuleInspectionFailed;
+        }
+      } catch {
+        for (const row of rows) {
+          if (candidateIds.includes(row.ProcessId)) row.ModuleInspectionFailed = true;
+        }
+      }
+    }
   }
 
   const blockers = findManagedCliProcesses(home, rows, { pid, ppid });
-  const root = normalized(path.win32.normalize(path.join(home, ".nexus", "cli")));
-  const commandPath = new RegExp(commandPathPattern(root), "i");
-  const byPid = new Map(rows.map((row) => [row.ProcessId, row]));
-  if (blockers.length === 0 && rows.some((row) => row.ProcessId !== pid && row.ModuleInspectionFailed
-    && (desktopProcess(row, byPid) || managedCliReference(row, root, commandPath, ppid)))) {
-    throw new Error("Cannot safely uninstall Nexus CLI: Windows could not inspect a candidate process's loaded modules. Quit Nexus Desktop and other Nexus CLI processes, then rerun `nexus uninstall`.");
+  // Managed image names are proven blockers too (desktop app, CLI executable).
+  const managedImages = managedImageNames();
+  const blocked = new Set(blockers.map((row) => row.pid));
+  for (const row of rows) {
+    if (row.ProcessId === pid || row.ProcessId === ppid) continue;
+    if (!managedImages.has((row.Name ?? "").toLowerCase())) continue;
+    if (blocked.has(row.ProcessId)) continue;
+    blocked.add(row.ProcessId);
+    blockers.push({
+      pid: row.ProcessId,
+      name: processName(row.Name),
+      parentPid: row.ParentProcessId,
+      desktop: desktopProcess(row, byPid),
+    });
   }
-  if (blockers.length === 0) return;
+
+  if (blockers.length === 0) {
+    if (!moduleInspectionAvailable) return { moduleInspection: false };
+    if (rows.some((row) => row.ProcessId !== pid && row.ModuleInspectionFailed
+      && (desktopProcess(row, byPid) || managedCliReference(row, rootNorm, commandPath, ppid)))) {
+      const error = new Error("Cannot safely uninstall Nexus CLI: Windows could not inspect a candidate process's loaded modules. Quit Nexus Desktop and other Nexus CLI processes, then rerun `nexus uninstall`.");
+      error.code = "MODULE_INSPECTION_UNAVAILABLE";
+      throw error;
+    }
+    return { moduleInspection: true };
+  }
   const details = blockers.map((row) => `  ${row.name} (PID ${row.pid}${row.desktop ? "; Nexus Desktop" : ""})`).join("\n");
   const action = blockers.some((row) => row.desktop)
     ? "Quit Nexus Desktop and any other listed processes"
