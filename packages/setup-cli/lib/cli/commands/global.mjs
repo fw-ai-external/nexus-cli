@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
 import { resolveHomeDirOrEmpty } from "../../system/home-dir.mjs";
 import { npmCommand, safeCommand } from "../../system/win-command.mjs";
-import { removeUninstallPaths } from "../../system/windows-uninstall.mjs";
+import { removeUninstallPaths, removeWindowsUninstallEntry } from "../../system/windows-uninstall.mjs";
+import { readWindowsInstallRecord, removeUserPathEntry } from "../../system/windows-path-env.mjs";
+import { removePowerShellHook } from "../../io/powershell-profile.mjs";
 import { assertWindowsUninstallSafe } from "../../system/windows-uninstall-processes.mjs";
 import {
   DEFAULT_DATA_DIR,
@@ -736,6 +738,43 @@ function npmGlobalPackageFromEntry(entryPath) {
     return rest[0];
   }
   return null;
+}
+
+// The npm-global package name this CLI publishes under. Only this package's
+// shims are ever removed by uninstall.
+const NPM_GLOBAL_PACKAGE = "@nexus/cli";
+
+/**
+ * npm-global shims owned by the running package. A candidate is only returned
+ * when it exists and its text points at this package's node_modules directory,
+ * so another package's shim is never touched.
+ * @param {string} [entryPath] running entry (default process.argv[1])
+ * @returns {Promise<string[]>}
+ */
+async function ownedNpmShims(entryPath = process.argv[1]) {
+  const pkg = npmGlobalPackageFromEntry(entryPath);
+  if (pkg !== NPM_GLOBAL_PACKAGE) return [];
+  const parts = path.resolve(entryPath).split(path.sep);
+  const nodeModulesIndex = parts.lastIndexOf("node_modules");
+  if (nodeModulesIndex < 0) return [];
+  const prefix = parts.slice(0, nodeModulesIndex).join(path.sep);
+  const packageDir = path.join(prefix, "node_modules", pkg);
+  const candidates = process.platform === "win32"
+    ? [`${COMMAND}.cmd`, `${COMMAND}.ps1`]
+    : [`..${path.sep}bin${path.sep}${COMMAND}`];
+  const shims = [];
+  for (const candidate of candidates) {
+    const file = path.join(prefix, candidate);
+    try {
+      const content = await readFile(file, "utf8");
+      const haystack = process.platform === "win32" ? content.toLowerCase() : content;
+      const needle = process.platform === "win32" ? packageDir.toLowerCase() : packageDir;
+      if (haystack.includes(needle)) shims.push(file);
+    } catch {
+      // Missing or unreadable: not ours to remove.
+    }
+  }
+  return shims;
 }
 
 // Windows reports a directory or file another program holds open as EPERM,
@@ -1502,6 +1541,11 @@ function unrecordedLegacyAside(home, recordedAsideDirs = setAsideDirs(home)) {
  * @param {{
  *   skipPerHarnessDirs?: Set<string>,
  *   reportStep?: (label: string) => Promise<void> | void,
+ *   cleanupPaths?: typeof removeUninstallPaths,
+ *   readInstallRecord?: (home: string) => Promise<object | null>,
+ *   removePathEntry?: (dir: string) => Promise<unknown>,
+ *   removeProfileHook?: (home: string) => Promise<boolean>,
+ *   entryPath?: string,
  * }} [opts]  `skipPerHarnessDirs`: harness dirs already removed by the
  *   interactive path (the non-interactive path removes all). Interactive runs
  *   only reach this function when every restore succeeded, so the skip set holds
@@ -1510,10 +1554,39 @@ function unrecordedLegacyAside(home, recordedAsideDirs = setAsideDirs(home)) {
  *   cleanup step so the interactive path can tick a checklist.
  * @returns {Promise<{ path: string, message: string }[]>} removal failures
  */
-async function removeFireConnectFiles(home, removeCatalog, { skipPerHarnessDirs, reportStep, cleanupPaths = removeUninstallPaths } = {}) {
+async function removeFireConnectFiles(home, removeCatalog, {
+  skipPerHarnessDirs, reportStep, cleanupPaths = removeUninstallPaths,
+  readInstallRecord = readWindowsInstallRecord,
+  removePathEntry = removeUserPathEntry,
+  removeProfileHook = removePowerShellHook,
+  entryPath = process.argv[1],
+} = {}) {
   const aside = unrecordedLegacyAside(home);
+
+  // The Windows install record lives under ~/.nexus, so read it BEFORE the
+  // install root is deleted. The recorded PATH entry is removed here, in the
+  // main process — never in the deferred worker. removeUserPathEntry drops
+  // only an exact case-insensitive match, keeps every other entry and its
+  // order, and broadcasts WM_SETTINGCHANGE.
+  let record = null;
+  try {
+    record = await readInstallRecord(home);
+  } catch {
+    record = null;
+  }
+  if (record && typeof record.pathEntry === "string" && record.pathEntry !== "") {
+    await removePathEntry(record.pathEntry).catch(() => {});
+  }
+
   await removeShellEnvHook(home).catch(() => {});
   await reportStep?.("Shell environment hook");
+
+  if (process.platform === "win32") {
+    // Remove the managed marker block from $PROFILE.CurrentUserAllHosts only;
+    // every other line stays byte-identical.
+    await removeProfileHook(home).catch(() => {});
+    await reportStep?.("PowerShell profile hook");
+  }
 
   await deleteSecret(home);
   await reportStep?.("Stored API key");
@@ -1526,9 +1599,40 @@ async function removeFireConnectFiles(home, removeCatalog, { skipPerHarnessDirs,
     ...(removeCatalog ? [path.join(home, CODEX_CATALOG_RELATIVE_PATH)] : []),
     globalConfigPath(home),
     ...await installFootprint(home),
+    // npm-global shims of this package only; content-verified, so another
+    // package's shim is never removed.
+    ...await ownedNpmShims(entryPath),
   ];
 
-  const { failures: removalFailures, deferred } = await cleanupPaths(home, pathsToRemove);
+  // Recorded Windows launchers: remove the recorded files. The launcher dir is
+  // removed only when it holds nothing but recorded launchers — a dir with
+  // another file stays. When the whole dir is ours it is deferred, because a
+  // .cmd this process was launched from stays locked until exit; the deferred
+  // worker then removes the dir (and the files inside it) after exit.
+  const deferPaths = [];
+  if (record && typeof record.launcherDir === "string" && record.launcherDir !== "" && Array.isArray(record.launchers)) {
+    const launcherFiles = record.launchers
+      .filter((name) => typeof name === "string" && name !== "" && !name.includes("/") && !name.includes("\\"))
+      .map((name) => path.join(record.launcherDir, name));
+    if (launcherFiles.length > 0) {
+      let entries = [];
+      try {
+        entries = await readdir(record.launcherDir);
+      } catch {
+        entries = [];
+      }
+      const onlyRecorded = entries.every((name) => launcherFiles.includes(path.join(record.launcherDir, name)));
+      if (onlyRecorded) {
+        pathsToRemove.push(record.launcherDir);
+        deferPaths.push(record.launcherDir);
+      } else {
+        pathsToRemove.push(...launcherFiles);
+        deferPaths.push(...launcherFiles);
+      }
+    }
+  }
+
+  const { failures: removalFailures, deferred } = await cleanupPaths(home, pathsToRemove, { deferPaths });
   if (aside.looksNexus) {
     if (aside.keyFiles.length > 0) {
       const keyFileNames = aside.keyFiles.map((keyFile) => path.basename(keyFile)).join(", ");
@@ -1839,6 +1943,13 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
       }
       : undefined,
   });
+
+  // Optional HKCU uninstall entry: removed here in the main process, and only
+  // when file cleanup fully succeeded — a failed cleanup leaves the app in
+  // place, so the entry must stay. Best effort; never fails the uninstall.
+  if (removalFailures.length === 0) {
+    await removeWindowsUninstallEntry().catch(() => {});
+  }
 
   if (interactive && removalFailures.length === 0 && offErrors.length === 0) {
     printFarewell(restoredLabels);
