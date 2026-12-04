@@ -22,9 +22,24 @@ function resolvedHomeDir() {
 }
 
 /**
+ * Root override for an isolated win32 `--home` session (M4-I2).
+ * secret-store.mjs sets NEXUS_KEYRING_ROOT inside withHomeScopedEnv so the
+ * encrypted store and its key file stay inside the explicit home tree.
+ * Empty when no isolation applies; default roots are unchanged.
+ * @returns {string}
+ */
+function isolatedRoot() {
+  return process.env.NEXUS_KEYRING_ROOT?.trim() ?? "";
+}
+
+/**
  * @returns {string}
  */
 function configRoot() {
+  const isolated = isolatedRoot();
+  if (isolated) {
+    return isolated;
+  }
   if (process.env.XDG_CONFIG_HOME) {
     return path.join(process.env.XDG_CONFIG_HOME, "keyring");
   }
@@ -39,6 +54,10 @@ function configRoot() {
  * @returns {string}
  */
 export function fileDataRoot() {
+  const isolated = isolatedRoot();
+  if (isolated) {
+    return isolated;
+  }
   if (process.env.XDG_DATA_HOME) {
     return path.join(process.env.XDG_DATA_HOME, "keyring");
   }
