@@ -9,28 +9,39 @@ Date: 2026-12-04
 - 140 of 141 tasks are done.
 - Task M10-I8 is blocked on question Q7.
 - All work is on branch `feat/windows`.
+- The M7.A7 profile-block fix and the NEXUS_TEST key-verification isolation are committed.
 
-## 2. Version choice
+## 2. Open-question probe results
+
+- Q1: RESOLVED (partial). Claude Code 2.1.336 on this host runs UserPromptSubmit command hooks in Git Bash (`bash.exe`, SHELL=C:\Program Files\Git\bin\bash.exe); statusLine did not run in `--print` mode, so its runtime shell is inferred from hooks, not directly observed. The generated `"<node>" "<script>"` command runs in cmd.exe and Git Bash. It fails as a direct PowerShell statement (ParserError, no call operator). A `cmd.exe /d /s /c` wrapper was tested and rejected: with a Node path containing spaces it fails in cmd, and no single quoted form works in cmd, Git Bash, and PowerShell simultaneously. The raw cmd/Git-Bash form is retained.
+- Q2: RESOLVED YES. Git Bash converts HOME for a native child: bash sees `/c/Users/<name>`, node sees `C:\Users\<name>` (= `cygpath -w`).
+- Q3: RESOLVED. `CLAUDE_CODE_PLUGIN_DIRS` separates with `:` on Unix and `;` on Windows (official Claude Code docs, v2.1.280+); platform delimiter is correct.
+- Q4: NOT TESTED (Codex not installed).
+- Q5: NOT TESTED (Copilot app not installed).
+- Q6: RESOLVED YES. `file:...?mode=rw` works on Node 22.23.5, including paths with spaces (literal and %20); a missing file fails.
+- Q7: IN PROGRESS. Windows Claude Desktop is MSIX 18.19841.1.0; its real userData is `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc`, `%APPDATA%\Claude` does not exist, and the app exposes Developer -> Configure Third-Party Inference. Waiting for the app to create its `Claude-3p` data folder. Gate stays closed.
+
+## 3. Version choice
 
 - The tree is at version 0.12.5.
 - Per SPEC M14.R11, a new platform claim is a MINOR release.
 - Recommendation: 0.13.0.
 - This document records the choice only. It does not bump the version.
 
-## 3. Signing
+## 4. Signing
 
 - No Authenticode certificate is available to this third-party port.
 - Release artifacts are unsigned.
 - SHA-256 verification is the fallback.
 - Note this fact in the PR.
 
-## 4. Hosting
+## 5. Hosting
 
 - `install.ps1` is not hosted at `https://nexus.fireworks.ai/install.ps1`.
 - Install locally from a checkout.
 - This is a friendly third-party PR, not an official release.
 
-## 5. CI
+## 6. CI
 
 - `.github/workflows/test.yml` exists.
 - `.github/workflows/release.yml` exists.
@@ -38,12 +49,12 @@ Date: 2026-12-04
 - The windows-native job has not run.
 - M13.A1 is pending a green run.
 
-## 6. Q7 / Claude Desktop
+## 7. Q7 / Claude Desktop
 
 Host facts for Windows:
 
 - Claude Desktop is installed as MSIX package `Claude_18.19841.1.0_x64__pzs8sxrjxfjjc`.
-- Its data is under `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude`.
+- Its real userData is `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc` (see section 2, Q7).
 - `%APPDATA%\Claude` does not exist.
 - The platform gate remains closed.
 
@@ -60,7 +71,7 @@ Probe steps:
 If the model picker does not show Fireworks, keep the gate closed and
 document the limit.
 
-## 7. Manual verification checklist
+## 8. Manual verification checklist
 
 Source: SPEC section 8. All boxes are unchecked. No item below is
 verified yet.
@@ -94,7 +105,7 @@ Scenario list:
 - [ ] no inspection tool
 - [ ] Git-free host
 
-## 8. Known test-environment limits
+## 9. Known test-environment limits
 
 - The full suite currently has 92 failures.
 - Causes of the failures:
@@ -104,7 +115,7 @@ Scenario list:
 - The same Pi tests fail on a clean baseline worktree.
 - Targeted branch tests pass.
 
-## 9. PR notes
+## 10. PR notes
 
 - No signing.
 - No official hosting.
