@@ -78,7 +78,12 @@ export async function runStatusCommand(ctx) {
   const adapters = listHarnesses();
   const byId = new Map(summary.perHarness.map((h) => [h.id, h]));
   summary.perHarness = adapters.map((a) => byId.get(a.id)).filter(Boolean);
-  const environment = detectEnvironment({ home });
+  // status already probed the secret backend for the Storage section, so hand
+  // that id to detection instead of paying for a second keychain probe.
+  const environment = await detectEnvironment({
+    home,
+    probes: { detectSecretBackend: async () => summary.backendId },
+  });
   const { key: active, source } = await resolveFireworksKeyWithSource({ apiKey: "", home });
   // Reuses the key resolved above (no second keychain read); only routed
   // harnesses are compared, and no key ever leaves harnessKeyCurrent. This
@@ -309,7 +314,7 @@ function formatSignedInLine(auth) {
 }
 
 /**
- * @param {ReturnType<typeof detectEnvironment>} environment
+ * @param {Awaited<ReturnType<typeof detectEnvironment>>} environment
  */
 function printEnvironment(environment) {
   const distro = environment.os.distro?.prettyName ? ` — ${environment.os.distro.prettyName}` : "";
@@ -321,6 +326,42 @@ function printEnvironment(environment) {
   printField("Node", environment.node.version);
   printField("Shell", environment.shell || "(unknown)");
   printField("Nexus CLI", `v${version}${gitInstall}`);
+  // Windows install facts. Only win32 carries these fields, so POSIX output is
+  // unchanged, byte for byte.
+  if (environment.platform === "win32") {
+    printField("Home source", environment.homeSource || "(unknown)");
+    printField("Launchers", environment.launcherPaths?.length
+      ? environment.launcherPaths.join(", ")
+      : "(none installed)");
+    printField("Secret backend", environment.secretBackend || "(unknown)");
+    printField("Protection", protectionLabel(environment.effectiveProtection));
+    printField("Path entry", pathEntryLabel(environment.recordedPathEntry));
+  }
+}
+
+/**
+ * @param {string | undefined} state
+ * @returns {string}
+ */
+function protectionLabel(state) {
+  switch (state) {
+    case "owner-only": return "owner-only (proven)";
+    case "inherited": return "inherited from parent folders";
+    case "failed": return "probe failed";
+    case "posix-mode": return "posix-mode";
+    default: return "unknown";
+  }
+}
+
+/**
+ * @param {{ pathEntry?: string | null, inUserPath?: boolean, probed?: boolean } | undefined} entry
+ * @returns {string}
+ */
+function pathEntryLabel(entry) {
+  const recorded = typeof entry?.pathEntry === "string" ? entry.pathEntry : "";
+  if (!recorded) return "(not recorded)";
+  if (!entry.probed) return `${recorded} (user Path unreadable)`;
+  return entry.inUserPath ? `${recorded} (in user Path)` : `${recorded} (missing from user Path)`;
 }
 
 /**
