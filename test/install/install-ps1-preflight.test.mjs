@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -146,7 +147,113 @@ test("wrong SHA256SUMS line exits 1 and leaves the sentinel install untouched", 
     assert.ok(!existsSync(installRoot + ".new"), "must not leave a staged tree");
     assert.ok(!existsSync(launcher), "launcher directory must not be created");
     for (const entry of readdirSync(process.env.TEMP ?? tmpdir())) {
+      // Only judge entries this installer could create; other processes share TEMP.
+      if (!entry.startsWith("nexus-install-")) continue;
       assert.ok(tempBefore.has(entry), `leftover download dir: ${entry}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Creates a fake Node install that reports v22 to the version probe and exits 0
+// for every other call, plus a placeholder npm-cli.js beside it. This keeps the
+// dependency-install step hermetic: no real npm run during tests.
+function makeFakeNode(root) {
+  const fakeDir = path.join(root, "fake-node");
+  mkdirSync(path.join(fakeDir, "node_modules", "npm", "bin"), { recursive: true });
+  writeFileSync(
+    path.join(fakeDir, "node.cmd"),
+    '@echo off\r\nif "%~1"=="-p" (echo 22.1.0) else (exit /b 0)\r\n',
+    "ascii",
+  );
+  writeFileSync(path.join(fakeDir, "node_modules", "npm", "bin", "npm-cli.js"), "// fake npm\n");
+  return fakeDir;
+}
+
+function makeArchiveFixture(root, name = "nexus-test.zip") {
+  const pkgRoot = path.join(root, "pkg");
+  const binDir = path.join(pkgRoot, "packages", "setup-cli", "bin");
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(path.join(binDir, "nexus.mjs"), "console.log('nexus');\n");
+  const archive = path.join(root, name);
+  execFileSync(
+    "pwsh",
+    ["-NoProfile", "-Command", `Compress-Archive -Path '${pkgRoot}\\*' -DestinationPath '${archive}' -Force`],
+    { encoding: "utf8", timeout: 120_000 },
+  );
+  const hash = createHash("sha256").update(readFileSync(archive)).digest("hex");
+  writeFileSync(path.join(root, "SHA256SUMS"), `${hash}  ${name}\n`);
+  return archive;
+}
+
+test("swap failure restores the previous install tree", { skip: skipNoPwsh }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), "nexus-rollback-"));
+  try {
+    const home = path.join(root, "home");
+    const installRoot = path.join(home, ".nexus", "cli");
+    mkdirSync(installRoot, { recursive: true });
+    writeFileSync(path.join(installRoot, "sentinel.txt"), "keep-me");
+    const launcher = path.join(root, "launcher");
+    const archive = makeArchiveFixture(root);
+    const fakeDir = makeFakeNode(root);
+
+    const env = { ...process.env };
+    setEnv(env, "PATH", `${fakeDir};${env.PATH ?? env.Path ?? ""}`);
+    env.NEXUS_TEST_FAIL_SWAP_AFTER_BACKUP = "1";
+    const res = runInstall([
+      "-ArchivePath", archive,
+      "-Home", home,
+      "-LauncherDir", launcher,
+      "-NoPath", "-NoProfile",
+    ], { env });
+
+    assert.notEqual(res.code, 0, "swap failure must exit non-zero");
+    assert.match(res.out, /Simulated swap failure/);
+    assert.equal(
+      readFileSync(path.join(installRoot, "sentinel.txt"), "utf8"),
+      "keep-me",
+      "the previous tree must be restored after a swap failure",
+    );
+    assert.ok(!existsSync(installRoot + ".previous"), ".previous must be removed after rollback");
+    assert.ok(!existsSync(installRoot + ".new"), "the staged tree must be cleaned up");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("-DryRun with -ArchivePath prints the plan and writes nothing", { skip: skipNoPwsh }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), "nexus-dryrun-archive-"));
+  try {
+    const home = path.join(root, "home");
+    mkdirSync(home, { recursive: true });
+    const launcher = path.join(root, "launcher");
+    const archive = makeArchiveFixture(root);
+    const fakeDir = makeFakeNode(root);
+
+    const env = { ...process.env };
+    setEnv(env, "PATH", `${fakeDir};${env.PATH ?? env.Path ?? ""}`);
+    const tempBefore = new Set(readdirSync(process.env.TEMP ?? tmpdir()));
+    const res = runInstall([
+      "-DryRun",
+      "-ArchivePath", archive,
+      "-Home", home,
+      "-LauncherDir", launcher,
+      "-NoPath", "-NoProfile",
+    ], { env });
+
+    assert.equal(res.code, 0, res.out);
+    assert.match(res.out, /Planned commands/);
+    assert.match(res.out, /npm-cli\.js/);
+    assert.match(res.out, /install --omit=dev --no-fund --no-audit --ignore-scripts/);
+    assert.match(res.out, /\.previous/);
+    assert.ok(!existsSync(path.join(home, ".nexus")), "DryRun must not create the install root");
+    assert.ok(!existsSync(path.join(home, ".nexus", "cli.new")), "DryRun must not stage a tree");
+    assert.ok(!existsSync(launcher), "DryRun must not create the launcher directory");
+    for (const entry of readdirSync(process.env.TEMP ?? tmpdir())) {
+      // Only judge entries this installer could create; other processes share TEMP.
+      if (!entry.startsWith("nexus-install-")) continue;
+      assert.ok(tempBefore.has(entry), `leftover temp entry: ${entry}`);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

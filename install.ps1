@@ -45,6 +45,24 @@ function Assert-PathLength([string]$Label, [string]$Value) {
     }
 }
 
+# Locate npm-cli.js the same way lib\system\win-command.mjs does:
+# 1) <dir of node>\node_modules\npm\bin\npm-cli.js
+# 2) For each PATH entry with npm.cmd/npm.exe: <dir of npm>\node_modules\npm\bin\npm-cli.js
+function Resolve-NpmCli([string]$NodePath) {
+    $candidate = Join-Path (Split-Path -Parent $NodePath) 'node_modules\npm\bin\npm-cli.js'
+    if (Test-Path -LiteralPath $candidate) { return (Resolve-Path -LiteralPath $candidate).Path }
+    foreach ($dir in ($env:Path -split ';' | Where-Object { $_ -ne '' })) {
+        if (-not [IO.Path]::IsPathRooted($dir)) { continue }
+        foreach ($ext in 'npm.cmd', 'npm.exe') {
+            $npmExe = Join-Path $dir.TrimEnd('\') $ext
+            if (-not (Test-Path -LiteralPath $npmExe)) { continue }
+            $cli = Join-Path (Split-Path -Parent $npmExe) 'node_modules\npm\bin\npm-cli.js'
+            if (Test-Path -LiteralPath $cli) { return $cli }
+        }
+    }
+    return $null
+}
+
 # ---------- preflight ----------
 foreach ($name in 'LOCALAPPDATA', 'APPDATA') {
     if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
@@ -63,6 +81,9 @@ $raw = $raw.Trim()
 $major = 0
 if (-not [int]::TryParse($raw.Split('.')[0], [ref]$major)) { Fail ("Unexpected Node version output: {0}" -f $raw) }
 if ($major -lt 22) { Fail ("Node.js 22 or newer is required. Found {0}." -f $raw) }
+
+$NpmCli = Resolve-NpmCli $NodePath
+if (-not $NpmCli) { Fail ("npm-cli.js was not found next to Node ({0}) or any npm on PATH. Reinstall Node.js with npm." -f $NodePath) }
 
 $InstallRoot = Join-Path $HomePath '.nexus\cli'
 Assert-PathLength 'Home' $HomePath
@@ -83,7 +104,8 @@ if ($ArchivePath) {
     $planned += 'Verify SHA-256 against the published SHA256SUMS'
     $planned += ('Extract the archive and stage into {0}.new' -f $InstallRoot)
 }
-$planned += ('Swap the staged tree into {0}' -f $InstallRoot)
+$planned += ('Install dependencies in the staged tree: node {0} install --omit=dev --no-fund --no-audit --ignore-scripts' -f $NpmCli)
+$planned += ('Swap the staged tree into {0} (keep the old tree at {0}.previous and restore it on failure)' -f $InstallRoot)
 $planned += ('Write launcher {0}' -f (Join-Path $LauncherDir 'nexus.cmd'))
 if (-not $NoPath) { $planned += ('Add {0} to the user PATH' -f $LauncherDir) }
 if (-not $NoProfile) { $planned += ('Add launcher block to {0}' -f $profilePath) }
@@ -94,6 +116,7 @@ if ($DryRun) {
     Write-Output ("Install root:       {0}" -f $InstallRoot)
     Write-Output ("Launcher directory: {0}" -f $LauncherDir)
     Write-Output ("Node:               {0}" -f $NodePath)
+    Write-Output ("npm-cli.js:         {0}" -f $NpmCli)
     Write-Output 'Planned commands:'
     foreach ($step in $planned) { Write-Output ('  - {0}' -f $step) }
     return
@@ -163,10 +186,11 @@ try {
     }
 
     # Verify the extracted tree contains packages\setup-cli\bin\nexus.mjs.
-    $entryFile = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter 'nexus.mjs' -ErrorAction SilentlyContinue | Where-Object {
-        $_.FullName.Substring($extract.Length).TrimStart([char[]]'\') -ieq $relativeEntry
-    } | Select-Object -First 1
-    if (-not $entryFile) { Fail ("The archive does not contain {0}." -f $relativeEntry) }
+    # Use Test-Path, not substring math: $env:TEMP can be an 8.3 short path
+    # while provider output uses the long form, which breaks Substring offsets.
+    if (-not (Test-Path -LiteralPath (Join-Path $extract $relativeEntry))) {
+        Fail ("The archive does not contain {0}." -f $relativeEntry)
+    }
 
     # Stage at <install root>.new beside the install root, same volume.
     $parent = Split-Path -Parent $InstallRoot
@@ -177,19 +201,43 @@ try {
     Copy-Item -Path (Join-Path $extract '*') -Destination $stagedNew -Recurse -Force
     if (-not (Test-Path -LiteralPath (Join-Path $stagedNew $relativeEntry))) { Fail ("The staged tree is missing {0}." -f $relativeEntry) }
 
+    # Install dependencies into the staged tree. The finalize step is skipped
+    # here; the launcher/PATH steps run after the swap succeeds.
+    $prevSkipFinalize = $env:NEXUS_SKIP_POSTINSTALL_FINALIZE
+    $env:NEXUS_SKIP_POSTINSTALL_FINALIZE = '1'
+    try {
+        Push-Location -LiteralPath $stagedNew
+        & $NodePath $NpmCli install --omit=dev --no-fund --no-audit --ignore-scripts
+        if ($LASTEXITCODE -ne 0) { Fail ("npm install failed with exit code {0}." -f $LASTEXITCODE) }
+    } finally {
+        Pop-Location
+        $env:NEXUS_SKIP_POSTINSTALL_FINALIZE = $prevSkipFinalize
+    }
+
     New-Item -ItemType Directory -Force -Path $LauncherDir | Out-Null
 
-    # Swap the staged tree into place; keep any existing install working on failure.
-    $backup = $InstallRoot + '.old-' + [Guid]::NewGuid().ToString('N')
+    # Swap the staged tree into place with rollback. The old install moves to
+    # <install root>.previous; any failure restores it before exiting non-zero.
+    $previous = $InstallRoot + '.previous'
+    if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
     $hadOld = Test-Path -LiteralPath $InstallRoot
-    if ($hadOld) { Rename-Item -LiteralPath $InstallRoot -NewName (Split-Path -Leaf $backup) }
+    $backedUp = $false
     try {
+        if ($hadOld) {
+            Rename-Item -LiteralPath $InstallRoot -NewName (Split-Path -Leaf $previous)
+            $backedUp = $true
+        }
+        # Test hook: lets the test suite exercise the rollback path.
+        if ($env:NEXUS_TEST_FAIL_SWAP_AFTER_BACKUP) { Fail 'Simulated swap failure after backup.' }
         Move-Item -LiteralPath $stagedNew -Destination $InstallRoot
     } catch {
-        if ($hadOld) { Rename-Item -LiteralPath $backup -NewName (Split-Path -Leaf $InstallRoot) }
+        if ($backedUp) {
+            if (Test-Path -LiteralPath $InstallRoot) { Remove-Item -LiteralPath $InstallRoot -Recurse -Force -ErrorAction SilentlyContinue }
+            Rename-Item -LiteralPath $previous -NewName (Split-Path -Leaf $InstallRoot)
+        }
         throw
     }
-    if ($hadOld) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    if ($hadOld) { Remove-Item -LiteralPath $previous -Recurse -Force }
 } finally {
     if ($work -and (Test-Path -LiteralPath $work)) {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
