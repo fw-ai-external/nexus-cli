@@ -228,7 +228,7 @@ export function formatReadinessError(readiness) {
     parts.push("No Fireworks API key found — run `nexus login` or pass --api-key.");
   }
   if (!readiness.claudeBinary) {
-    parts.push("Claude Code CLI (`claude`) not found on PATH.");
+    parts.push("Claude Code CLI (`claude`) not found on PATH. Install it with `npm install -g @anthropic-ai/claude-code`, then re-run this check.");
   }
   return parts.join(" ");
 }
