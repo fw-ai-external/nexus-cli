@@ -537,10 +537,16 @@ nexus claude-desktop mcp sync          # re-import connectors you've added since
 nexus claude-desktop off               # restore your previous setup
 ```
 
-Quit and reopen Desktop after `on`/`off`. Requires macOS or Linux and a stored credential
-(`nexus login`). Linux is unofficial: Anthropic documents Desktop's third-party mode for
-macOS and Windows only, but the Linux build ships the same mechanism and Nexus CLI drives it
-the same way.
+Quit and reopen Desktop after `on`/`off`. Requires macOS, Linux, or Windows 10/11 and a
+stored credential (`nexus login`). Linux is unofficial: Anthropic documents Desktop's
+third-party mode for macOS and Windows only, but the Linux build ships the same mechanism
+and Nexus CLI drives it the same way.
+
+**Windows.** Third-party mode keeps its data in `%LOCALAPPDATA%\Claude-3p`. The shim starts
+at login through Task Scheduler. If Task Scheduler is blocked, the shim starts from the
+Startup folder instead. Quit and reopen Desktop after `on`/`off`. The first run may show a
+connection error while the shim starts; `nexus claude-desktop status` reports the shim
+health.
 
 **How it works.** `on` writes a third-party inference provider profile (Desktop's own
 mechanism) pointing at a small loopback shim service (launchd on macOS, systemd user unit

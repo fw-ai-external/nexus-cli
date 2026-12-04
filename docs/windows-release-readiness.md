@@ -7,7 +7,7 @@ Date: 2026-12-04
 
 - Milestones M1 through M15 are implemented.
 - 140 of 141 tasks are done.
-- Task M10-I8 is blocked on question Q7.
+- Task M10-I8 is no longer blocked; Q7 is resolved.
 - All work is on branch `feat/windows`.
 - The M7.A7 profile-block fix and the NEXUS_TEST key-verification isolation are committed.
 
@@ -19,7 +19,7 @@ Date: 2026-12-04
 - Q4: NOT TESTED (Codex not installed).
 - Q5: NOT TESTED (Copilot app not installed).
 - Q6: RESOLVED YES. `file:...?mode=rw` works on Node 22.23.5, including paths with spaces (literal and %20); a missing file fails.
-- Q7: IN PROGRESS. Windows Claude Desktop is MSIX 18.19841.1.0; its real userData is `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc`, `%APPDATA%\Claude` does not exist, and the app exposes Developer -> Configure Third-Party Inference. Waiting for the app to create its `Claude-3p` data folder. Gate stays closed.
+- Q7: RESOLVED. Windows Claude Desktop is MSIX 18.19841.1.0. Its real userData is `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc`, `%APPDATA%\Claude` does not exist, and the app exposes Developer -> Configure Third-Party Inference. The real third-party data directory is `%LOCALAPPDATA%\Claude-3p`, and `desktopDataDir` is fixed to that path. `nexus claude-desktop on` succeeded: the shim is healthy on port 8799 and 16 connectors migrated. The user confirmed the Fireworks picker works. The gate is open. M10-I8 is no longer blocked.
 
 ## 3. Version choice
 
@@ -56,20 +56,13 @@ Host facts for Windows:
 - Claude Desktop is installed as MSIX package `Claude_18.19841.1.0_x64__pzs8sxrjxfjjc`.
 - Its real userData is `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc` (see section 2, Q7).
 - `%APPDATA%\Claude` does not exist.
-- The platform gate remains closed.
+- The platform gate is open.
 
-Probe steps:
+Result:
 
-- [ ] Sign in to Claude Desktop.
-- [ ] Send one message.
-- [ ] Close Claude Desktop.
-- [ ] Locate the profile.
-- [ ] Write Fireworks profile candidates.
-- [ ] Start Desktop again.
-- [ ] Confirm the model picker shows Fireworks.
-
-If the model picker does not show Fireworks, keep the gate closed and
-document the limit.
+- `desktopDataDir` is fixed to the real third-party directory `%LOCALAPPDATA%\Claude-3p`.
+- `nexus claude-desktop on` succeeded: the shim is healthy on port 8799 and 16 connectors migrated.
+- The user confirmed the Fireworks model picker works.
 
 ## 8. Manual verification checklist
 
@@ -120,4 +113,4 @@ Scenario list:
 - No signing.
 - No official hosting.
 - CI will run separately.
-- The Q7 gate is closed.
+- The Q7 gate is open.
