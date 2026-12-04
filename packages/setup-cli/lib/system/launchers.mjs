@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DATA_DIRNAME, retargetLegacyPath } from "./data-dir.mjs";
-import { addUserPathEntry, writeWindowsInstallRecord } from "./windows-path-env.mjs";
+import { addUserPathEntry, readWindowsInstallRecord, writeWindowsInstallRecord } from "./windows-path-env.mjs";
 
 export const COMMAND = "nexus";
 const LEGACY_COMMAND = "fireconnect";
@@ -331,6 +331,10 @@ export async function writeWindowsLaunchers(home, options = {}) {
  * With `options.skipPathEntry` set, the user Path entry is never touched:
  * the launchers and the record are still written, and the record reports
  * `pathEntryAdded: false`. This is the installer's `--no-path` contract.
+ * When `options.skipPathEntry` is not provided, the recorded choice is
+ * inherited: an existing record with `pathEntryAdded === false` means the
+ * user declined the Path entry, so the entry is never added and the record
+ * keeps its `pathEntry`/`pathEntryScope` with `pathEntryAdded: false`.
  *
  * @param {string} home
  * @param {{launcherDir?: string, cliPath?: string, nodePath?: string, installRoot?: string, skipPathEntry?: boolean}} [options]
@@ -342,7 +346,20 @@ export async function ensureLauncher(home, options = {}) {
   }
   const result = await writeWindowsLaunchers(home, options);
   // `--no-path` (installer) still records the install, but never touches Path.
-  const pathResult = options.skipPathEntry === true
+  // With no stated choice, inherit the recorded one: a record with
+  // pathEntryAdded === false means the user declined the Path entry, so a
+  // later finalize or update must not re-add it.
+  let prior = null;
+  let skipPathEntry = options.skipPathEntry === true;
+  if (options.skipPathEntry === undefined) {
+    try {
+      prior = await readWindowsInstallRecord(home);
+    } catch {
+      prior = null;
+    }
+    skipPathEntry = prior !== null && prior.pathEntryAdded === false;
+  }
+  const pathResult = skipPathEntry
     ? { changed: false, value: "" }
     : await addUserPathEntry(result.launcherDir);
   const record = {
@@ -352,15 +369,15 @@ export async function ensureLauncher(home, options = {}) {
     installRoot: options.installRoot ?? windowsInstallRoot(),
     launcherDir: result.launcherDir,
     launchers: [...WINDOWS_LAUNCHERS],
-    pathEntry: result.launcherDir,
-    pathEntryScope: "user",
+    pathEntry: skipPathEntry ? (prior?.pathEntry ?? result.launcherDir) : result.launcherDir,
+    pathEntryScope: skipPathEntry ? (prior?.pathEntryScope ?? "user") : "user",
     pathEntryAdded: pathResult.changed,
   };
   await writeWindowsInstallRecord(home, record);
   return {
     launcherDir: result.launcherDir,
-    pathEntry: result.launcherDir,
-    pathEntryScope: "user",
+    pathEntry: record.pathEntry,
+    pathEntryScope: record.pathEntryScope,
     pathEntryAdded: pathResult.changed,
     launchers: [...WINDOWS_LAUNCHERS],
     record,

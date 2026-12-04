@@ -528,6 +528,58 @@ describe("writeWindowsLaunchers", () => {
     });
   });
 
+  it("ensureLauncher inherits a recorded no-path choice and never re-adds the entry", async (t) => {
+    if (!IS_WINDOWS) {
+      t.skip("the Windows launchers are written on win32 only");
+      return;
+    }
+    await clearStorePath();
+    await withTempHome("launchers-inherit-", async (home) => {
+      // Point LOCALAPPDATA at a temp dir so the no-options call resolves the
+      // same default launcher dir the first call uses.
+      const appData = path.join(home, "appdata-nopath");
+      const launcherDir = path.join(appData, "nexus", "bin");
+      const saved = process.env.LOCALAPPDATA;
+      process.env.LOCALAPPDATA = appData;
+      try {
+        // The first write must stay recognizable as a Nexus launcher, so its
+        // cliPath lives under a packages/setup-cli/bin tree (OWNED_LAUNCHER);
+        // the no-options call then rewrites it against the real entry.
+        const fakeCli = path.join(home, "tree", "packages", "setup-cli", "bin", "nexus.mjs");
+        await mkdir(path.dirname(fakeCli), { recursive: true });
+        await writeFile(fakeCli, "");
+        const first = await ensureLauncher(home, {
+          launcherDir,
+          cliPath: fakeCli,
+          nodePath: path.join(home, "node.exe"),
+          skipPathEntry: true,
+        });
+        assert.equal(first.pathEntryAdded, false);
+        assert.deepEqual(storePathEntries(), [], "the no-path write must not add a Path entry");
+        const pathBefore = readTestUserPath();
+
+        // A later finalize or update calls ensureLauncher(home) with no options.
+        const second = await ensureLauncher(home);
+        assert.equal(second.pathEntryAdded, false, "the recorded no-path choice must persist");
+        assert.equal(readTestUserPath(), pathBefore, "the in-memory user Path must not change");
+        assert.deepEqual(storePathEntries(), [], "no Path entry may be re-added");
+        assert.ok(await exists(path.join(launcherDir, "nexus.cmd")), "the launchers must still be written");
+
+        const record = await readWindowsInstallRecord(home);
+        assert.equal(record.pathEntryAdded, false);
+        assert.equal(record.pathEntry, launcherDir);
+        assert.equal(record.pathEntryScope, "user");
+      } finally {
+        if (saved === undefined) {
+          delete process.env.LOCALAPPDATA;
+        } else {
+          process.env.LOCALAPPDATA = saved;
+        }
+        await clearStorePath();
+      }
+    });
+  });
+
   it("is a no-op off win32", async (t) => {
     if (IS_WINDOWS) {
       t.skip("win32 writes the launchers instead of skipping");
