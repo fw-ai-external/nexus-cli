@@ -2,11 +2,15 @@ import { constants, closeSync, fchmodSync, fstatSync, mkdirSync, openSync } from
 import { lstat, mkdir, open, readdir, readlink, realpath, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { applyOwnerOnlyAcl } from "../keys/win-acl.mjs";
 import { writeFileAtomic } from "./atomic-write.mjs";
 
 export async function writePrivateFileAtomic(filePath, data, { root, ...options } = {}) {
   ensurePrivateParent(filePath, { root });
   await writeFileAtomic(filePath, data, { mode: 0o600, ...options });
+  // On Windows, mode bits are not the real ACL: tighten the file itself.
+  // applyOwnerOnlyAcl never throws; a failed ACL stays for the caller to record.
+  if (process.platform === "win32") applyOwnerOnlyAcl(path.resolve(filePath));
 }
 
 export function ensurePrivateParent(filePath, { create = true, root, platform = process.platform, uid = process.getuid?.() } = {}) {
@@ -17,7 +21,11 @@ export function ensurePrivateParent(filePath, { create = true, root, platform = 
   // protects Windows callers too (M2.R19 / M2.A14).
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Invalid private directory boundary");
   if (platform === "win32") {
-    if (create) mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (create) {
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      // Tighten the private directory itself; failures never throw here.
+      applyOwnerOnlyAcl(parent, { platform });
+    }
     return;
   }
   if (create) mkdirSync(path.dirname(boundary), { recursive: true, mode: 0o700 });
@@ -62,6 +70,7 @@ async function copyTreeEntry(source, destination, allowSymlink, modes, relative)
   if (info.isDirectory()) {
     modes.push([relative, info.mode & 0o7777]);
     await mkdir(destination, { mode: 0o700 });
+    if (process.platform === "win32") applyOwnerOnlyAcl(destination);
     for (const name of await readdir(source)) {
       await copyTreeEntry(path.join(source, name), path.join(destination, name), true, modes, path.join(relative, name));
     }
@@ -81,6 +90,7 @@ async function copyTreeEntry(source, destination, allowSymlink, modes, relative)
     await output?.close();
     await input?.close();
   }
+  if (process.platform === "win32") applyOwnerOnlyAcl(destination);
 }
 
 export async function restoreTreeModes(directory, modes) {
