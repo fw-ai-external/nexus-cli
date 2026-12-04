@@ -54,7 +54,7 @@ const KNOWN_FLAGS = [
   "--anthropic-api-key", "--openai-api-key", "--unset", "--model", "--opus",
   "--sonnet", "--haiku", "--fable", "--subagent", "--search", "--refresh",
   "--providers", "--reset",
-  "--force", "--skip-install-check", "--stored-only",
+  "--force", "--force-cleanup", "--skip-install-check", "--stored-only",
   "--last-n", "--plain", "--verbose", "--routing-preference", "--session", "--days",
   "--account", "--account-type", "--anthropic", "--openai", "--paste", "--browser", "--no-open", "--signup", "--select-account", "--revoke", "--with-token",
   "--paste-code",
@@ -123,6 +123,7 @@ export function createBaseContext() {
     json: false,
     dbPath: "",
     force: false,
+    forceCleanup: false,
     skipInstallCheck: false,
     storedOnly: false,
     vscodePath: "",
@@ -192,6 +193,7 @@ export function applyGlobalFlag(ctx, arg, next) {
     case "--routing-preference": requireValue(arg, next); ctx.routingPreferenceDeprecated = true; return true;
     case "--azure": ctx.azure = true; ctx.provider = "azure"; return false;
     case "--force": ctx.force = true; return false;
+    case "--force-cleanup": ctx.forceCleanup = true; return false;
     case "--skip-install-check": ctx.skipInstallCheck = true; return false;
     case "--client-id": ctx.clientId = requireValue(arg, next); return true;
     case "--client-secret": ctx.clientSecret = requireValue(arg, next); return true;

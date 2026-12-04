@@ -503,9 +503,14 @@ export function printHelp(topic = "") {
     ),
     demo: demoHelpText(CLI_NAME, { deprecatedTopLevel: true }),
     uninstall: helpLines(
-      `Usage: ${CLI_NAME} uninstall`,
+      `Usage: ${CLI_NAME} uninstall [options]`,
       "",
       "Disable all harnesses and remove Nexus CLI (~/.nexus/, CLI launcher).",
+      "",
+      optBlock("Options", [
+        ["--force", "Without a terminal (CI, scripts): force-restore every harness without waiting, then remove files unless a restore failed. Does not skip process checks."],
+        ["--force-cleanup", "Continue when loaded-module inspection is unavailable (e.g., only tasklist succeeded). Does not bypass a proven blocker. Also enabled by NEXUS_FORCE_UNINSTALL=1."],
+      ]),
     ),
     update: helpLines(
       `Usage: ${CLI_NAME} update`,
@@ -1396,6 +1401,10 @@ function printUninstallSummary({ offErrors, removalFailures }) {
  * Non-interactive (no TTY, or --force): force-restore every harness without
  * waiting (CI/scripts), then batch-remove all files unless a restore failed.
  *
+ * --force-cleanup (or NEXUS_FORCE_UNINSTALL=1) skips only the loaded-module
+ * check when it cannot run (e.g., tasklist-only inspection). It never
+ * bypasses a proven blocker, and --force never skips process checks.
+ *
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
 export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallPaths, checkProcesses = assertWindowsUninstallSafe } = {}) {
@@ -1410,7 +1419,48 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     throw new Error("uninstall does not support path overrides");
   }
 
-  await checkProcesses(home);
+  // --force-cleanup (or NEXUS_FORCE_UNINSTALL=1) allows uninstalling when the
+  // loaded-module check cannot run. It never bypasses a proven blocker.
+  const forceCleanup = Boolean(ctx.forceCleanup) || process.env.NEXUS_FORCE_UNINSTALL === "1";
+  let cleanupWarningShown = false;
+  const warnCleanupSkipped = (detail) => {
+    if (cleanupWarningShown) return;
+    cleanupWarningShown = true;
+    console.warn(`Warning: --force-cleanup set; skipping the loaded-module check${detail}.`);
+  };
+
+  async function assertUninstallProcessesSafe() {
+    let result;
+    try {
+      result = await checkProcesses(home);
+    } catch (error) {
+      // No inspection tool worked: fail closed and name the failed tools.
+      if (Array.isArray(error?.failures) || error?.tool) {
+        const failed = (Array.isArray(error?.failures) ? error.failures : [{ tool: error.tool, reason: error.message }])
+          .map((failure) => `${failure.tool}: ${failure.reason}`)
+          .join("; ");
+        throw new Error(`Cannot safely uninstall Nexus CLI: Windows process inspection is unavailable. Failed tools: ${failed}. Quit Nexus Desktop and any other Nexus CLI processes, then rerun \`nexus uninstall\`. Uninstall stopped before file cleanup.`);
+      }
+      if (error?.code === "MODULE_INSPECTION_UNAVAILABLE") {
+        if (!forceCleanup) {
+          throw new Error(`${error.message} Loaded-module inspection is unavailable. Pass --force-cleanup (or set NEXUS_FORCE_UNINSTALL=1) to skip this check.`);
+        }
+        warnCleanupSkipped(" (module inspection failed)");
+        return;
+      }
+      throw error;
+    }
+    // Only tasklist worked: managed image names were checked, but loaded
+    // modules could not be. Refuse unless the user opts out explicitly.
+    if (result && result.moduleInspection === false) {
+      if (!forceCleanup) {
+        throw new Error("Cannot safely uninstall Nexus CLI: loaded-module inspection is unavailable (only tasklist succeeded). Quit Nexus Desktop and any other Nexus CLI processes, then rerun `nexus uninstall`, or pass --force-cleanup (or set NEXUS_FORCE_UNINSTALL=1) to continue without this check.");
+      }
+      warnCleanupSkipped(" (tasklist-only scan)");
+    }
+  }
+
+  await assertUninstallProcessesSafe();
 
   const harnessIds = await listHarnessIdsToRestore(ctx, home);
   // Interactive only when stdin is a TTY and the user didn't pass --force.
@@ -1525,7 +1575,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
   }
 
   const cleanupWidth = "Shell environment hook".length;
-  await checkProcesses(home);
+  await assertUninstallProcessesSafe();
   const removalFailures = await removeFireConnectFiles(home, removeCatalog, {
     cleanupPaths,
     skipPerHarnessDirs: interactive ? removedHarnessDirs : undefined,
