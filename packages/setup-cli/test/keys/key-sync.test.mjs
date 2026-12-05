@@ -9,7 +9,6 @@ import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { claudeDesktopDataDir } from "../../lib/harnesses/claude-desktop/core.mjs";
-import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/lineup.mjs";
 import { setSecret } from "../../lib/keys/secret-store.mjs";
 import {
   addFireworksProvider,
@@ -28,7 +27,7 @@ import {
   readItemTableValue,
   writeItemTableValue,
 } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
-import { IS_WINDOWS, itIfSqlite, runCli, withTempHome } from "../helpers.mjs";
+import { IS_WINDOWS, childDesktopDataDir, itIfSqlite, runCli, withTempHome } from "../helpers.mjs";
 
 const NEW_KEY = "fw_fresh_key_000000000000000000000";
 
@@ -81,7 +80,9 @@ async function writeDesktopProfile(home, { port = 8799, baseUrl = `http://127.0.
     inferenceModels: [{ name: "claude-sonnet-4-5" }],
     coworkEgressAllowedHosts: ["*"],
   };
-  const filePath = path.join(thirdPartyDir(home), "configLibrary", "profile-under-test.json");
+  // The child CLI resolves this directory from its own env (`isolatedProfileEnv`),
+  // so write the fixture where the child will read it.
+  const filePath = path.join(childDesktopDataDir(home, "Claude-3p"), "configLibrary", "profile-under-test.json");
   await writeJsonFile(filePath, data);
   await writeJsonFile(path.join(claudeDesktopDataDir(home), "profile-state.json"), {
     enabled: true, lane: "profile", port, profileId: "profile-under-test",

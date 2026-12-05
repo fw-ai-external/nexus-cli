@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import {
   parseStreamJson,
   priceClaudeUsage,
+  runClaude,
 } from "../../lib/demo/claude-runner.mjs";
 import { computeClaudeUsageCost } from "../../lib/harnesses/claude/usage/pricing.mjs";
 import {
@@ -377,4 +382,41 @@ test("parseStreamJson: phase statuses for message_start, tool_use, and thinking"
 test("parseStreamJson: non-object input is a no-op", () => {
   assert.deepEqual(parseStreamJson(null), {});
   assert.deepEqual(parseStreamJson("not an object"), {});
+});
+
+test("runClaude: starts a Windows batch claude.cmd without a shell", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("batch-file spawn resolution is Windows-only");
+    return;
+  }
+  const root = await mkdtemp(path.join(os.tmpdir(), "fc-runner-cmd-"));
+  const binDir = path.join(root, "bin");
+  const marker = path.join(root, "started.marker");
+  const originalPath = process.env.PATH;
+  try {
+    // npm installs Claude Code as claude.cmd. CreateProcess cannot start a batch
+    // file directly, so the runner must resolve it to node + the JS entry or a
+    // cmd.exe wrapper. A marker written by the shim proves the child really ran.
+    await mkdir(binDir, { recursive: true });
+    await writeFile(path.join(binDir, "claude.cmd"), `echo started>"${marker}"\r\n`, "utf8");
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+
+    const result = await runClaude({
+      cwd: root,
+      prompt: "hi",
+      firstTokenTimeoutMs: 1500,
+      hardCapMs: 4000,
+    });
+    // The fake claude emits no stream events, so the run itself fails — the
+    // marker on disk is the assertion that matters.
+    assert.equal(result.ok, false);
+    assert.ok(
+      existsSync(marker),
+      `claude.cmd never started; error was ${result.error ?? "(none)"}`,
+    );
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    await rm(root, { recursive: true, force: true });
+  }
 });

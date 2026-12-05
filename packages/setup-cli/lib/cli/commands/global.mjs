@@ -1,11 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { readFile, rename, rm } from "node:fs/promises";
+import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
+import { resolveHomeDirOrEmpty } from "../../system/home-dir.mjs";
 import { npmCommand, safeCommand } from "../../system/win-command.mjs";
-import { removeUninstallPaths } from "../../system/windows-uninstall.mjs";
+import { removeUninstallPaths, removeWindowsUninstallEntry } from "../../system/windows-uninstall.mjs";
+import { readWindowsInstallRecord, removeUserPathEntry } from "../../system/windows-path-env.mjs";
+import { removePowerShellHook } from "../../io/powershell-profile.mjs";
 import { assertWindowsUninstallSafe } from "../../system/windows-uninstall-processes.mjs";
 import {
   DEFAULT_DATA_DIR,
@@ -55,7 +58,7 @@ import { finalizeInstallOrUpgrade } from "../../system/finalize-install.mjs";
 import { runUpgradeFinalize } from "../../system/upgrade-finalize.mjs";
 import { downloadCliTarball, fetchLatestVersion, fetchPinnedRelease, isReleaseVersion } from "../../system/tarball-update.mjs";
 import { runtimeDepsInstalled } from "../../system/ensure-cli-deps.mjs";
-import { COMMAND, ownedLaunchers } from "../../system/launchers.mjs";
+import { COMMAND, ensureLauncher, ownedLaunchers } from "../../system/launchers.mjs";
 import {
   DATA_DIRNAME,
   hasForeignDataDir,
@@ -502,9 +505,19 @@ export function printHelp(topic = "") {
     ),
     demo: demoHelpText(CLI_NAME, { deprecatedTopLevel: true }),
     uninstall: helpLines(
-      `Usage: ${CLI_NAME} uninstall`,
+      `Usage: ${CLI_NAME} uninstall [options]`,
       "",
       "Disable all harnesses and remove Nexus CLI (~/.nexus/, CLI launcher).",
+      "",
+      optBlock("Options", [
+        ["--force", "Without a terminal (CI, scripts): force-restore every harness without waiting, then remove files unless a restore failed. Does not skip process checks."],
+        // Loaded-module inspection is a Windows concern: tasklist and the
+        // process snapshot only exist there, so the escape hatch is hidden
+        // elsewhere to keep help short.
+        ...(process.platform === "win32"
+          ? [["--force-cleanup", "Continue when loaded-module inspection is unavailable (e.g., only tasklist succeeded). A proven blocker still refuses the uninstall. Also enabled by NEXUS_FORCE_UNINSTALL=1."]]
+          : []),
+      ]),
     ),
     update: helpLines(
       `Usage: ${CLI_NAME} update`,
@@ -601,7 +614,7 @@ export function runBannerCommand() {
  * @param {{ home?: string }} [ctx]
  */
 export async function runFinalizeInstallCommand(ctx = {}) {
-  const home = ctx.home || process.env.HOME || "";
+  const home = ctx.home || resolveHomeDirOrEmpty(process.env, process.platform);
   const installDir = home ? path.join(home, DATA_DIRNAME, "cli") : "";
   const result = await finalizeInstallOrUpgrade({ home, installDir });
   if (result.renameBlocked) {
@@ -635,6 +648,156 @@ function installRuntimeDepsWithNpm(execFile, setupDir) {
 }
 
 /**
+ * Windows keeps a file locked for a moment after the process that used it
+ * exits, so the old install directory (`cli.previous`) can outlive the delete
+ * that follows a successful swap. When that happens the directory is renamed
+ * aside and its path recorded here; the next update deletes the recorded
+ * directories before it changes anything.
+ *
+ * The record sits next to the install root (`<install root>.deferred-cleanup.json`)
+ * rather than in the state directory: cleanup then needs no extra directory to
+ * exist, and the leftover paths stay visible for manual removal.
+ */
+const DEFERRED_CLEANUP_SUFFIX = "deferred-cleanup.json";
+
+function deferredCleanupPath(installDir) {
+  return `${installDir}.${DEFERRED_CLEANUP_SUFFIX}`;
+}
+
+/** Recorded leftover directories, or [] when there is no record to read. */
+async function readDeferredCleanup(installDir) {
+  try {
+    const parsed = JSON.parse(await readFile(deferredCleanupPath(installDir), "utf8"));
+    const directories = Array.isArray(parsed?.directories) ? parsed.directories : [];
+    return directories.filter((dir) => typeof dir === "string" && dir.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** Writes the record, or removes it when nothing is left to clean up. */
+async function writeDeferredCleanup(installDir, directories) {
+  if (directories.length === 0) {
+    await rm(deferredCleanupPath(installDir), { force: true });
+    return;
+  }
+  await writeFile(deferredCleanupPath(installDir), `${JSON.stringify({ directories }, null, 2)}\n`, "utf8");
+}
+
+/** Adds a leftover directory to the record, keeping what is already there. */
+async function recordDeferredCleanup(installDir, directory) {
+  const directories = await readDeferredCleanup(installDir);
+  if (!directories.includes(directory)) {
+    directories.push(directory);
+  }
+  await writeDeferredCleanup(installDir, directories);
+}
+
+/**
+ * Deletes directories an earlier update could not delete. A second failure is
+ * tolerated: the record stays and the next update tries again, because a
+ * leftover directory must never fail an update.
+ *
+ * @returns {Promise<string[]>} directories still left behind
+ */
+async function runDeferredCleanup(installDir) {
+  const directories = await readDeferredCleanup(installDir);
+  if (directories.length === 0) {
+    return [];
+  }
+  const remaining = [];
+  for (const directory of directories) {
+    try {
+      await rm(directory, { recursive: true, force: true });
+    } catch {
+      remaining.push(directory);
+    }
+  }
+  try {
+    await writeDeferredCleanup(installDir, remaining);
+  } catch {
+    return directories;
+  }
+  return remaining;
+}
+
+// Install commands, per platform: Windows uses the PowerShell installer,
+// POSIX keeps the curl one. Never print the curl pipe bash command on win32.
+const WINDOWS_INSTALL_COMMAND = 'powershell -ExecutionPolicy ByPass -c "irm https://nexus.fireworks.ai/install.ps1 | iex"';
+const POSIX_INSTALL_COMMAND = "curl -fsSL https://nexus.fireworks.ai/install.sh | bash";
+
+// npm-global installs live under a node_modules directory; the curl installer
+// (~/.nexus/cli) and a dev checkout do not. Returns the package name found in
+// the entry path (e.g. "@nexus/cli"), or null when it is not an npm-global
+// layout.
+function npmGlobalPackageFromEntry(entryPath) {
+  if (typeof entryPath !== "string" || entryPath === "") return null;
+  const parts = path.resolve(entryPath).split(path.sep);
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    if (parts[i] !== "node_modules") continue;
+    const rest = parts.slice(i + 1);
+    if (rest.length === 0) return null;
+    if (rest[0].startsWith("@")) {
+      return rest.length >= 2 ? `${rest[0]}/${rest[1]}` : null;
+    }
+    return rest[0];
+  }
+  return null;
+}
+
+// The npm-global package name this CLI publishes under. Only this package's
+// shims are ever removed by uninstall.
+const NPM_GLOBAL_PACKAGE = "@nexus/cli";
+
+/**
+ * npm-global shims owned by the running package. A candidate is only returned
+ * when it exists and its text points at this package's node_modules directory,
+ * so another package's shim is never touched.
+ * @param {string} [entryPath] running entry (default process.argv[1])
+ * @returns {Promise<string[]>}
+ */
+async function ownedNpmShims(entryPath = process.argv[1]) {
+  const pkg = npmGlobalPackageFromEntry(entryPath);
+  if (pkg !== NPM_GLOBAL_PACKAGE) return [];
+  const parts = path.resolve(entryPath).split(path.sep);
+  const nodeModulesIndex = parts.lastIndexOf("node_modules");
+  if (nodeModulesIndex < 0) return [];
+  const prefix = parts.slice(0, nodeModulesIndex).join(path.sep);
+  const packageDir = path.join(prefix, "node_modules", pkg);
+  const candidates = process.platform === "win32"
+    ? [`${COMMAND}.cmd`, `${COMMAND}.ps1`]
+    : [`..${path.sep}bin${path.sep}${COMMAND}`];
+  const shims = [];
+  for (const candidate of candidates) {
+    const file = path.join(prefix, candidate);
+    try {
+      const content = await readFile(file, "utf8");
+      const haystack = process.platform === "win32" ? content.toLowerCase() : content;
+      const needle = process.platform === "win32" ? packageDir.toLowerCase() : packageDir;
+      if (haystack.includes(needle)) shims.push(file);
+    } catch {
+      // Missing or unreadable: not ours to remove.
+    }
+  }
+  return shims;
+}
+
+// Windows reports a directory or file another program holds open as EPERM,
+// EBUSY, or EACCES on rename. Map those to one exact, actionable message.
+const WINDOWS_LOCK_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function isWindowsLockError(error) {
+  return process.platform === "win32" && WINDOWS_LOCK_ERROR_CODES.has(error?.code);
+}
+
+function windowsLockError(target) {
+  return new Error(
+    `Nexus could not replace ${target} because another program holds it open. `
+    + "Close Nexus CLI and any harness that uses it, then retry.",
+  );
+}
+
+/**
  * Update path for tarball installs (no .git): check the published version over
  * HTTPS, and when it differs, download the tarball into a staging directory
  * and swap it in — the same staging/swap pattern install.sh uses, so a failed
@@ -662,7 +825,16 @@ async function runTarballUpdate({
   downloadTarball,
   renameDir,
   fetchImpl,
+  checkProcesses,
+  getCwd,
 }) {
+  // Clear out anything an earlier update could not delete, before this update
+  // changes the install. A leftover directory never fails the update.
+  const stillLeft = await runDeferredCleanup(installDir);
+  if (stillLeft.length > 0) {
+    infoFn(`Old install directory could not be removed yet: ${stillLeft.join(", ")}`);
+  }
+
   const before = await readVersion(installDir);
   if (before) {
     infoFn(`Current version: v${before}`);
@@ -725,6 +897,54 @@ async function runTarballUpdate({
   if (!claudePreflight.proceed) {
     infoFn("Update cancelled.");
     return;
+  }
+
+  // Stop before the swap when a shell sits inside the install root: the
+  // rename would fail on Windows (the directory is in use) and could leave a
+  // half-swapped tree. Nothing has changed yet at this point.
+  const cwd = path.resolve(getCwd());
+  const installRoot = path.resolve(installDir);
+  const fold = process.platform === "win32" ? (value) => value.toLowerCase() : (value) => value;
+  if (fold(cwd) === fold(installRoot)
+    || fold(cwd).startsWith(`${fold(installRoot)}${path.sep}`)) {
+    throw new Error(
+      `Update stopped: your current directory is inside the Nexus CLI install (${installDir}). `
+      + "Change to another directory, such as your home directory, then run the update again.",
+    );
+  }
+
+  // M8 process check against the install root: a process that holds files
+  // under ~/.nexus/cli open blocks the rename on Windows. A proven blocker
+  // stops the update before anything changes; no flag bypasses this check.
+  let processCheck;
+  try {
+    processCheck = await checkProcesses(home);
+  } catch (error) {
+    if (Array.isArray(error?.failures) || error?.tool) {
+      const failed = (Array.isArray(error?.failures) ? error.failures : [{ tool: error.tool, reason: error.message }])
+        .map((failure) => `${failure.tool}: ${failure.reason}`)
+        .join("; ");
+      throw new Error(
+        `Update stopped before changing anything: Windows process inspection is unavailable. Failed tools: ${failed}. `
+        + "Quit Nexus Desktop and any other Nexus CLI processes, then run the update again.",
+      );
+    }
+    if (error?.code === "MODULE_INSPECTION_UNAVAILABLE") {
+      throw new Error(
+        "Update stopped before changing anything: Windows could not inspect a candidate process's loaded modules. "
+        + "Quit Nexus Desktop and other Nexus CLI processes, then run the update again.",
+      );
+    }
+    // Proven blocker: keep the refusal as-is.
+    throw error;
+  }
+  // Only tasklist worked: fail closed like the uninstall path does, with no
+  // bypass flag in update.
+  if (processCheck && processCheck.moduleInspection === false) {
+    throw new Error(
+      "Update stopped before changing anything: loaded-module inspection is unavailable (only tasklist succeeded). "
+      + "Quit Nexus Desktop and any other Nexus CLI processes, then run the update again.",
+    );
   }
 
   const staging = `${installDir}.download-${randomUUID()}`;
@@ -798,7 +1018,7 @@ async function runTarballUpdate({
     } catch (error) {
       return new Error(
         `Update failed: ${reason}, and the previous install could not be put back (${error.message}). `
-        + "Reinstall Nexus CLI to repair it:\n  curl -fsSL https://nexus.fireworks.ai/install.sh | bash",
+        + `Reinstall Nexus CLI to repair it:\n  ${process.platform === "win32" ? WINDOWS_INSTALL_COMMAND : POSIX_INSTALL_COMMAND}`,
       );
     }
     return new Error(`Update failed: ${reason}. ${hint}`);
@@ -808,6 +1028,7 @@ async function runTarballUpdate({
     await renameDir(installDir, previous);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
+    if (isWindowsLockError(error)) throw windowsLockError(installDir);
     throw new Error(
       `Update failed: could not move the current install aside (${error.message}). `
       + "Your existing install was left in place.",
@@ -817,6 +1038,16 @@ async function runTarballUpdate({
     await renameDir(staging, installDir);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
+    if (isWindowsLockError(error)) {
+      // Put the previous install back before refusing, so the tree is not
+      // left without a usable CLI.
+      try {
+        await renameDir(previous, installDir);
+      } catch {
+        // The exact error below tells the user what to do next.
+      }
+      throw windowsLockError(installDir);
+    }
     throw await restorePrevious(
       `could not move the downloaded release into place (${error.message})`,
       "Your existing install was left in place.",
@@ -829,7 +1060,45 @@ async function runTarballUpdate({
   } catch (error) {
     throw await restorePrevious(error.message, DEPS_FAILED_HINT);
   }
-  await rm(previous, { recursive: true, force: true });
+  // The new install is in place and usable from here, so a directory Windows
+  // will not let go of must not fail the update: on win32 the old directory is
+  // renamed aside, recorded, and deleted at the next update. Elsewhere the
+  // delete stays as it was, so a failure there still fails the update.
+  let deferredPrevious = "";
+  if (process.platform === "win32") {
+    try {
+      await rm(previous, { recursive: true, force: true });
+    } catch {
+      deferredPrevious = `${previous}-${Date.now()}`;
+      try {
+        await renameDir(previous, deferredPrevious);
+      } catch {
+        // Even the rename failed: record the original path so the next update
+        // still retries it.
+        deferredPrevious = previous;
+      }
+      try {
+        await recordDeferredCleanup(installDir, deferredPrevious);
+      } catch {
+        // Recording is best-effort; the update itself already succeeded.
+      }
+    }
+  } else {
+    await rm(previous, { recursive: true, force: true });
+  }
+
+  // Rebake the Windows launchers against the release that just took its place:
+  // both the CLI entry the launchers point at and the recorded version moved
+  // with the swap. ensureLauncher is a no-op off win32 and rewrites nothing
+  // when the launchers already match.
+  if (home) {
+    try {
+      await ensureLauncher(home);
+    } catch {
+      // Best-effort: the new install is already in place and usable, so a
+      // launcher rebake failure must not fail the update.
+    }
+  }
 
   // Finalize first: it runs the rename and the harness migrations the new
   // version needs. Only once it completes is the update done, so success
@@ -842,6 +1111,15 @@ async function runTarballUpdate({
     } else {
       successFn(`Nexus CLI updated successfully${after ? ` (v${after})` : ""}.`);
     }
+  }
+
+  // The update succeeded: report the old directory that Windows would not
+  // release, so the user knows what to delete if the next update cannot.
+  if (deferredPrevious) {
+    infoFn(
+      `The old install could not be deleted and is kept at ${deferredPrevious}. `
+      + "It is removed automatically at the next update, or delete it now.",
+    );
   }
 
   await printNotes({
@@ -881,10 +1159,13 @@ async function runTarballUpdate({
  *   downloadTarball?: typeof downloadCliTarball,
  *   renameDir?: typeof rename,
  *   fetchImpl?: typeof fetch,
+ *   entryPath?: string,
+ *   checkProcesses?: typeof assertWindowsUninstallSafe,
+ *   getCwd?: () => string,
  * }} [dependencies]
  */
 export async function runUpgradeCommand({
-  home = process.env.HOME ?? "",
+  home = resolveHomeDirOrEmpty(process.env, process.platform),
   execFile = execFileSync,
   exists = existsSync,
   readVersion = readInstalledVersion,
@@ -903,10 +1184,24 @@ export async function runUpgradeCommand({
   downloadTarball = downloadCliTarball,
   renameDir = rename,
   fetchImpl = fetch,
+  entryPath = process.argv[1],
+  checkProcesses = assertWindowsUninstallSafe,
+  getCwd = () => process.cwd(),
 } = {}) {
   if (!home) {
     throw new Error("HOME is not set; update requires HOME to be set.");
   }
+
+  // An npm-global install updates through npm, not the tarball swap: the npm
+  // shim and its node_modules tree must not be replaced here. Print the npm
+  // command and stop with exit 0; do not run npm and do not delete the shim.
+  const npmPackage = npmGlobalPackageFromEntry(entryPath);
+  if (npmPackage) {
+    infoFn("This Nexus CLI was installed with npm. Update it with:");
+    infoFn(`  npm i -g ${npmPackage}@latest`);
+    return;
+  }
+
   const installDir = path.join(home, DATA_DIRNAME, "cli");
 
   printBannerFn();
@@ -925,9 +1220,15 @@ export async function runUpgradeCommand({
   }
 
   if (!exists(installDir)) {
-    infoFn("Nothing to update: Nexus CLI was not installed via the curl installer.");
-    infoFn("Re-run the installer to get the latest version:");
-    infoFn("  curl -fsSL https://nexus.fireworks.ai/install.sh | bash");
+    if (process.platform === "win32") {
+      infoFn("Nothing to update: Nexus CLI was not installed.");
+      infoFn("Install the latest version from PowerShell:");
+      infoFn(`  ${WINDOWS_INSTALL_COMMAND}`);
+    } else {
+      infoFn("Nothing to update: Nexus CLI was not installed via the curl installer.");
+      infoFn("Re-run the installer to get the latest version:");
+      infoFn(`  ${POSIX_INSTALL_COMMAND}`);
+    }
     await finalize(home, installDir);
     return;
   }
@@ -955,6 +1256,8 @@ export async function runUpgradeCommand({
       downloadTarball,
       renameDir,
       fetchImpl,
+      checkProcesses,
+      getCwd,
     });
   }
 
@@ -1243,6 +1546,11 @@ function unrecordedLegacyAside(home, recordedAsideDirs = setAsideDirs(home)) {
  * @param {{
  *   skipPerHarnessDirs?: Set<string>,
  *   reportStep?: (label: string) => Promise<void> | void,
+ *   cleanupPaths?: typeof removeUninstallPaths,
+ *   readInstallRecord?: (home: string) => Promise<object | null>,
+ *   removePathEntry?: (dir: string) => Promise<unknown>,
+ *   removeProfileHook?: (home: string) => Promise<boolean>,
+ *   entryPath?: string,
  * }} [opts]  `skipPerHarnessDirs`: harness dirs already removed by the
  *   interactive path (the non-interactive path removes all). Interactive runs
  *   only reach this function when every restore succeeded, so the skip set holds
@@ -1251,10 +1559,39 @@ function unrecordedLegacyAside(home, recordedAsideDirs = setAsideDirs(home)) {
  *   cleanup step so the interactive path can tick a checklist.
  * @returns {Promise<{ path: string, message: string }[]>} removal failures
  */
-async function removeFireConnectFiles(home, removeCatalog, { skipPerHarnessDirs, reportStep, cleanupPaths = removeUninstallPaths } = {}) {
+async function removeFireConnectFiles(home, removeCatalog, {
+  skipPerHarnessDirs, reportStep, cleanupPaths = removeUninstallPaths,
+  readInstallRecord = readWindowsInstallRecord,
+  removePathEntry = removeUserPathEntry,
+  removeProfileHook = removePowerShellHook,
+  entryPath = process.argv[1],
+} = {}) {
   const aside = unrecordedLegacyAside(home);
+
+  // The Windows install record lives under ~/.nexus, so read it BEFORE the
+  // install root is deleted. The recorded PATH entry is removed here, in the
+  // main process — never in the deferred worker. removeUserPathEntry drops
+  // only an exact case-insensitive match, keeps every other entry and its
+  // order, and broadcasts WM_SETTINGCHANGE.
+  let record = null;
+  try {
+    record = await readInstallRecord(home);
+  } catch {
+    record = null;
+  }
+  if (record && typeof record.pathEntry === "string" && record.pathEntry !== "") {
+    await removePathEntry(record.pathEntry).catch(() => {});
+  }
+
   await removeShellEnvHook(home).catch(() => {});
   await reportStep?.("Shell environment hook");
+
+  if (process.platform === "win32") {
+    // Remove the managed marker block from $PROFILE.CurrentUserAllHosts only;
+    // every other line stays byte-identical.
+    await removeProfileHook(home).catch(() => {});
+    await reportStep?.("PowerShell profile hook");
+  }
 
   await deleteSecret(home);
   await reportStep?.("Stored API key");
@@ -1267,9 +1604,40 @@ async function removeFireConnectFiles(home, removeCatalog, { skipPerHarnessDirs,
     ...(removeCatalog ? [path.join(home, CODEX_CATALOG_RELATIVE_PATH)] : []),
     globalConfigPath(home),
     ...await installFootprint(home),
+    // npm-global shims of this package only; content-verified, so another
+    // package's shim is never removed.
+    ...await ownedNpmShims(entryPath),
   ];
 
-  const { failures: removalFailures, deferred } = await cleanupPaths(home, pathsToRemove);
+  // Recorded Windows launchers: remove the recorded files. The launcher dir is
+  // removed only when it holds nothing but recorded launchers — a dir with
+  // another file stays. When the whole dir is ours it is deferred, because a
+  // .cmd this process was launched from stays locked until exit; the deferred
+  // worker then removes the dir (and the files inside it) after exit.
+  const deferPaths = [];
+  if (record && typeof record.launcherDir === "string" && record.launcherDir !== "" && Array.isArray(record.launchers)) {
+    const launcherFiles = record.launchers
+      .filter((name) => typeof name === "string" && name !== "" && !name.includes("/") && !name.includes("\\"))
+      .map((name) => path.join(record.launcherDir, name));
+    if (launcherFiles.length > 0) {
+      let entries = [];
+      try {
+        entries = await readdir(record.launcherDir);
+      } catch {
+        entries = [];
+      }
+      const onlyRecorded = entries.every((name) => launcherFiles.includes(path.join(record.launcherDir, name)));
+      if (onlyRecorded) {
+        pathsToRemove.push(record.launcherDir);
+        deferPaths.push(record.launcherDir);
+      } else {
+        pathsToRemove.push(...launcherFiles);
+        deferPaths.push(...launcherFiles);
+      }
+    }
+  }
+
+  const { failures: removalFailures, deferred } = await cleanupPaths(home, pathsToRemove, { deferPaths });
   if (aside.looksNexus) {
     if (aside.keyFiles.length > 0) {
       const keyFileNames = aside.keyFiles.map((keyFile) => path.basename(keyFile)).join(", ");
@@ -1395,21 +1763,66 @@ function printUninstallSummary({ offErrors, removalFailures }) {
  * Non-interactive (no TTY, or --force): force-restore every harness without
  * waiting (CI/scripts), then batch-remove all files unless a restore failed.
  *
+ * --force-cleanup (or NEXUS_FORCE_UNINSTALL=1) skips only the loaded-module
+ * check when it cannot run (e.g., tasklist-only inspection). It never
+ * bypasses a proven blocker, and --force never skips process checks.
+ *
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
 export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallPaths, checkProcesses = assertWindowsUninstallSafe } = {}) {
-  const home = process.env.HOME ?? "";
+  const home = ctx.home || resolveHomeDirOrEmpty(process.env, process.platform);
   if (!home) {
     throw new Error("HOME is not set; uninstall requires HOME to be set.");
   }
-  if (ctx.home && ctx.home !== home) {
+  if (ctx.homeFromFlag) {
     throw new Error("uninstall does not support --home");
   }
   if (ctx.settingsPath || ctx.configPath || ctx.dataDir) {
     throw new Error("uninstall does not support path overrides");
   }
 
-  await checkProcesses(home);
+  // --force-cleanup (or NEXUS_FORCE_UNINSTALL=1) allows uninstalling when the
+  // loaded-module check cannot run. It never bypasses a proven blocker.
+  const forceCleanup = Boolean(ctx.forceCleanup) || process.env.NEXUS_FORCE_UNINSTALL === "1";
+  let cleanupWarningShown = false;
+  const warnCleanupSkipped = (detail) => {
+    if (cleanupWarningShown) return;
+    cleanupWarningShown = true;
+    console.warn(`Warning: --force-cleanup set; skipping the loaded-module check${detail}.`);
+  };
+
+  async function assertUninstallProcessesSafe() {
+    let result;
+    try {
+      result = await checkProcesses(home);
+    } catch (error) {
+      // No inspection tool worked: fail closed and name the failed tools.
+      if (Array.isArray(error?.failures) || error?.tool) {
+        const failed = (Array.isArray(error?.failures) ? error.failures : [{ tool: error.tool, reason: error.message }])
+          .map((failure) => `${failure.tool}: ${failure.reason}`)
+          .join("; ");
+        throw new Error(`Cannot safely uninstall Nexus CLI: Windows process inspection is unavailable. Failed tools: ${failed}. Quit Nexus Desktop and any other Nexus CLI processes, then rerun \`nexus uninstall\`. Uninstall stopped before file cleanup.`);
+      }
+      if (error?.code === "MODULE_INSPECTION_UNAVAILABLE") {
+        if (!forceCleanup) {
+          throw new Error(`${error.message} Loaded-module inspection is unavailable. Pass --force-cleanup (or set NEXUS_FORCE_UNINSTALL=1) to skip this check.`);
+        }
+        warnCleanupSkipped(" (module inspection failed)");
+        return;
+      }
+      throw error;
+    }
+    // Only tasklist worked: managed image names were checked, but loaded
+    // modules could not be. Refuse unless the user opts out explicitly.
+    if (result && result.moduleInspection === false) {
+      if (!forceCleanup) {
+        throw new Error("Cannot safely uninstall Nexus CLI: loaded-module inspection is unavailable (only tasklist succeeded). Quit Nexus Desktop and any other Nexus CLI processes, then rerun `nexus uninstall`, or pass --force-cleanup (or set NEXUS_FORCE_UNINSTALL=1) to continue without this check.");
+      }
+      warnCleanupSkipped(" (tasklist-only scan)");
+    }
+  }
+
+  await assertUninstallProcessesSafe();
 
   const harnessIds = await listHarnessIdsToRestore(ctx, home);
   // Interactive only when stdin is a TTY and the user didn't pass --force.
@@ -1524,7 +1937,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
   }
 
   const cleanupWidth = "Shell environment hook".length;
-  await checkProcesses(home);
+  await assertUninstallProcessesSafe();
   const removalFailures = await removeFireConnectFiles(home, removeCatalog, {
     cleanupPaths,
     skipPerHarnessDirs: interactive ? removedHarnessDirs : undefined,
@@ -1535,6 +1948,13 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
       }
       : undefined,
   });
+
+  // Optional HKCU uninstall entry: removed here in the main process, and only
+  // when file cleanup fully succeeded — a failed cleanup leaves the app in
+  // place, so the entry must stay. Best effort; never fails the uninstall.
+  if (removalFailures.length === 0) {
+    await removeWindowsUninstallEntry().catch(() => {});
+  }
 
   if (interactive && removalFailures.length === 0 && offErrors.length === 0) {
     printFarewell(restoredLabels);
@@ -1558,6 +1978,12 @@ export async function runGlobalCommand(parsed) {
   if (command === "launcher") {
     const { runLauncherCommand } = await import("./launcher.mjs");
     await runLauncherCommand(ctx);
+    return;
+  }
+
+  if (command === "internal") {
+    const { runInternalCommand } = await import("./launcher.mjs");
+    await runInternalCommand(parsed.internalSubcommand, ctx);
     return;
   }
 
@@ -1606,7 +2032,7 @@ export async function runGlobalCommand(parsed) {
   }
 
   if (command === "update") {
-    await runUpgradeCommand();
+    await runUpgradeCommand({ home: ctx.home });
     return;
   }
 

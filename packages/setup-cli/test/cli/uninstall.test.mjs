@@ -20,6 +20,13 @@ import { vscodeDataDir, vscodeStateDbPath, writeVscodeBackup } from "../../lib/h
 import { detectVscodeInstall } from "../../lib/harnesses/vscode/install.mjs";
 import { ensureItemTable, readItemTableValue, writeItemTableValue } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
 import { appUserDataDir } from "../../lib/io/user-data-dir.mjs";
+import { spawnSync } from "node:child_process";
+import { chmod } from "node:fs/promises";
+import { printHelp } from "../../lib/cli/commands/global.mjs";
+import { CHATGPT_RUNNING_MESSAGE, CODEX_SESSION_RUNNING_MESSAGE } from "../../lib/harnesses/codex/ide-running.mjs";
+import { darwinSpecCmdlineMatches, forcedWarning, isIdeRunning, pgrepArgs, runPgrep } from "../../lib/io/ide-running.mjs";
+import { assertWindowsUninstallSafe } from "../../lib/system/windows-uninstall-processes.mjs";
+import { listProcesses } from "../../lib/system/process-inspect.mjs";
 
 const hasVscodeSqlite = await supportsVscodeSqlite();
 
@@ -1051,5 +1058,194 @@ describe("uninstall after an interrupted on", () => {
     assert.equal(await readFile(modelsPath, "utf8"), models);
     assert.equal(await readFile(authPath, "utf8"), auth);
     assert.equal(await readFile(settingsPath, "utf8"), settings);
+  });
+});
+
+describe("uninstall --help", () => {
+  const captureHelp = (topic) => {
+    const previousColor = process.env.NO_COLOR;
+    process.env.NO_COLOR = "1";
+    const lines = [];
+    const realLog = console.log;
+    console.log = (...args) => lines.push(args.join(" "));
+    try {
+      printHelp(topic);
+    } finally {
+      console.log = realLog;
+      if (previousColor === undefined) delete process.env.NO_COLOR;
+      else process.env.NO_COLOR = previousColor;
+    }
+    return lines.join("\n");
+  };
+
+  // Both escapes exist and they are not the same escape: --force is about the
+  // terminal, --force-cleanup is about a check that could not run. The help has
+  // to say so, or users reach for --force against a live Nexus Desktop.
+  it("documents --force, --force-cleanup, and what neither one bypasses", () => {
+    const help = captureHelp("uninstall");
+    assert.match(help, /--force\b/);
+    assert.match(help, /--force-cleanup/);
+    assert.match(help, /Does not skip process checks\./);
+    assert.match(help, /A proven blocker still refuses the uninstall\./);
+    assert.match(help, /NEXUS_FORCE_UNINSTALL=1/);
+    assert.match(help, /only tasklist succeeded/);
+  });
+
+  it("nexus uninstall --help prints the same contract through the CLI", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-uninstall-help-"));
+    const result = await runCli(["uninstall", "--help"], { home });
+    assert.equal(result.code, 0, result.stderr);
+    const out = result.stdout + result.stderr;
+    assert.match(out, /--force-cleanup/);
+    assert.match(out, /A proven blocker still refuses the uninstall\./);
+    assert.match(out, /Does not skip process checks\./);
+  });
+});
+
+describe("uninstall process inspection platform isolation", () => {
+  // The POSIX guards must keep their exact wording: they are the only thing
+  // telling a user which app to quit, and M8 must not have softened them.
+  it("keeps the ChatGPT and Codex running messages byte for byte", () => {
+    assert.equal(
+      CODEX_SESSION_RUNNING_MESSAGE,
+      "Codex is running. Every Codex session shares one background process that loads "
+      + "config.toml and the model catalog when it starts, so the change would not take "
+      + "effect until all of them exit. Close every Codex session (/quit, or Ctrl-C twice), "
+      + "then rerun. Or pass --force to write anyway (not recommended).",
+    );
+    assert.match(CHATGPT_RUNNING_MESSAGE, /^The ChatGPT app is running\. Quit the ChatGPT app \(.+\) /);
+    assert.match(CHATGPT_RUNNING_MESSAGE, /then rerun\. Or pass --force to write anyway \(not recommended\)\.$/);
+  });
+
+  it("drops the --force escape from the message it already took", () => {
+    const warning = forcedWarning(CODEX_SESSION_RUNNING_MESSAGE);
+    assert.match(warning, /^Writing anyway \(--force\)\. /);
+    assert.doesNotMatch(warning, /Or pass --force/);
+    assert.equal(warning.slice("Writing anyway (--force). ".length),
+      CODEX_SESSION_RUNNING_MESSAGE.replace(/\s*Or pass --force\b.*$/s, ""));
+  });
+
+  it("scopes pgrep to the current user and drops the filter when pgrep rejects -u", () => {
+    assert.deepEqual(pgrepArgs("ChatGPT.app", 501), ["-u", "501", "-f", "ChatGPT.app"]);
+    // null means "every user": a BusyBox pgrep has no -u, and an unknown uid
+    // must not silently narrow the search to nobody.
+    assert.deepEqual(pgrepArgs("ChatGPT.app", null), ["-f", "ChatGPT.app"]);
+
+    const calls = [];
+    const previousGetuid = Object.getOwnPropertyDescriptor(process, "getuid");
+    Object.defineProperty(process, "getuid", { value: () => 501, configurable: true, writable: true });
+    try {
+      const accepted = runPgrep("pat", (exe, args) => {
+        calls.push([exe, args]);
+        return { status: 0, stdout: "7\n" };
+      });
+      assert.deepEqual(calls, [["pgrep", ["-u", "501", "-f", "pat"]]]);
+      assert.equal(accepted.stdout, "7\n");
+
+      // A rejected -u prints usage and exits non-zero. Reading that as "not
+      // running" would let a write through while the IDE is open.
+      calls.length = 0;
+      const rejected = runPgrep("pat", (exe, args) => {
+        calls.push([exe, args]);
+        return args[0] === "-u"
+          ? { status: 2, stdout: "", stderr: "pgrep: illegal option -- u" }
+          : { status: 0, stdout: "9\n" };
+      });
+      assert.deepEqual(calls, [["pgrep", ["-u", "501", "-f", "pat"]], ["pgrep", ["-f", "pat"]]]);
+      assert.equal(rejected.stdout, "9\n");
+    } finally {
+      if (previousGetuid) Object.defineProperty(process, "getuid", previousGetuid);
+      else delete process.getuid;
+    }
+  });
+
+  it("re-verifies every macOS hit so pgrep and Electron helpers never count", () => {
+    const matches = darwinSpecCmdlineMatches("ChatGPT.app/Contents/MacOS/ChatGPT");
+    assert.equal(matches("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"), true);
+    // pgrep's own argv carries the pattern, so a bare hit is always itself.
+    assert.equal(matches("pgrep -f ChatGPT.app/Contents/MacOS/ChatGPT"), false);
+    assert.equal(matches("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --type=GPU"), false);
+    assert.equal(matches("/Applications/Other.app/Contents/MacOS/Other"), false);
+  });
+
+  it("needs a real hit on darwin/linux, and never guesses from a bare pgrep exit", { skip: process.platform === "win32" }, async (t) => {
+    const spec = {
+      darwinPattern: "ChatGPT.app/Contents/MacOS/ChatGPT",
+      linuxPattern: "[/](chatgpt|ChatGPT)([[:space:]]|$)",
+      linuxCmdlineMatches: (cmdline) => !/\s--type=/.test(cmdline),
+      windowsImage: "ChatGPT\\.exe",
+    };
+    const quiet = { status: 1, stdout: "", stderr: "" };
+    assert.equal(isIdeRunning(spec, { platform: "linux", spawn: () => quiet }), false);
+    assert.equal(isIdeRunning(spec, { platform: "darwin", spawn: () => quiet }), false);
+    assert.equal(isIdeRunning(spec, { platform: "linux", spawn: () => ({ status: 0, stdout: "" }) }), false);
+    // A hit is only a hit once /proc/<pid>/cmdline (linux) or `ps -o args=`
+    // (darwin) confirms it. On a real host these read the live system.
+    t.diagnostic("live /proc and ps re-verification runs only on POSIX hosts");
+  });
+
+  it("leaves non-win32 platforms to the POSIX guards and inspects nothing", async () => {
+    for (const platform of ["linux", "darwin"]) {
+      assert.deepEqual(
+        await assertWindowsUninstallSafe("home", {
+          platform, run: () => assert.fail("must not query"), list: () => assert.fail("must not list"),
+        }),
+        { moduleInspection: true },
+      );
+    }
+  });
+
+  // The Windows chain must stay a Windows chain: pwsh, powershell, tasklist.
+  // Nothing in it may reach for pgrep/ps/pidof/lsof, and nothing may shell out.
+  it("never runs pgrep, ps, pidof, or lsof on the win32 path", async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "fc-uninstall-tools-"));
+    const stubs = path.join(root, "stubs");
+    const emptySystemRoot = path.join(root, "systemroot");
+    const tempHome = path.join(root, "home");
+    for (const dir of [stubs, emptySystemRoot, tempHome]) await mkdir(dir, { recursive: true });
+    const log = path.join(root, "posix-tools.log");
+    for (const name of ["pgrep", "ps", "pidof", "lsof"]) {
+      if (IS_WINDOWS) {
+        const stub = path.join(stubs, `${name}.cmd`);
+        await writeFile(stub, `@echo off\r\necho ${name}>>"${log}"\r\nexit /b 1\r\n`);
+      } else {
+        const stub = path.join(stubs, name);
+        await writeFile(stub, `#!/bin/sh\necho ${name} >> "${log}"\nexit 1\n`);
+        await chmod(stub, 0o755);
+      }
+    }
+
+    const script = `
+      import process from 'node:process';
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      // Only the inspection calls see this: a child that starts with a hollow
+      // SystemRoot dies before it can report anything.
+      process.env.PATH = ${JSON.stringify(stubs)};
+      process.env.SystemRoot = ${JSON.stringify(emptySystemRoot)};
+      const { listProcesses } = await import(${JSON.stringify(new URL("../../lib/system/process-inspect.mjs", import.meta.url).href)});
+      const { assertWindowsUninstallSafe } = await import(${JSON.stringify(new URL("../../lib/system/windows-uninstall-processes.mjs", import.meta.url).href)});
+      const tools = (error) => (error?.failures ?? []).map((failure) => failure.tool);
+      const report = {};
+      try { listProcesses(); report.list = "returned"; }
+      catch (error) { report.list = { code: error.code, tools: tools(error) }; }
+      try {
+        await assertWindowsUninstallSafe(${JSON.stringify(tempHome)}, { platform: "win32" });
+        report.guard = "returned";
+      } catch (error) { report.guard = { code: error.code, tools: tools(error) }; }
+      console.log(JSON.stringify(report));
+    `;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8", timeout: 60000,
+      env: { ...process.env, HOME: tempHome, USERPROFILE: tempHome, NO_COLOR: "1" },
+    });
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+
+    const report = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    for (const entry of [report.list, report.guard]) {
+      assert.equal(entry.code, "INSPECT_UNAVAILABLE", result.stdout);
+      assert.deepEqual(entry.tools, ["pwsh", "powershell", "tasklist"]);
+    }
+    assert.equal(await pathExists(log), false, `a POSIX inspection tool ran: ${await readFile(log, "utf8").catch(() => "")}`);
   });
 });

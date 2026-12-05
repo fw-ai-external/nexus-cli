@@ -20,6 +20,10 @@ import { warnInsecureUrlOverride } from "../system/url-override-warning.mjs";
  *
  * Never throws — callers map the result to one-line recovery copy.
  *
+ * Under `NEXUS_TEST=1` with no `gatewayUrl`/`NEXUS_GATEWAY_URL` override it does
+ * NOT fetch: the key is reported as locally present, so a placeholder key can
+ * never reach the live gateway. Production is unaffected.
+ *
  * @param {string} apiKey
  * @param {{ gatewayUrl?: string, timeoutMs?: number, quiet?: boolean, fetchFn?: typeof fetch }} [options]
  *   `timeoutMs` bounds the request for display paths that must paint
@@ -30,9 +34,20 @@ export async function verifyFireworksApiKey(
   apiKey,
   { gatewayUrl = "", timeoutMs = 0, quiet = false, fetchFn = fetch } = {},
 ) {
-  const base = (gatewayUrl
-    || process.env.NEXUS_GATEWAY_URL?.trim()
-    || FIREWORKS_GATEWAY_URL).replace(/\/+$/, "");
+  // Test isolation: `NEXUS_TEST=1` must never reach the live gateway. A saved
+  // placeholder key would otherwise hang the suite on a real network round trip
+  // (or fail it when the host is offline), so the key is treated as locally
+  // present instead. Specs that need a real verify answer point `gatewayUrl` or
+  // `NEXUS_GATEWAY_URL` at a local double — `test/global-setup.mjs` does that
+  // for every test process — so those calls still run against the loopback mock.
+  // Only the default production target is short-circuited, and `NEXUS_TEST` is
+  // never "1" outside tests, so the production path is unchanged.
+  const override = gatewayUrl || process.env.NEXUS_GATEWAY_URL?.trim() || "";
+  if (process.env.NEXUS_TEST === "1" && !override) {
+    return { ok: true, reason: "", email: "", accountId: "", status: 200, detail: "" };
+  }
+
+  const base = (override || FIREWORKS_GATEWAY_URL).replace(/\/+$/, "");
   if (!quiet) warnInsecureUrlOverride(base, gatewayUrl ? "Gateway URL override" : "NEXUS_GATEWAY_URL");
 
   let response;

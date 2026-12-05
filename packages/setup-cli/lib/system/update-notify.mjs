@@ -1,3 +1,4 @@
+import { renameWithBusyRetry } from "../io/atomic-write.mjs";
 import {
   mkdirSync,
   openSync,
@@ -40,6 +41,7 @@ const SKIP_UPDATE_CHECK_COMMANDS = new Set([
   "version",
   "banner",
   "finalize-install",
+  "internal",
 ]);
 
 export { isUpgradePromptSnoozed } from "./update-cache.mjs";
@@ -133,7 +135,7 @@ export function tryAcquireUpdateLock(home, now = Date.now()) {
     // Move the stale lock aside and check the file actually moved: if another
     // process replaced it since our check, put its fresh lock back.
     const aside = `${lockPath}.${process.pid}-${randomBytes(4).toString("hex")}`;
-    renameSync(lockPath, aside);
+    renameWithBusyRetry(lockPath, aside, null);
     if (now - statSync(aside).mtimeMs < PENDING_TTL_MS) {
       try {
         linkSync(aside, lockPath);

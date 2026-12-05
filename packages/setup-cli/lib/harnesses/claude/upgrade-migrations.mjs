@@ -22,6 +22,7 @@ import {
 import { claudeCodeModelId } from "./code-context.mjs";
 import { fireworksModelDisplayFields } from "./picker-labels.mjs";
 import { resolveFireworksApiKeyValue } from "../../keys/api-key.mjs";
+import { resolveCliPath } from "../../cli/path.mjs";
 import { disableWebsearchMcp } from "../../system/websearch-mcp.mjs";
 import {
   CLAUDE_CODE_BEHAVIOR_ENV,
@@ -535,8 +536,18 @@ export async function migrateClaudeAttributionHeaderLeftoverOnUpgrade(home) {
   return Boolean(settings || backup);
 }
 
-/** A pre-rename `apiKeyHelper` that runs the removed `~/.local/bin/fireconnect` launcher. */
-const LEGACY_HELPER_LAUNCHER = /([/\\]\.local[/\\]bin[/\\])fireconnect(\.cmd)?(?=['"]?(?:\s|$))/;
+/**
+ * The pre-rename launcher inside an `apiKeyHelper` command, captured so the
+ * file name can be renamed in place: `…/.local/bin/fireconnect[.cmd]`.
+ */
+const LEGACY_HELPER_RENAME = /([/\\]\.local[/\\]bin[/\\])fireconnect(\.cmd)?(?=['"]?(?:\s|$))/;
+
+/**
+ * The whole pre-rename launcher token: an optional quote, the path through
+ * `fireconnect[.cmd]`, and the matching quote. Windows moves the directory as
+ * well as the file name, so there the token has to be swapped as a unit.
+ */
+const LEGACY_HELPER_TOKEN = /(["'])?[^\s"']*[/\\]\.local[/\\]bin[/\\]fireconnect(?:\.cmd)?\1(?=['"]?(?:\s|$))/;
 
 /**
  * Re-point a v0.8-era `apiKeyHelper` (`~/.local/bin/fireconnect … key export`)
@@ -552,10 +563,36 @@ export async function migrateClaudeApiKeyHelperLauncherOnUpgrade(home) {
   if (typeof helper !== "string" || !/(?:^|\s)key\s+export(?:\s|$)/.test(helper)) {
     return false;
   }
-  const next = helper.replace(LEGACY_HELPER_LAUNCHER, "$1nexus$2");
+  const next = rePointLegacyHelperLauncher(helper, home);
   if (next === helper) {
     return false;
   }
   await writeJson(settingsPath, { ...settings, apiKeyHelper: next }, { mode: 0o600 });
   return true;
+}
+
+/**
+ * Swap the pre-rename launcher token for the launcher this install has.
+ * POSIX keeps its launcher in `~/.local/bin`, so the name is renamed in place
+ * exactly as before. Windows moved its launcher to `%LOCALAPPDATA%\nexus\bin`
+ * (M5.R15), so the token is replaced by the target `resolveCliPath` resolves.
+ * @param {string} helper the stored `apiKeyHelper` command
+ * @param {string} home
+ * @returns {string} the command with its launcher re-pointed, or the input
+ */
+function rePointLegacyHelperLauncher(helper, home) {
+  const target = resolveCliPath(home);
+  // With no launcher installed `resolveCliPath` can only name this CLI's own
+  // entrypoint, which needs `node` in front of it and is no helper target.
+  // Stay with the in-place rename, which is what always worked before.
+  if (target.endsWith(".mjs")) {
+    return helper.replace(LEGACY_HELPER_RENAME, "$1nexus$2");
+  }
+  const match = LEGACY_HELPER_TOKEN.exec(helper);
+  if (!match) {
+    return helper;
+  }
+  // Keep the helper one argument: quote only when the path has whitespace.
+  const token = /\s/.test(target) ? `"${target}"` : target;
+  return helper.slice(0, match.index) + token + helper.slice(match.index + match[0].length);
 }

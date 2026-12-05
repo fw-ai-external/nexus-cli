@@ -7,6 +7,7 @@ import {
   cliDependenciesMissingMessage,
   ensureCliDependencies,
 } from "../lib/system/ensure-cli-deps.mjs";
+import { resolveHomeDirOrEmpty } from "../lib/system/home-dir.mjs";
 
 /*
  * `node:sqlite` (used for Cursor/VS Code `state.vscdb`) emits an
@@ -64,7 +65,7 @@ async function run() {
     renameMigrationIncomplete,
   } = await import("../lib/system/data-dir.mjs");
   const { hasOwnedLegacyLauncher } = await import("../lib/system/launchers.mjs");
-  const home = parsed.ctx?.home || process.env.HOME || "";
+  const home = parsed.ctx?.home || resolveHomeDirOrEmpty(process.env, process.platform);
   const uninstalling = parsed.kind === "global" && parsed.command === "uninstall";
   const announceRename = !uninstalling
     && renameAnnouncementDue(home, { legacyLauncher: hasOwnedLegacyLauncher(home) });

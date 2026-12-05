@@ -32,7 +32,7 @@ import { printNote, printSuccess } from "../messages.mjs";
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
 export async function runConfigureCommand(ctx) {
-  const home = ctx.home || (process.env.HOME ?? "");
+  const home = ctx.home || "";
   if (!home) {
     throw new Error("HOME is not set; pass --home or set HOME");
   }

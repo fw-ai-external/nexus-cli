@@ -1,5 +1,6 @@
 import { printOpenCodeRestartHint } from "../../cli/messages.mjs";
 import {
+  printHarnessInstallMissing,
   printStructuredHarnessStatus,
   printModelAccessNote,
 } from "../../harness/status-display.mjs";
@@ -159,6 +160,10 @@ export default defineHarnessProfile({
   }),
   async providerStatus(ctx) {
     ensureHomeForHarness(ctx, HARNESS.OPENCODE);
+    // M10.R27: report an absent OpenCode instead of erroring.
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.OPENCODE, ctx.home)) {
+      return;
+    }
     const { configPath } = opencodePathsFor(ctx);
     const config = await readJsonIfExists(configPath);
     return opencodeProviderStatus(config);
@@ -192,6 +197,9 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.OPENCODE);
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.OPENCODE, ctx.home)) {
+      return;
+    }
     const { configPath } = opencodePathsFor(ctx);
     const config = await readJsonIfExists(configPath);
 

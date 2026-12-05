@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+
+import { LEGACY_DATA_DIRNAME } from "./data-dir.mjs";
 
 async function treeSignature(root, creationTimes) {
   const rows = [];
@@ -158,10 +160,30 @@ try {
   }
 }
 
+/** Best-effort removal of the optional HKCU "Uninstall" entry, main process only. */
+export async function removeWindowsUninstallEntry({
+  platform = process.platform, spawnSyncProcess = spawnSync,
+} = {}) {
+  if (platform !== "win32") return false;
+  const script = [
+    "$ErrorActionPreference='Stop';",
+    "$key='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NexusCLI';",
+    "if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }",
+  ].join(" ");
+  try {
+    const result = spawnSyncProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      windowsHide: true, timeout: 30000,
+    });
+    return !result.error && result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Only known Windows process-owned paths are deferred; other errors stay fatal. */
 export async function removeUninstallPaths(home, paths, {
   platform = process.platform, spawnProcess = spawn, env = process.env,
-  pid = process.pid, remove = rm, exists = existsSync,
+  pid = process.pid, remove = rm, exists = existsSync, deferPaths = [],
 } = {}) {
   const deferred = [];
   const failures = [];
@@ -170,8 +192,24 @@ export async function removeUninstallPaths(home, paths, {
     path.join(home, ".local", "bin", "nexus.cmd"), path.join(home, ".local", "bin", "fireconnect.cmd"),
   ]);
   const deferWindows = platform === "win32" && (process.env.NEXUS_TEST !== "1" || spawnProcess !== spawn);
+  const legacyDataDir = path.join(home, LEGACY_DATA_DIRNAME);
+  // A win32 ~/.fireconnect junction points at ~/.nexus. Deleting the junction
+  // before the target avoids a dangling link the worker would skip, so it goes
+  // first in the deferred set.
+  let legacyIsLink = false;
+  if (deferWindows && paths.includes(legacyDataDir)) {
+    try {
+      legacyIsLink = (await lstat(legacyDataDir)).isSymbolicLink();
+    } catch {
+      legacyIsLink = false;
+    }
+  }
   for (const file of paths) {
-    if (deferWindows && processOwned.has(file)) {
+    if (file === legacyDataDir && legacyIsLink) {
+      if (exists(file)) deferred.unshift(file);
+      continue;
+    }
+    if (deferWindows && (processOwned.has(file) || deferPaths.includes(file))) {
       if (exists(file)) deferred.push(file);
       continue;
     }
@@ -186,7 +224,10 @@ export async function removeUninstallPaths(home, paths, {
       const ordered = deferred.filter((file) => !file.endsWith(".cmd")).concat(deferred.filter((file) => file.endsWith(".cmd")));
       await scheduleCleanup(ordered, { spawnProcess, env, pid, home });
     } catch (error) {
-      failures.push(...deferred.map((file) => ({ path: file, message: `Could not schedule removal after exit: ${error.message}` })));
+      failures.push(...deferred.map((file) => ({
+        path: file,
+        message: `Could not schedule removal after exit: ${error.message} Remove it manually: Remove-Item -LiteralPath '${file}' -Force -Recurse`,
+      })));
       return { failures, deferred: [] };
     }
   }

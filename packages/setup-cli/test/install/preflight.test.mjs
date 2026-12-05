@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readFile,
   readlink,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -649,7 +650,9 @@ describe("install.sh download", { skip: GIT_BASH_SKIP }, () => {
   }
 
   async function withInstalledCli(callback) {
-    const root = await mkdtemp(path.join(os.tmpdir(), "nexus-install-download-"));
+    // Canonicalise the temp root: os.tmpdir() can hand back the 8.3 short name
+    // (C:\Users\RWBASK~1\...) while Git Bash's `pwd -W` prints the long name.
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "nexus-install-download-")));
     const home = path.join(root, "home");
     const installed = path.join(home, ".nexus/cli/packages/setup-cli/bin/nexus.mjs");
     await mkdir(path.dirname(installed), { recursive: true });
@@ -687,9 +690,20 @@ describe("install.sh download", { skip: GIT_BASH_SKIP }, () => {
       const npmLog = path.join(root, "npm-calls.log");
       const npm = path.join(stubBin, "npm");
       await mkdir(stubBin);
-      // Git Bash's $PWD reads `/tmp/...`; `pwd -W` gives the Windows path node sees.
+      // Git Bash's $PWD reads `/tmp/...`; `pwd -W` gives the Windows path node
+      // sees. Resolve it with fs.realpathSync.native inside the stub, so an 8.3
+      // short path (C:\Users\RWBASK~1\...) is logged as the same long path the
+      // test expects, and only when it names the very same file.
       const pwd = IS_WINDOWS ? "$(pwd -W)" : "$PWD";
-      await writeFile(npm, `#!/usr/bin/env bash\nprintf '%s\\n' "${pwd}" >> '${npmLog}'\n`);
+      await writeFile(
+        npm,
+        `#!/usr/bin/env bash\n`
+        + `out="${pwd}"\n`
+        + `if command -v node >/dev/null 2>&1; then\n`
+        + `  resolved="$(node -e 'process.stdout.write(require("fs").realpathSync.native(process.argv[1]))' "${pwd}")" && out="\${resolved}"\n`
+        + `fi\n`
+        + `printf '%s\\n' "\${out}" >> '${npmLog}'\n`,
+      );
       await chmod(npm, 0o755);
 
       const result = await runDownload(
@@ -819,12 +833,12 @@ describe("install.sh download", { skip: GIT_BASH_SKIP }, () => {
 });
 
 describe("install.sh names that belong to another program", { skip: GIT_BASH_SKIP }, () => {
-  async function runCheck(home) {
+  async function runCheck(home, extraEnv = {}) {
     const source = await readFile(INSTALL_PATH, "utf8");
     const fn = (name) => source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}$`, "m"))?.[0];
     const runner = path.join(home, "..", "check-runner.sh");
     await writeFile(runner, [fn("foreign_launcher"), fn("foreign_data_dir"), fn("check_names_are_ours"), "check_names_are_ours"].join("\n"));
-    return spawnSync(PATH_BASH, [runner], { encoding: "utf8", env: bashEnv({ HOME: home }) });
+    return spawnSync(PATH_BASH, [runner], { encoding: "utf8", env: bashEnv({ HOME: home, ...extraEnv }) });
   }
 
   async function withHome(callback) {
@@ -832,14 +846,33 @@ describe("install.sh names that belong to another program", { skip: GIT_BASH_SKI
     const home = path.join(root, "home");
     await mkdir(path.join(home, ".local/bin"), { recursive: true });
     try {
-      await callback(home);
+      await callback(home, root);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   }
 
-  it("stops before changing anything when another program owns ~/.local/bin/nexus", async () => {
-    await withHome(async (home) => {
+  it("stops before changing anything when another program owns a launcher", async () => {
+    await withHome(async (home, root) => {
+      if (IS_WINDOWS) {
+        // Windows launchers live in %LOCALAPPDATA%\nexus\bin, written by the
+        // CLI, so that is the pair the preflight has to defend.
+        const appdata = path.join(root, "appdata-local");
+        const bin = path.join(appdata, "nexus", "bin");
+        await mkdir(bin, { recursive: true });
+        const owned = [
+          ["nexus.cmd", "rem another program\r\n"],
+          ["nexus.ps1", "# another program\r\n"],
+        ];
+        for (const [name, body] of owned) await writeFile(path.join(bin, name), body);
+        const result = await runCheck(home, { LOCALAPPDATA: appdata });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /nexus\.cmd belongs to another program/);
+        for (const [name, body] of owned) {
+          assert.equal(await readFile(path.join(bin, name), "utf8"), body);
+        }
+        return;
+      }
       await writeFile(path.join(home, ".local/bin/nexus"), "#!/bin/sh\nexec other-tool\n");
       const result = await runCheck(home);
       assert.equal(result.status, 1);

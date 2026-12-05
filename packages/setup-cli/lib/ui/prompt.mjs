@@ -33,7 +33,8 @@ function fitWidth(line, width) {
   if (plain.length <= width) {
     return line;
   }
-  return `${plain.slice(0, Math.max(0, width - 1))}…`;
+  const ellipsis = symbols.ellipsis;
+  return `${plain.slice(0, Math.max(0, width - ellipsis.length))}${ellipsis}`;
 }
 
 /**
@@ -321,13 +322,13 @@ function renderRows({ items, index, pageSize, renderRow }) {
   const { start, end } = windowFor(items, index, pageSize);
   const rows = [];
   if (start > 0) {
-    rows.push(dim(`  ↑ ${start} more`));
+    rows.push(dim(`  ${symbols.arrowUp} ${start} more`));
   }
   for (let i = start; i < end; i += 1) {
     rows.push(renderRow(items[i], i === index, i));
   }
   if (end < items.length) {
-    rows.push(dim(`  ↓ ${items.length - end} more`));
+    rows.push(dim(`  ${symbols.arrowDown} ${items.length - end} more`));
   }
   return rows;
 }
@@ -375,7 +376,7 @@ export async function promptSelect({
           ? `${accent(symbols.pointer, output)} ${choice.name}`
           : `  ${choice.name}`),
       }),
-      dim("↑/↓ move · 1-9 select · Enter confirm · Esc cancel"),
+      dim(`${symbols.arrowUp}/${symbols.arrowDown} move · 1-9 select · Enter confirm · Esc cancel`),
     ],
     onKey: (seq) => {
       if (seq === KEY.UP) {
@@ -517,7 +518,7 @@ export async function promptSearch({
     output,
     renderLines: () => {
       const lines = [
-        `${accent("?", output)} ${bold(message)} ${term}${accent("▏", output)}`,
+        `${accent("?", output)} ${bold(message)} ${term}${accent(symbols.cursor, output)}`,
       ];
       if (matches.length === 0) {
         lines.push(dim("  (no matches — Backspace to widen)"));
@@ -538,7 +539,7 @@ export async function promptSearch({
           lines.push(dim(`  ${detail}`));
         }
       }
-      lines.push(dim("Type to filter · ↑/↓ move · Enter select · Esc cancel"));
+      lines.push(dim(`Type to filter · ${symbols.arrowUp}/${symbols.arrowDown} move · Enter select · Esc cancel`));
       return lines;
     },
     onKey: (seq) => {
@@ -571,4 +572,36 @@ export async function promptSearch({
     summaryLine(output, message, choice.short ?? stripAnsi(choice.name));
   }
   return value.item;
+}
+
+/** Windows MAX_PATH limit for a normal (non-extended-length) path. */
+export const MAX_PATH_LIMIT = 260;
+
+/**
+ * Warn before a configuration write when the target path reaches the Windows
+ * MAX_PATH limit. Windows-only: on macOS and Linux the limit does not apply, so
+ * this is a no-op. It never prompts, never blocks, and never throws; the caller
+ * decides what to do with the result.
+ *
+ * @param {string} targetPath Path about to be written.
+ * @param {{ stream?: { write: (text: string) => unknown } }} [options] Warning sink; defaults to stdout.
+ * @returns {{ warned: boolean, length: number }}
+ */
+export function preflightLongPath(targetPath, options = {}) {
+  const length = typeof targetPath === "string" ? targetPath.length : 0;
+  const stream = options?.stream ?? process.stdout;
+  if (process.platform !== "win32" || length < MAX_PATH_LIMIT) {
+    return { warned: false, length };
+  }
+  const message = `warning: ${targetPath} is ${length} characters long; the Windows MAX_PATH limit is `
+    + `${MAX_PATH_LIMIT}. Set LongPathsEnabled to 1 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem, `
+    + "then reboot, so longer paths are allowed.\n";
+  if (stream && typeof stream.write === "function") {
+    try {
+      stream.write(message);
+    } catch {
+      // A warning is best-effort; never fail the write because of it.
+    }
+  }
+  return { warned: true, length };
 }

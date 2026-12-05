@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, unlink } from "node:fs/promises";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import path from "node:path";
+import { preflightLongPath } from "../../ui/prompt.mjs";
 import {
   AZURE_API_KEY_ENV_REF,
   AZURE_OPENAI_COMPATIBLE_NPM,
@@ -105,6 +106,7 @@ export const OPENCODE_AZURE_PROVIDER_ID = "fireworks-azure";
  */
 export async function writeOpencodeConfig(configPath, config, { mode, providerIds = [] } = {}) {
   const next = mirrorOpencodeV2Providers(config, providerIds);
+  preflightLongPath(configPath);
   await writeJson(configPath, next, { mode });
   return next;
 }
@@ -1186,6 +1188,7 @@ async function disableOpencodeFireworksConfig({ configPath, dataDir, wasEnabled 
     const { providers: _empty, ...rest } = stripped;
     stripped = rest;
   }
+  preflightLongPath(configPath);
   await writeJson(configPath, stripped);
   return "stripped";
 }

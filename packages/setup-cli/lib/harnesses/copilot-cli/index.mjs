@@ -3,7 +3,7 @@ import {
   printNote,
   printRestartHint,
 } from "../../cli/messages.mjs";
-import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
+import { printHarnessInstallMissing, printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import { isFireworksKey } from "../../keys/key-type.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
@@ -168,6 +168,9 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.COPILOT_CLI);
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.COPILOT_CLI, ctx.home)) {
+      return;
+    }
     const paths = copilotCliPathsForShared(ctx);
     const enabled = await isHarnessEnabled(ctx.home, HARNESS.COPILOT_CLI);
     const state = await readCopilotCliState(paths.providersPath, paths.settingsPath);

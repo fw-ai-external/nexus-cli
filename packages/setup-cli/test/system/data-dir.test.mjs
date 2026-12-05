@@ -302,6 +302,7 @@ describe("migrateLegacyDataDir", () => {
         "ultrafast-boost.json",
         "set-aside.json",
         "rename-merging",
+        "windows-install.json",
       ];
       assert.deepEqual(
         [...(dataDirModule.NEXUS_OWNED_FILENAMES ?? ownedFilenames)].filter((name) => !["cli", "claude-desktop", "statusline-refresh"].includes(name)),
@@ -450,8 +451,7 @@ describe("migrateLegacyDataDir under concurrency", () => {
   }
 
   // Each scenario races 8 runs; `data` checks what is on disk afterwards and
-  // that some run reported doing it (true on Windows too, where every run
-  // reports it), and `reports` checks the exact counts.
+  // that some run reported doing it, and `reports` checks the exact counts.
   const RACES = [
     {
       name: "move",
@@ -509,14 +509,28 @@ describe("migrateLegacyDataDir under concurrency", () => {
     await raceAll((scenario, home, results) => scenario.data(home, results));
   });
 
-  // Known Windows bug, kept visible as a todo rather than skipped: Windows
-  // renames by handle, so every racing run reports "moved", and a run that
-  // looks while another is creating the junction can report a false failure.
-  // Serializing the migration fixes both.
-  it("reports one move and no false problem when runs race", {
-    todo: IS_WINDOWS && "concurrent first-run migrations race on Windows; the migration needs a lock",
-  }, async () => {
+  // The migration elects one writer with a lock file, so racing runs report
+  // one move and no false problem on every platform.
+  it("reports one move and no false problem when runs race", async () => {
     await raceAll((scenario, home, results) => scenario.reports(results));
+  });
+
+  it("elects one writer: exactly one run reports the move, the rest report none", async () => {
+    await withTempHome("data-dir-lock-", async (home) => {
+      await mkdir(path.join(home, ".fireconnect/claude"), { recursive: true });
+      await writeFile(path.join(home, ".fireconnect/config.json"), "{}\n");
+
+      const results = await race(home, 8);
+      assert.equal(results.filter((r) => r === "moved").length, 1, results.join(", "));
+      assert.deepEqual(results.filter((r) => r !== "moved" && r !== "none"), []);
+      // The elected run's work is on disk: ~/.nexus holds the data and
+      // ~/.fireconnect links to it (symlink on POSIX, junction on Windows).
+      assert.equal(await readFile(path.join(home, ".nexus/config.json"), "utf8"), "{}\n");
+      assert.equal(await readlink(path.join(home, ".fireconnect")), linkTarget(home, ".nexus"));
+      // A second, sequential call sees the finished migration and moves nothing.
+      assert.equal(migrateLegacyDataDir(home), "none");
+      assert.equal((await readdir(home)).includes(".fireconnect-migration.lock"), false);
+    });
   });
 });
 
@@ -672,6 +686,26 @@ describe("migrateLegacyDataDir after a crash", () => {
       assert.equal(await readFile(path.join(recorded, "config.json"), "utf8"), "{\"old\":true}\n");
       assert.equal(await readFile(path.join(home, ".nexus-pre/mine.txt"), "utf8"), "not from this run\n");
       assert.equal(await readlink(path.join(home, ".fireconnect")), linkTarget(home, ".nexus"));
+    });
+  });
+});
+
+describe("migrateLegacyDataDir junction casing", () => {
+  // M2.A13: a junction can store its target with different drive/directory
+  // casing than the lookup path. It must still count as the target, or every
+  // run sets the data aside again.
+  it("recognizes a differently-cased junction without moving again (M2.A13)", { skip: !IS_WINDOWS }, async () => {
+    await withTempHome("data-dir-case-", async (home) => {
+      await mkdir(path.join(home, ".nexus"));
+      await writeFile(path.join(home, ".nexus/config.json"), NEXUS_CONFIG);
+      const target = path.join(home, ".nexus");
+      const variant = target === target.toUpperCase() ? target.toLowerCase() : target.toUpperCase();
+      await symlink(variant, path.join(home, ".fireconnect"), "junction");
+
+      assert.equal(migrateLegacyDataDir(home), "none");
+      assert.deepEqual(setAsideDirs(home), []);
+      assert.equal((await lstat(path.join(home, ".fireconnect"))).isSymbolicLink(), true);
+      assert.equal(migrateLegacyDataDir(home), "none");
     });
   });
 });

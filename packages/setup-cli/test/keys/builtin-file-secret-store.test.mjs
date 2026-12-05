@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createCipheriv } from "node:crypto";
 import fs, { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
+import fsSync from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -276,4 +277,26 @@ describe("builtin-file-secret-store", () => {
       assert.equal((await lstat(file)).mode & 0o777, directory ? 0o755 : 0o644);
     });
   }
+
+  const win = { skip: process.platform !== "win32" };
+
+  it("resolves an update that waits for a released handle", win, async () => {
+    await builtinSetPassword(SERVICE, ACCOUNT, "first-secret");
+    const file = secretsFilePath();
+    const handle = fsSync.openSync(file, "r");
+    let closed = false;
+    const closeHandle = () => {
+      if (closed) return;
+      closed = true;
+      try { fsSync.closeSync(handle); } catch {}
+    };
+    try {
+      const pending = builtinSetPassword(SERVICE, ACCOUNT, "second-secret");
+      await new Promise((resolve) => setTimeout(() => { closeHandle(); resolve(); }, 100));
+      await pending;
+      assert.equal(await builtinGetPassword(SERVICE, ACCOUNT), "second-secret");
+    } finally {
+      closeHandle();
+    }
+  });
 });

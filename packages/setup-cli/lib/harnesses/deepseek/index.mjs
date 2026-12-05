@@ -1,4 +1,5 @@
 import {
+  printHarnessInstallMissing,
   printStructuredHarnessStatus,
   printModelAccessNote,
 } from "../../harness/status-display.mjs";
@@ -159,6 +160,11 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.DEEPSEEK);
+    // M10.R27: an absent `dsh` is a report, not an error. `$DSH_HOME`/`~/.dsh`
+    // still resolve the way the install spec looks for them.
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.DEEPSEEK, ctx.home)) {
+      return;
+    }
     const { settingsPath, credentialsPath } = deepseekPathsFor(ctx);
     const [{ settings }, { credentials }] = await Promise.all([
       readDeepseekSettingsIfExists(settingsPath),

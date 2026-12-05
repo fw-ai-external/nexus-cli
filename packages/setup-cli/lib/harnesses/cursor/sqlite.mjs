@@ -1,11 +1,16 @@
 import { ensureIdeStopped, isIdeRunning, quitInstruction } from "../../io/ide-running.mjs";
+import { openWithBusyTimeout } from "../../io/sqlite.mjs";
 import { CURSOR_APP_BUNDLES, cursorAppLabel, cursorBundlePattern } from "./app-label.mjs";
 import os from "node:os";
+import process from "node:process";
 import {
   applyItemTableWrites,
   ensureItemTable,
   readItemTableValue,
 } from "../vscode/vscdb-sqlite.mjs";
+
+/* Name Cursor in every busy/lock error this layer raises. */
+const CURSOR_APPLICATION = "Cursor";
 
 /* -------------------------------------------------------------------------- */
 /* Cursor's `state.vscdb` is a VS Code `ItemTable` key/value store. The SQLite  */
@@ -13,9 +18,48 @@ import {
 /* the historical Cursor-named API stable for callers.                          */
 /* -------------------------------------------------------------------------- */
 
-export const readCursorValue = readItemTableValue;
-export const applyCursorWrites = applyItemTableWrites;
-export const ensureCursorTable = ensureItemTable;
+/** @param {string} dbPath @param {string} key */
+export function readCursorValue(dbPath, key) {
+  return readItemTableValue(dbPath, key, { application: CURSOR_APPLICATION });
+}
+
+/** @param {string} dbPath */
+export function ensureCursorTable(dbPath) {
+  return ensureItemTable(dbPath, { application: CURSOR_APPLICATION });
+}
+
+/**
+ * Apply Cursor state writes, then fold the WAL back into the main DB file.
+ *
+ * The write goes through the shared ItemTable layer, which opens every
+ * connection with `busy_timeout`, runs write transactions as BEGIN IMMEDIATE,
+ * and retries SQLITE_BUSY/SQLITE_LOCKED. Callers run the running-Cursor guard
+ * (ensureCursorStopped) before writing, so at this point Nexus owns the write.
+ *
+ * Win32 only: a TRUNCATE checkpoint reclaims the WAL after that owned write,
+ * so a later Cursor start cannot resurrect stale WAL frames. The checkpoint is
+ * best-effort — the write is already committed, so a checkpoint that stays
+ * locked must not fail the command. journal_mode is never changed here.
+ * @param {string} dbPath
+ * @param {{ op: "set" | "del", key: string, value?: string }[]} mutations
+ */
+export async function applyCursorWrites(dbPath, mutations) {
+  await applyItemTableWrites(dbPath, mutations, { application: CURSOR_APPLICATION });
+  if (process.platform !== "win32" || mutations.length === 0) {
+    return;
+  }
+  const db = await openWithBusyTimeout(dbPath);
+  if (!db) {
+    return; // No node:sqlite; the one-shot CLI invocation leaves no WAL to fold.
+  }
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {
+    // Best-effort: the committed write stands even if the checkpoint stays locked.
+  } finally {
+    db.close();
+  }
+}
 
 /* -------------------------------------------------------------------------- */
 /* Running-Cursor guard — writes while Cursor is open get clobbered by its    */

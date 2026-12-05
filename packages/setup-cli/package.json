@@ -9,14 +9,17 @@
   "files": [
     "bin",
     "lib",
-    "mods"
+    "mods",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "postinstall": "node ./lib/system/postinstall-finalize.mjs",
-    "test": "node --import ./test/global-setup.mjs --test \"test/**/*.test.mjs\""
+    "test": "node --import ./test/global-setup.mjs --test \"test/**/*.test.mjs\"",
+    "lint": "node ./scripts/lint-syntax.mjs",
+    "typecheck": "tsc --noEmit -p ./mods/ultrafast-fireworks/tsconfig.typecheck.json"
   },
   "dependencies": {
     "ansis": "^4.3.1",
@@ -24,5 +27,8 @@
     "smol-toml": "^1.9.0",
     "yaml": "^2.9.0"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
 }

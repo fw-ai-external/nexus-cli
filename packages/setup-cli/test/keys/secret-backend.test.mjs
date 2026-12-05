@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
+import { spawnSync, spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -331,6 +331,84 @@ describe("configure / on via CLI with file backend", () => {
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
+  });
+});
+
+/**
+ * Start test/mock-gateway.mjs in its OWN process and resolve with its URL.
+ * `login` strict-verifies the key before storing it, and a bare `node --test`
+ * run (without the `--import ./test/global-setup.mjs` preload) has no shared
+ * double, so this spec starts its own and passes NEXUS_GATEWAY_URL per spawn.
+ * The double must be a separate process: runCli uses spawnSync, which blocks
+ * this process's event loop.
+ */
+function startMockGateway() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.resolve("test/mock-gateway.mjs")], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let buf = "";
+    const onData = (chunk) => {
+      buf += chunk;
+      const match = buf.match(/^URL=(\S+)$/m);
+      if (match) {
+        child.stdout.off("data", onData);
+        resolve({ child, url: match[1] });
+      }
+    };
+    child.stdout.on("data", onData);
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`mock gateway exited early (code ${code})`)));
+  });
+}
+
+describe("CLI output never leaks the stored key", () => {
+  const LEAK_KEY = "fw_leak_check_9f3c2a1b7d5e4000";
+  let home;
+  let gateway;
+
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(os.tmpdir(), "fc-no-leak-"));
+    gateway = await startMockGateway();
+  });
+
+  afterEach(async () => {
+    gateway.child.kill();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it("login, status, and status --json never echo the key; key export prints only the key", async () => {
+    const env = {
+      ...fileBackendEnv(home),
+      NEXUS_GATEWAY_URL: gateway.url,
+      NEXUS_GATEWAY_GRPC_WEB_URL: `${gateway.url}/web/gateway.Gateway`,
+    };
+
+    const login = runCli(["login", "--api-key", LEAK_KEY], env);
+    assert.equal(login.code, 0, login.stderr);
+    assert.ok(!login.stdout.includes(LEAK_KEY) && !login.stderr.includes(LEAK_KEY),
+      "login output must not contain the key value");
+
+    const status = runCli(["status"], env);
+    assert.match(status.stdout, /Secret backend/, "status must render the storage report");
+    assert.ok(!status.stdout.includes(LEAK_KEY) && !status.stderr.includes(LEAK_KEY),
+      "status output must not contain the key value");
+
+    const statusJson = runCli(["status", "--json"], env);
+    assert.ok(!statusJson.stdout.includes(LEAK_KEY) && !statusJson.stderr.includes(LEAK_KEY),
+      "status --json output must not contain the key value");
+    const payload = JSON.parse(statusJson.stdout);
+    assert.ok(payload.environment?.secretStorage?.backend, "status --json must report the probed backend");
+    assert.ok(!JSON.stringify(payload).includes(LEAK_KEY),
+      "the status --json payload must not contain the key value");
+
+    // `key export` is the one deliberate channel for the key: its stdout must
+    // be exactly the key and nothing else — no diagnostics, no extra echo.
+    const exported = runCli(["key", "export", "--stored-only"], env);
+    assert.equal(exported.code, 0, exported.stderr);
+    assert.equal(exported.stdout.trim(), LEAK_KEY);
+    assert.ok(!exported.stderr.includes(LEAK_KEY),
+      "key export must not leak the key outside the export channel");
   });
 });
 

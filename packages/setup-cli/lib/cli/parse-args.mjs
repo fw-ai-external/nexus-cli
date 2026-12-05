@@ -1,4 +1,5 @@
 import process from "node:process";
+import { resolveHomeDir, resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { warnInsecureUrlOverride } from "../system/url-override-warning.mjs";
 import { FIREWORKS_BASE_URL } from "../fireworks/model-id.mjs";
 import { AZURE_ON_HARNESS_SET, HARNESSES, HARNESS_ALIASES, AMBIGUOUS_COPILOT_MESSAGE, resolveHarnessAlias } from "../harness/id.mjs";
@@ -53,7 +54,7 @@ const KNOWN_FLAGS = [
   "--anthropic-api-key", "--openai-api-key", "--unset", "--model", "--opus",
   "--sonnet", "--haiku", "--fable", "--subagent", "--search", "--refresh",
   "--providers", "--reset",
-  "--force", "--skip-install-check", "--stored-only",
+  "--force", "--force-cleanup", "--skip-install-check", "--stored-only",
   "--last-n", "--plain", "--verbose", "--routing-preference", "--session", "--days",
   "--account", "--account-type", "--anthropic", "--openai", "--paste", "--browser", "--no-open", "--signup", "--select-account", "--revoke", "--with-token",
   "--paste-code",
@@ -86,7 +87,8 @@ function withContextualHelp(message, positionals = []) {
  */
 export function createBaseContext() {
   return {
-    home: process.env.HOME ?? "",
+    home: resolveHomeDirOrEmpty(process.env, process.platform),
+    homeFromFlag: false,
     settingsPath: "",
     configPath: "",
     dataDir: "",
@@ -121,6 +123,7 @@ export function createBaseContext() {
     json: false,
     dbPath: "",
     force: false,
+    forceCleanup: false,
     skipInstallCheck: false,
     storedOnly: false,
     vscodePath: "",
@@ -190,6 +193,7 @@ export function applyGlobalFlag(ctx, arg, next) {
     case "--routing-preference": requireValue(arg, next); ctx.routingPreferenceDeprecated = true; return true;
     case "--azure": ctx.azure = true; ctx.provider = "azure"; return false;
     case "--force": ctx.force = true; return false;
+    case "--force-cleanup": ctx.forceCleanup = true; return false;
     case "--skip-install-check": ctx.skipInstallCheck = true; return false;
     case "--client-id": ctx.clientId = requireValue(arg, next); return true;
     case "--client-secret": ctx.clientSecret = requireValue(arg, next); return true;
@@ -241,7 +245,10 @@ export function applyGlobalFlag(ctx, arg, next) {
       return false;
     case "--providers": ctx.providers = requireValue(arg, next); ctx.providersFromFlag = true; return true;
     case "--reset": ctx.autoReset = true; return false;
-    case "--home": ctx.home = requireValue(arg, next); return true;
+    case "--home":
+      ctx.home = resolveHomeDir(process.env, { home: requireValue(arg, next) }, process.platform);
+      ctx.homeFromFlag = true;
+      return true;
     case "--data-dir": ctx.dataDir = requireValue(arg, next); return true;
     case "--api-key": ctx.apiKey = requireValue(arg, next); ctx.apiKeyFromFlag = true; return true;
     case "--base-url":
@@ -316,6 +323,31 @@ function parseFlagsAndPositionals(argv) {
     }
 
     let consumed;
+    // Hidden plumbing flag: only `internal install-launchers` takes it, so it
+    // is refused everywhere else instead of becoming a global flag.
+    if (arg === "--launcher-dir") {
+      if (positional[0] !== "internal" || ctx.launcherDir) {
+        throw new Error("--launcher-dir applies only to `nexus internal install-launchers`.");
+      }
+      ctx.launcherDir = requireValue(arg, next);
+      i += 1;
+      continue;
+    }
+
+    // Hidden plumbing flags: only `internal install-launchers` takes them, so
+    // they are refused everywhere else instead of becoming global flags.
+    if (arg === "--no-path" || arg === "--with-profile") {
+      const alreadySet = arg === "--no-path" ? ctx.noPath : ctx.withProfile;
+      if (positional[0] !== "internal" || alreadySet) {
+        throw new Error(`${arg} applies only to \`nexus internal install-launchers\`.`);
+      }
+      if (arg === "--no-path") {
+        ctx.noPath = true;
+      } else {
+        ctx.withProfile = true;
+      }
+      continue;
+    }
     try {
       consumed = applyGlobalFlag(ctx, arg, next);
     } catch (error) {
@@ -508,6 +540,19 @@ export function parseCli(argv) {
       throw new Error(`usage-data does not accept positional arguments. ${helpHint()}`);
     }
     return { kind: "global", command: "usage-data", ctx };
+  }
+
+  // Hidden internal plumbing for the Windows installer: kept out of
+  // GLOBAL_COMMANDS so it never shows up in help or did-you-mean suggestions.
+  if (first === "internal") {
+    const subcommand = rest[0];
+    if (subcommand !== "install-launchers") {
+      throw new Error(`Unknown internal command: ${subcommand ?? "(missing)"}. ${helpHint()}`);
+    }
+    if (rest.length > 1) {
+      throw new Error(`internal ${subcommand} does not accept positional arguments. ${helpHint()}`);
+    }
+    return { kind: "global", command: "internal", internalSubcommand: subcommand, ctx };
   }
 
   if (GLOBAL_COMMANDS.has(first)) {

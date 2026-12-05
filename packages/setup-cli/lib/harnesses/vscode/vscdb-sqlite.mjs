@@ -2,7 +2,13 @@ import { closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, ope
 import path from "node:path";
 import process from "node:process";
 import { spawnSyncCommand } from "../../system/win-command.mjs";
-import { loadNodeSqlite, sqlText } from "../../io/sqlite.mjs";
+import { openWithBusyTimeout, sqlText, withWriteRetry } from "../../io/sqlite.mjs";
+
+/* Name the app holding the lock in busy errors. This module is shared by VS
+ * Code, Cursor, and their forks — each names itself in its own running-app
+ * guard — so the default here is the generic one. A caller that knows its app
+ * passes `options.application`, so every lock error can name that app. */
+const VSCDB_APPLICATION = "IDE";
 
 /* -------------------------------------------------------------------------- */
 /* Generic VS Code / Cursor `state.vscdb` ItemTable access.                    */
@@ -61,38 +67,45 @@ export function secureItemTableFiles(dbPath) {
  *
  * @param {string} dbPath
  * @param {string} key
+ * @param {{ application?: string }} [options] `application` names this app in busy/lock errors; default is "IDE".
  * @returns {Promise<string>}
  */
-export async function readItemTableValue(dbPath, key) {
+export async function readItemTableValue(dbPath, key, options = {}) {
   if (!dbPath || !existsSync(dbPath)) {
     return "";
   }
 
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  // Reads retry at most once; busy_timeout (5 s) absorbs the common case.
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openWithBusyTimeout(dbPath, { readOnly: true });
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
       const row = db.prepare("SELECT value FROM ItemTable WHERE key = ?").get(key);
       const v = row?.value;
       if (v == null) {
         return "";
       }
       return typeof v === "string" ? v : new TextDecoder().decode(v);
-    } catch (error) {
-      // A missing ItemTable means no value yet; propagate everything else
-      // (corrupt DB, permission denied, ...) so it isn't silently treated as
-      // "absent" and overwritten.
-      if (isMissingTableError(error)) {
-        return "";
-      }
-      throw error;
     } finally {
-      db?.close();
+      db.close();
     }
+  }, { application: options?.application ?? VSCDB_APPLICATION, retries: 1 }).catch((error) => {
+    // A missing ItemTable means no value yet; propagate everything else
+    // (corrupt DB, permission denied, ...) so it isn't silently treated as
+    // "absent" and overwritten. The busy wrapper's in-use error is not one
+    // of those cases either — it is a lock, so let it through unchanged.
+    if (isMissingTableError(error)) {
+      return "";
+    }
+    throw error;
+  });
+  if (viaNodeSqlite !== false) {
+    return viaNodeSqlite;
   }
 
-  const result = spawnSyncCommand("sqlite3", [dbPath, `SELECT value FROM ItemTable WHERE key=${sqlText(key)};`], {
+  const result = spawnSyncCommand("sqlite3", [dbPath, ".timeout 5000", `SELECT value FROM ItemTable WHERE key=${sqlText(key)};`], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -114,16 +127,19 @@ export async function readItemTableValue(dbPath, key) {
  * Code/Cursor create it themselves on first launch; this lets the harness write
  * a secret into a freshly-installed (never-launched) profile too.
  * @param {string} dbPath
+ * @param {{ application?: string }} [options] `application` names this app in busy/lock errors; default is "IDE".
  * @returns {Promise<void>}
  */
-export async function ensureItemTable(dbPath) {
+export async function ensureItemTable(dbPath, options = {}) {
   mkdirSync(path.dirname(dbPath), { recursive: true });
   let fd;
   try {
     // The DB can contain a plaintext key cell, so create it owner-only.
     fd = openSync(dbPath, "wx", 0o600);
   } catch (error) {
-    if (error.code !== "EEXIST") {
+    // EPERM means the file exists but "wx" could not claim it — same outcome
+    // as EEXIST here: the DDL below is idempotent.
+    if (error.code !== "EEXIST" && error.code !== "EPERM") {
       throw error;
     }
   } finally {
@@ -133,18 +149,22 @@ export async function ensureItemTable(dbPath) {
   }
   secureItemTableFiles(dbPath);
   const ddl = "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);";
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openWithBusyTimeout(dbPath);
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(dbPath);
       db.exec(ddl);
     } finally {
-      db?.close();
+      db.close();
     }
+    return true;
+  }, { application: options?.application ?? VSCDB_APPLICATION });
+  if (viaNodeSqlite) {
     return;
   }
-  const result = spawnSyncCommand("sqlite3", [dbPath], { input: ddl, encoding: "utf8" });
+  const result = spawnSyncCommand("sqlite3", [dbPath], { input: `.timeout 5000\n${ddl}`, encoding: "utf8" });
   if (result.error) {
     throw new Error(`sqlite3 failed: ${result.error.message}`);
   }
@@ -162,20 +182,24 @@ export async function ensureItemTable(dbPath) {
  */
 export async function writeItemTableValue(dbPath, key, value) {
   secureItemTableFiles(dbPath);
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openWithBusyTimeout(dbPath);
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(dbPath);
       db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)").run(key, value);
     } finally {
-      db?.close();
+      db.close();
     }
+    return true;
+  }, { application: VSCDB_APPLICATION });
+  if (viaNodeSqlite) {
     return;
   }
 
   const sql = `INSERT OR REPLACE INTO ItemTable (key, value) VALUES (${sqlText(key)}, ${sqlText(value)});`;
-  const result = spawnSyncCommand("sqlite3", [dbPath], { input: sql, encoding: "utf8" });
+  const result = spawnSyncCommand("sqlite3", [dbPath], { input: `.timeout 5000\n${sql}`, encoding: "utf8" });
   if (result.error) {
     throw new Error(`sqlite3 failed: ${result.error.message}`);
   }
@@ -196,19 +220,23 @@ export async function deleteItemTableValue(dbPath, key) {
   if (!existsSync(dbPath)) {
     return;
   }
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openWithBusyTimeout(dbPath);
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(dbPath);
       db.prepare("DELETE FROM ItemTable WHERE key = ?").run(key);
     } finally {
-      db?.close();
+      db.close();
     }
+    return true;
+  }, { application: VSCDB_APPLICATION });
+  if (viaNodeSqlite) {
     return;
   }
 
-  const result = spawnSyncCommand("sqlite3", [dbPath, `DELETE FROM ItemTable WHERE key=${sqlText(key)};`], {
+  const result = spawnSyncCommand("sqlite3", [dbPath, ".timeout 5000", `DELETE FROM ItemTable WHERE key=${sqlText(key)};`], {
     encoding: "utf8",
   });
   if (result.error) {
@@ -223,22 +251,26 @@ export async function deleteItemTableValue(dbPath, key) {
  *
  * @param {string} dbPath
  * @param {{ op: "set" | "del", key: string, value?: string }[]} mutations
+ * @param {{ application?: string }} [options] `application` names this app in busy/lock errors; default is "IDE".
  * @returns {Promise<void>}
  */
-export async function applyItemTableWrites(dbPath, mutations) {
+export async function applyItemTableWrites(dbPath, mutations, options = {}) {
   if (mutations.length === 0) {
     return;
   }
   secureItemTableFiles(dbPath);
 
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
+  const viaNodeSqlite = await withWriteRetry(async () => {
+    const db = await openWithBusyTimeout(dbPath);
+    if (!db) {
+      return false; // No node:sqlite on this Node — caller falls back to the CLI.
+    }
     try {
-      db = new DatabaseSync(dbPath);
       const setStmt = db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)");
       const delStmt = db.prepare("DELETE FROM ItemTable WHERE key = ?");
-      db.exec("BEGIN");
+      // BEGIN IMMEDIATE takes the write lock up front, so a conflicting
+      // writer is resolved (or retried) before any statement runs.
+      db.exec("BEGIN IMMEDIATE");
       try {
         for (const m of mutations) {
           if (m.op === "del") {
@@ -253,8 +285,11 @@ export async function applyItemTableWrites(dbPath, mutations) {
         throw err;
       }
     } finally {
-      db?.close();
+      db.close();
     }
+    return true;
+  }, { application: options?.application ?? VSCDB_APPLICATION });
+  if (viaNodeSqlite) {
     return;
   }
 
@@ -265,7 +300,7 @@ export async function applyItemTableWrites(dbPath, mutations) {
       ? `DELETE FROM ItemTable WHERE key=${sqlText(m.key)};`
       : `INSERT OR REPLACE INTO ItemTable (key, value) VALUES (${sqlText(m.key)}, ${sqlText(m.value ?? "")});`,
   ).join("\n");
-  const result = spawnSyncCommand("sqlite3", [dbPath], { input: sql, encoding: "utf8" });
+  const result = spawnSyncCommand("sqlite3", [dbPath], { input: `.timeout 5000\n${sql}`, encoding: "utf8" });
   if (result.error) {
     throw new Error(`sqlite3 failed: ${result.error.message}`);
   }

@@ -6,6 +6,7 @@ import {
 } from "../fireworks/model-access.mjs";
 import { AZURE_PROVIDER_LABEL } from "../fireworks/azure-core.mjs";
 import { isFirerouterModel, isFirerouterModelPattern } from "../fireworks/model-id.mjs";
+import { checkHarnessInstall } from "./detect.mjs";
 
 const HARNESS_LABELS = {
   claude: "Claude Code",
@@ -155,6 +156,34 @@ export function printStructuredHarnessStatus(harnessId, {
 
 export function printField(label, value) {
   console.log(`${label}: ${value}`);
+}
+
+/**
+ * M10.R27, `status` half: on a machine without the harness, say so and exit 0
+ * instead of reporting a config that only Nexus could have written.
+ *
+ * Only a confirmed miss prints. `unknown` means this platform has no reliable
+ * signal (see `checkHarnessInstall`), and a config folder left by an earlier
+ * install is still worth showing, so both fall through to the normal report.
+ *
+ * The JSON report is left alone: its payload already names the provider and
+ * key state, and its shape is a contract of its own.
+ *
+ * @param {string} harnessId
+ * @param {string} home
+ * @returns {boolean} true when this printed, so the caller stops here.
+ */
+export function printHarnessInstallMissing(harnessId, home) {
+  if (!home) {
+    return false;
+  }
+  const { state, hint } = checkHarnessInstall(home, harnessId);
+  if (state !== "missing") {
+    return false;
+  }
+  const label = harnessLabel(harnessId);
+  console.log(muted(hint ? `${label} is not installed (looked for ${hint}).` : `${label} is not installed.`));
+  return true;
 }
 
 export function printBoolField(label, value) {

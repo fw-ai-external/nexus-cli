@@ -81,7 +81,7 @@ export async function prepareDemoRun({
   stdin = process.stdin,
   stdout = process.stdout,
 }) {
-  const home = ctx.home || process.env.HOME || "";
+  const home = ctx.home || "";
 
   if (useTui && !options.yes) {
     const readiness = await runReadinessGate({

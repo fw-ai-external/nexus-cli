@@ -27,6 +27,10 @@ const RENAME_COMPLETE_MARKER = "rename-complete";
 const RENAME_ANNOUNCED_MARKER = "rename-announced";
 /** Written into `~/.nexus` before a merge so a run that dies part way leaves it ours. */
 const MERGE_CLAIM_MARKER = "rename-merging";
+/** Home-level lock file that elects one writer among racing migration runs. */
+const MIGRATION_LOCK_NAME = ".fireconnect-migration.lock";
+/** How long a lock whose owner cannot be checked is trusted before a run steals it. */
+const MIGRATION_LOCK_TRUST_MS = 60_000;
 
 /**
  * @param {string} file
@@ -87,6 +91,7 @@ export const NEXUS_OWNED_FILENAMES = Object.freeze([
   "ultrafast-boost.json",
   SET_ASIDE_RECORD_FILENAME,
   MERGE_CLAIM_MARKER,
+  "windows-install.json",
 ]);
 
 /**
@@ -105,6 +110,7 @@ export const NEXUS_STRONG_FILENAMES = Object.freeze([
   "minted-key.json",
   ".secret-memory",
   MERGE_CLAIM_MARKER,
+  "windows-install.json",
 ]);
 
 function readSetAsideRecord(home) {
@@ -258,15 +264,31 @@ function linkLegacyToTarget(legacy, platform) {
 }
 
 /**
+ * A path identity for comparisons. On win32 the filesystem is
+ * case-insensitive, and a junction can store its target with different drive
+ * or directory casing than the lookup path, so fold case before comparing
+ * (M2.R18).
+ * @param {string} value
+ * @param {NodeJS.Platform} [platform]
+ */
+function canonicalPath(value, platform = process.platform) {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const resolved = p.resolve(value);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
  * True when `link` is a symlink (or junction) whose own target is `dest`,
  * as opposed to merely resolving to the same place through other links.
  * @param {string} link
  * @param {string} dest
+ * @param {NodeJS.Platform} [platform]
  */
-function linksTo(link, dest) {
+function linksTo(link, dest, platform = process.platform) {
   try {
     return lstatSync(link).isSymbolicLink()
-      && path.resolve(path.dirname(link), readlinkSync(link)) === path.resolve(dest);
+      && canonicalPath(path.resolve(path.dirname(link), readlinkSync(link)), platform)
+        === canonicalPath(dest, platform);
   } catch {
     return false;
   }
@@ -278,11 +300,11 @@ function linksTo(link, dest) {
  * @param {string} legacy
  * @param {string} target
  */
-function alreadyMoved(legacy, target) {
-  if (!statOrNull(target)?.isDirectory() || linksTo(target, legacy)) {
+function alreadyMoved(legacy, target, platform = process.platform) {
+  if (!statOrNull(target)?.isDirectory() || linksTo(target, legacy, platform)) {
     return false;
   }
-  return !lstatOrNull(legacy) || linksTo(legacy, target);
+  return !lstatOrNull(legacy) || linksTo(legacy, target, platform);
 }
 
 /**
@@ -325,6 +347,89 @@ function dropMergeClaim(target) {
 }
 
 /**
+ * True when `pid` names a live process. Signal 0 sends nothing; it only
+ * checks existence. EPERM means the process exists but belongs to another
+ * user, which still counts as alive.
+ * @param {number} pid
+ */
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/**
+ * True when the migration lock names an owner that can still finish: the pid
+ * in the lock file decides, and only an unreadable lock falls back to
+ * trusting its age for {@link MIGRATION_LOCK_TRUST_MS}.
+ * @param {string} lock
+ */
+function migrationLockHeld(lock) {
+  let pid = Number.NaN;
+  try {
+    pid = Number.parseInt(readFileSync(lock, "utf8"), 10);
+  } catch {
+    // Unreadable: trust the file's age instead.
+  }
+  if (Number.isInteger(pid)) {
+    return pidAlive(pid);
+  }
+  const stat = statOrNull(lock);
+  return Boolean(stat) && Date.now() - stat.mtimeMs < MIGRATION_LOCK_TRUST_MS;
+}
+
+/**
+ * Elect one writer for the migration. Returns the lock path this run holds,
+ * `false` when a live run holds it (the caller then reports nothing), or
+ * `null` when no lock could be made at all — a read-only home, say — in
+ * which case the caller proceeds without one, as before the lock existed.
+ * @param {string} home
+ * @returns {string | false | null}
+ */
+function claimMigrationLock(home) {
+  const lock = path.join(home, MIGRATION_LOCK_NAME);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(lock, `${process.pid}\n`, { flag: "wx" });
+      return lock;
+    } catch (error) {
+      if (error?.code !== "EEXIST") {
+        return null;
+      }
+      if (migrationLockHeld(lock)) {
+        return false;
+      }
+      try {
+        unlinkSync(lock); // The owner died or the lock is untrustworthy; steal it.
+      } catch {
+        // Vanished or locked against us; the retry below decides.
+      }
+    }
+  }
+  return false; // Another run stole it first; that run reports the move.
+}
+
+/**
+ * Release a claimed lock, but only while it still names this process.
+ * @param {string} lock
+ */
+function releaseMigrationLock(lock) {
+  try {
+    if (Number.parseInt(readFileSync(lock, "utf8"), 10) === process.pid) {
+      unlinkSync(lock);
+    }
+  } catch {
+    // Already gone or unreadable: nothing to release.
+  }
+}
+
+/**
  * Move the pre-rename `~/.fireconnect` data directory (or a dotfile manager's
  * link to one) to `~/.nexus`, leaving `~/.fireconnect` as a link to it.
  *
@@ -333,6 +438,11 @@ function dropMergeClaim(target) {
  * - `~/.nexus` belongs to another program: nothing is touched ("foreign").
  * - On Windows a running harness can hold files open, so the rename may fail;
  *   `~/.nexus` then links to the old directory until a later run finishes.
+ *
+ * Concurrent runs elect one writer with a lock file in the home directory:
+ * only the elected run moves anything and reports it; the others report
+ * "none" because that one report covers the whole migration. A run whose
+ * process died leaves a lock that later runs steal.
  *
  * Idempotent, safe to race with itself, and never throws.
  *
@@ -349,27 +459,50 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
   if (!statOrNull(legacy)?.isDirectory()) {
     return "none";
   }
-  if (linksTo(legacy, target)) {
+  if (linksTo(legacy, target, platform)) {
     return "none";
   }
+  const lock = claimMigrationLock(home);
+  if (lock === false) {
+    return "none"; // A live run holds the lock; its report covers us.
+  }
+  try {
+    return migrateUnlocked(home, legacy, target, platform, rename);
+  } finally {
+    if (lock !== null) {
+      releaseMigrationLock(lock);
+    }
+  }
+}
+
+/**
+ * The migration itself, run only by the elected writer.
+ * @param {string} home
+ * @param {string} legacy
+ * @param {string} target
+ * @param {NodeJS.Platform} platform
+ * @param {typeof renameSync} rename
+ * @returns {"none" | "moved" | "set-aside" | "foreign" | "deferred" | "failed"}
+ */
+function migrateUnlocked(home, legacy, target, platform, rename) {
   const targetStat = lstatOrNull(target);
-  if (linksTo(target, legacy)) {
+  if (linksTo(target, legacy, platform)) {
     // A deferred move: retry it.
     try {
       unlinkSync(target);
     } catch {
-      if (linksTo(target, legacy)) {
+      if (linksTo(target, legacy, platform)) {
         return "deferred";
       }
     }
   } else if (targetStat) {
-    if (alreadyMoved(legacy, target)) {
+    if (alreadyMoved(legacy, target, platform)) {
       return "none";
     }
     if (!isNexusDataDir(target)) {
       return "foreign";
     }
-    if (linksTo(legacy, target)) {
+    if (linksTo(legacy, target, platform)) {
       return "none";
     }
     // A linked ~/.fireconnect (a dotfiles checkout) is set aside whole, so
@@ -392,7 +525,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
         // directory aside (seen on macOS). Then the directory still exists
         // under a recorded set-aside name, or that run already made the link;
         // either way that run did the work, not this one.
-        if (stillSetAside(home, legacyDir) || (!linked && linksTo(legacy, target))) {
+        if (stillSetAside(home, legacyDir) || (!linked && linksTo(legacy, target, platform))) {
           return "none";
         }
         return "moved";
@@ -414,7 +547,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
       const now = lstatOrNull(legacy);
       return !now || now.isSymbolicLink() ? "none" : "failed";
     }
-    if (linksTo(aside, target)) {
+    if (linksTo(aside, target, platform)) {
       // Another run set the old directory aside first; this one took its link.
       try {
         renameSync(aside, legacy);
@@ -431,7 +564,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
   try {
     rename(legacy, target);
   } catch {
-    if (alreadyMoved(legacy, target)) {
+    if (alreadyMoved(legacy, target, platform)) {
       linkLegacyToTarget(legacy, platform);
       return "none";
     }
@@ -444,7 +577,7 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
       }
       return "deferred";
     } catch {
-      return alreadyMoved(legacy, target) ? "none" : "failed";
+      return alreadyMoved(legacy, target, platform) ? "none" : "failed";
     }
   }
   linkLegacyToTarget(legacy, platform);
@@ -458,16 +591,16 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
  * directory instead of discovering it after the new code is already on disk.
  * @param {string} home
  */
-export function hasForeignDataDir(home) {
+export function hasForeignDataDir(home, { platform = process.platform } = {}) {
   if (!home) {
     return false;
   }
   const legacy = path.join(home, LEGACY_DATA_DIRNAME);
   const target = path.join(home, DATA_DIRNAME);
-  if (!statOrNull(legacy)?.isDirectory() || linksTo(legacy, target)) {
+  if (!statOrNull(legacy)?.isDirectory() || linksTo(legacy, target, platform)) {
     return false;
   }
-  if (!lstatOrNull(target) || linksTo(target, legacy) || alreadyMoved(legacy, target)) {
+  if (!lstatOrNull(target) || linksTo(target, legacy, platform) || alreadyMoved(legacy, target, platform)) {
     return false;
   }
   return !isNexusDataDir(target);

@@ -4,7 +4,7 @@
 
 > **One key. Ten harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Cursor, VS Code, GitHub Copilot (app and CLI), and DeepSeek Harness.
 
-Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd/systemd user unit) and is covered under [Claude Desktop](#claude-desktop).
+Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd agent on macOS, a systemd user unit on Linux, or a Windows Task Scheduler task that falls back to the Startup folder) and is covered under [Claude Desktop](#claude-desktop).
 
 - **`nexus <harness>`** routes it through Fireworks and registers Fireworks models in its picker.
 - **`nexus <harness> off`** puts your original settings back **exactly as they were**, byte for byte.
@@ -17,7 +17,7 @@ Nexus CLI points each harness at Fireworks by editing that harness's own setting
 [OpenCode](#opencode) · [Pi](#pi) · [Cursor](#cursor) · [VS Code Chat](#vs-code-chat) ·
 [GitHub Copilot app](#github-copilot-app) · [GitHub Copilot CLI](#github-copilot-cli) · [DeepSeek Harness](#deepseek-harness) · [Hermes Agent](#hermes-agent) ·
 [Claude Desktop](#claude-desktop) · [Nexus Auto](#firerouter-is-now-nexus-auto) · [Models](#models) ·
-[Azure / Foundry](#azure-microsoft-foundry-endpoints) · [CLI reference](#cli-reference) ·
+[Azure / Foundry](#azure-microsoft-foundry-endpoints) · [Windows](#windows) · [CLI reference](#cli-reference) ·
 [Keys and storage](#keys-and-storage) · [Troubleshooting](#troubleshooting) ·
 [Update and uninstall](#update-and-uninstall)
 
@@ -34,6 +34,8 @@ Or install direct from GitHub:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fw-ai-external/nexus-cli/main/install.sh | bash
 ```
+
+**Windows:** use the native PowerShell installer. See [Windows](#windows).
 
 **2. Sign in**
 
@@ -98,9 +100,8 @@ Use any harness name in place of `claude`: `claude-desktop`, `opencode`, `codex`
 
 ### Install notes
 
-- You need **bash**, **git**, and **Node.js 22+**. If Node is missing or too old, the installer offers to install Node via Homebrew on macOS (asks first), or points you to nvm / nodejs.org / NodeSource elsewhere.
-- The installer puts the CLI in `~/.nexus/cli`, adds the `nexus` launcher to `~/.local/bin` and your shell `PATH`, and runs the same cleanup as `nexus update`. It does not sign you in or change harness settings — that's steps 2 and 3.
-- **Windows:** run the install from Git Bash. Piping it through PowerShell breaks line endings (`set: pipefail\r`).
+- **POSIX (macOS and Linux) only:** you need **bash**, **git**, and **Node.js 22+**. If Node is missing or too old, the installer offers to install Node via Homebrew on macOS (asks first), or points you to nvm / nodejs.org / NodeSource elsewhere. Windows uses `install.ps1` — see [Windows](#windows).
+- The install root is the same on every platform: `~/.nexus/cli` on POSIX and `%USERPROFILE%\.nexus\cli` on Windows. The POSIX installer puts the CLI in `~/.nexus/cli`, adds the `nexus` launcher to `~/.local/bin` and your shell `PATH`, and runs the same cleanup as `nexus update`. It does not sign you in or change harness settings — that's steps 2 and 3.
 
 **From an SSH checkout:**
 
@@ -108,6 +109,93 @@ Use any harness name in place of `claude`: `claude-desktop`, `opencode`, `codex`
 tmp="$(mktemp -d)" && git clone --depth 1 git@github.com:fw-ai-external/nexus-cli.git "$tmp" \
   && NEXUS_SOURCE=git@github.com:fw-ai-external/nexus-cli.git bash < "$tmp/install.sh"
 ```
+
+## Windows
+
+### Requirements
+
+- Windows 10 or Windows 11, x64.
+- Node.js 22 or later.
+- PowerShell 5.1 or later. Run `$PSVersionTable.PSVersion` to check.
+- Do not use Git Bash. Do not use WSL. Run every command in PowerShell.
+
+### Install
+
+`install.ps1` is the Windows installer. `install.sh` is the POSIX path only; Windows does not use it.
+
+```powershell
+# From a clone or a release folder:
+Unblock-File .\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`Unblock-File` removes the Mark-of-the-Web that Windows puts on files you download. Without it, the default `RemoteSigned` policy blocks the script.
+
+Windows SmartScreen can block an unsigned or new installer and show "Windows protected your PC". SmartScreen reputation builds with the download count, so a new release can trip it even when the file is safe. The release installer is signed with a timestamp; see docs/RELEASE.md for the signing rule. Trust the source first: check the SHA-256 in SHA256SUMS, then run `Unblock-File`. Do not turn off SmartScreen or antivirus protection globally. Verify the hash, then retry.
+
+Pick one execution policy option:
+
+| Option | Command | Effect |
+|--------|---------|--------|
+| One run | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` | Applies to that one process only. The machine keeps its old policy. |
+| Unblock the script | `Unblock-File .\install.ps1` | Removes the Mark-of-the-Web, so `RemoteSigned` allows the script. |
+| Durable | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` | Lets signed local scripts run for your account. Change it only if your policy allows the change. |
+
+The install root does not change on Windows: `%USERPROFILE%\.nexus\cli`. The installer puts the `nexus` launcher on your `PATH`. It does not sign you in, and it does not change harness settings.
+
+### Verify
+
+Open a new PowerShell window, so the new `PATH` applies.
+
+```powershell
+nexus --version
+nexus status
+nexus login        # browser sign-in
+nexus claude       # connect one harness
+nexus claude status
+```
+
+To test without touching your real harness settings, isolate the config:
+
+```powershell
+nexus --home C:\temp\nexus-test status
+```
+
+`--home` changes config lookup only. It does not move the install root.
+
+### Update
+
+```powershell
+nexus update
+```
+
+Update defers files that another process holds open. Nexus CLI keeps the running version, and it finishes the update on a later `nexus update` (or at `nexus uninstall`). Close the harnesses first, then run update again.
+
+### Uninstall
+
+```powershell
+nexus uninstall            # switch off and restore every harness, then remove the CLI
+nexus uninstall --force    # skip prompts; safety checks still apply
+nexus uninstall --force-cleanup
+```
+
+`--force-cleanup` removes leftover files that a normal run leaves behind. It carries risk: it can remove files that another program still needs. If a check proves that a process holds a file, uninstall still refuses and removes nothing.
+
+Uninstall also refuses with exit code 1 when a process holds `%USERPROFILE%\.nexus\cli` (see [Update and uninstall](#update-and-uninstall)).
+
+### Troubleshooting
+
+Nexus CLI does not rewrite ACLs on Windows, and it does not claim owner-only protection. Read the effective ACL with `Get-Acl` before you assume a folder is private.
+
+| Symptom | Action |
+|---------|--------|
+| Access denied when Nexus CLI writes `%USERPROFILE%\.nexus\cli` | Your profile inherits ACLs from a domain or machine policy. Run `Get-Acl $HOME\.nexus` and compare the effective rights with your account. Ask your administrator to grant write access on that folder. |
+| A harness reports an App-Bound Encryption v20 error and cannot use the stored key | That key is bound to the browser profile and to the machine, so Nexus CLI cannot read it. Run `nexus login` so Nexus CLI stores the Fireworks key, then run `nexus <harness> on` again. |
+| `install.ps1` fails, and `$PSVersionTable.PSVersion` shows less than 5.1 | Windows PowerShell 5.1 is missing or was removed by an update. Restore it from **Settings > Apps > Optional features** (or ask your administrator), then run the installer again. |
+| The Claude Desktop shim cannot bind port 18000 | Another service holds the port, or Windows reserved that range. Run `netsh interface ipv4 show excludedportrange protocol=tcp`, then free port 18000 or give the shim another port. |
+| "The path is too long" during install or update | Long paths are off. Set `LongPathsEnabled` to `1` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, restart, then run the installer again. |
+| Commands fail when `%USERPROFILE%` holds spaces or non-ASCII characters | Quote every path in PowerShell. For a test, isolate the config at an ASCII path: `nexus --home C:\nexus-test status`. |
+| Harness settings disappear or show sync conflicts after install | OneDrive redirects part of your profile. Pause OneDrive during install and update, and confirm that each harness settings file is a local file, not a sync placeholder. |
 
 ## Supported harnesses
 
@@ -449,10 +537,16 @@ nexus claude-desktop mcp sync          # re-import connectors you've added since
 nexus claude-desktop off               # restore your previous setup
 ```
 
-Quit and reopen Desktop after `on`/`off`. Requires macOS or Linux and a stored credential
-(`nexus login`). Linux is unofficial: Anthropic documents Desktop's third-party mode for
-macOS and Windows only, but the Linux build ships the same mechanism and Nexus CLI drives it
-the same way.
+Quit and reopen Desktop after `on`/`off`. Requires macOS, Linux, or Windows 10/11 and a
+stored credential (`nexus login`). Linux is unofficial: Anthropic documents Desktop's
+third-party mode for macOS and Windows only, but the Linux build ships the same mechanism
+and Nexus CLI drives it the same way.
+
+**Windows.** Third-party mode keeps its data in `%LOCALAPPDATA%\Claude-3p`. The shim starts
+at login through Task Scheduler. If Task Scheduler is blocked, the shim starts from the
+Startup folder instead. Quit and reopen Desktop after `on`/`off`. The first run may show a
+connection error while the shim starts; `nexus claude-desktop status` reports the shim
+health.
 
 **How it works.** `on` writes a third-party inference provider profile (Desktop's own
 mechanism) pointing at a small loopback shim service (launchd on macOS, systemd user unit

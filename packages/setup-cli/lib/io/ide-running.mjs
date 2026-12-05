@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import os from "node:os";
-import { spawnSyncCommand } from "../system/win-command.mjs";
+import { findProcesses } from "../system/process-inspect.mjs";
 import { promptYesNo } from "../auth/login/prompts.mjs";
 
 /**
@@ -197,12 +197,11 @@ export function runPgrep(pattern, spawn = spawnSync) {
 export function isIdeRunning(spec, { platform = os.platform(), spawn = spawnSync } = {}) {
   try {
     if (platform === "win32") {
-      const r = spawnSyncCommand("tasklist", ["/NH"], { encoding: "utf8" });
-      // Anchor at line start (tasklist puts the image name in column 0) and
-      // require a word boundary after, so the pattern matches a whole image
-      // name and not a substring (MyCode.exe / VSCode.exe vs Code.exe).
+      // Anchor at the start of the image name and require a word boundary
+      // after, so the pattern matches a whole image name and not a substring
+      // (MyCode.exe / VSCode.exe vs Code.exe).
       const re = new RegExp(`^\\s*${spec.windowsImage}\\b`, "im");
-      return r.status === 0 && re.test(r.stdout || "");
+      return findProcesses((proc) => re.test(proc.name || "")).length > 0;
     }
     const pattern = platform === "darwin" ? spec.darwinPattern : spec.linuxPattern;
     const r = runPgrep(pattern, spawn);
