@@ -23,6 +23,7 @@ import path from "node:path";
 
 import { fetchBoostStatus, mockOrigin, REQUEST_TIMEOUT_MS } from "../ultrafast-fireworks/hooks/rewards.mjs";
 import { boostFromJson, footerTree, isRunning, isStatusCacheFile, NO_BOOST, petManifest } from "./ultrafast.mjs";
+import { codexNexusKeyExport } from "../../lib/harnesses/codex/key-export.mjs";
 
 export const URI = "ui://fireworks-nexus/ultrafast";
 export const TOOL = "ultrafast_status";
@@ -81,6 +82,27 @@ export function fireworksKeyFromCodexConfig(raw, parseToml) {
 }
 
 /**
+ * Nexus's `key export` command in Codex's config text, when `nexus codex on`
+ * left the key in the OS key store instead of the config (Codex runs the same
+ * command to get it). null when there is none. Never throws.
+ * @param {string} raw
+ * @param {(raw: string) => { tables: Record<string, any> }} parseToml
+ * @returns {{ command: string, args: string[] } | null}
+ */
+export function keyExportFromCodexConfig(raw, parseToml) {
+  try {
+    return codexNexusKeyExport(parseToml(raw).tables[CODEX_PROVIDER_TABLE]);
+  } catch {
+    return null;
+  }
+}
+
+// How long an exported key is reused before it is read again. Shorter than the
+// two-minute check, so each check reads the stored key: a re-login replaces it
+// without touching the config, and the footer must not check the old account.
+export const KEY_EXPORT_REUSE_MS = 60_000;
+
+/**
  * @typedef {{
  *   env: Record<string, string | undefined>,
  *   now: () => number,
@@ -95,7 +117,9 @@ export function fireworksKeyFromCodexConfig(raw, parseToml) {
  *   setInterval: typeof setInterval,
  *   clearInterval: typeof clearInterval,
  *   log?: (line: string) => void,
- * }} Deps
+ *   runKeyExport?: (command: string, args: string[]) => Promise<string>,
+ * }} Deps `runKeyExport` runs Nexus's key export command (no shell) and
+ *   resolves its stdout, or "" on any failure; it must not reject.
  */
 
 /** @param {Deps} deps */
@@ -186,11 +210,25 @@ export function createStatusServer(deps) {
     }
   }
 
+  let exported = { at: 0, id: "", key: "" };
   async function readKey() {
     if (!configFile) return "";
     try {
       const raw = await deps.readText(configFile, MAX_CONFIG_BYTES);
-      return raw == null ? "" : fireworksKeyFromCodexConfig(raw, deps.parseToml);
+      if (raw == null) return "";
+      const key = fireworksKeyFromCodexConfig(raw, deps.parseToml);
+      if (key) return key;
+      const command = keyExportFromCodexConfig(raw, deps.parseToml);
+      if (!command || !deps.runKeyExport) return "";
+      const id = JSON.stringify(command);
+      const at = deps.now();
+      if (exported.id === id && exported.key && at - exported.at < KEY_EXPORT_REUSE_MS && at >= exported.at) {
+        return exported.key;
+      }
+      const fresh = fireworksKey(await deps.runKeyExport(command.command, command.args));
+      exported = { at, id, key: fresh };
+      if (!fresh) log("key export returned no key");
+      return fresh;
     } catch {
       return "";
     }

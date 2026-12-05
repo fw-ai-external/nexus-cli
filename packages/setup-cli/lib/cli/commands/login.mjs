@@ -9,9 +9,10 @@ import {
   resolveFireworksApiKeyValue,
 } from "../../keys/api-key.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig, writeGlobalConfig } from "../../config/global-config.mjs";
-import { HARNESS_COMMANDS } from "../../harness/id.mjs";
+import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
+import { codexConfigUsesKeyExport } from "../../harnesses/codex/core.mjs";
 import { deleteSecret, hasSecret } from "../../keys/secret-store.mjs";
-import { syncBakedKeysAfterStore } from "../../keys/sync.mjs";
+import { connectedConfigFiles, syncBakedKeysAfterStore } from "../../keys/sync.mjs";
 import { identityLabel, verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
 import {
   accountIdOfUserName,
@@ -396,10 +397,12 @@ export async function runLoginCommand(ctx) {
 /**
  * Connected harnesses keep their own copy of the key in their settings, and
  * logout leaves their routing alone: say so, and how to remove the copies.
+ * A harness in `keyless` reads the stored key itself, so it holds no copy.
  * @param {Record<string, { enabled?: boolean, provider?: string }>} harnesses
+ * @param {Set<string>} [keyless]
  */
-function bakedKeyCopiesNote(harnesses) {
-  const ids = Object.keys(harnesses).filter((id) => isEnabledFireworksHarness(harnesses, id));
+function bakedKeyCopiesNote(harnesses, keyless = new Set()) {
+  const ids = Object.keys(harnesses).filter((id) => isEnabledFireworksHarness(harnesses, id) && !keyless.has(id));
   if (!ids.length) {
     return "";
   }
@@ -613,7 +616,12 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   const envNote = process.env.FIREWORKS_API_KEY?.trim()
     ? `Note: FIREWORKS_API_KEY is still set in your environment; Nexus ignores it.`
     : "";
-  const bakedLine = bakedKeyCopiesNote(config.harnesses ?? {});
+  // Codex with Nexus's key export holds no copy: it reads the stored key, which logout removes.
+  // Only when every config it is connected at does: the same set key sync re-points.
+  const codexConfigs = await connectedConfigFiles(home, HARNESS.CODEX, config.harnesses?.[HARNESS.CODEX]?.customPaths);
+  const codexKeyless = (await Promise.all(codexConfigs.map((file) => codexConfigUsesKeyExport(file)))).every(Boolean);
+  const keyless = new Set(codexKeyless ? [HARNESS.CODEX] : []);
+  const bakedLine = bakedKeyCopiesNote(config.harnesses ?? {}, keyless);
 
   const savedProviderKeys = savedAutoProviderKeyStatus(config);
   const providersToClear = ["anthropic", "openai"].filter((provider) => savedProviderKeys[provider]);

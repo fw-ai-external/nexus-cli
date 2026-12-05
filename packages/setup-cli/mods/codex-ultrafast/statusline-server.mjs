@@ -5,7 +5,8 @@
  * real clock, network, files and terminal probe into the server.
  *
  * Environment (set by `on` in the MCP table, or passed through by Codex):
- *   NEXUS_CODEX_CONFIG       Codex's config.toml, where `on` wrote the Fireworks key
+ *   NEXUS_CODEX_CONFIG       Codex's config.toml: the Fireworks key `on` wrote there, or the
+ *                            `nexus key export` command Codex runs to get it
  *   NEXUS_CODEX_PET_DIR      the Nexus pet folder (absent when the user chose their own pet)
  *   NEXUS_CODEX_STATUS_CACHE the last boost status, in Nexus's data folder (kept across `off` and `on`)
  *   NEXUS_ULTRAFAST_STATUS=0 no boost check (the footer shows model and folder only)
@@ -18,9 +19,11 @@ import { stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { keyExportEntryArgs } from "../../lib/harnesses/codex/key-export.mjs";
 import { parseToml } from "../../lib/harnesses/codex/toml.mjs";
 import { readText, writeAtomic } from "./files.mjs";
 import { httpFetch } from "./http.mjs";
+import { storedKeyForExport } from "./key-source.mjs";
 import { createStatusServer } from "./server.mjs";
 
 const run = (cmd, args) => new Promise((resolve) => {
@@ -56,6 +59,9 @@ async function probeColumns(cwd) {
   return size[1] > 0 ? size[1] : 0;
 }
 
+/** The key Nexus's key export (as named in Codex's config) would print, read in this process. */
+const runKeyExport = (command, args) => storedKeyForExport(keyExportEntryArgs(command, args));
+
 const server = createStatusServer({
   env: process.env,
   now: Date.now,
@@ -71,6 +77,7 @@ const server = createStatusServer({
   clearInterval,
   // Codex keeps an MCP server's stderr in its own logs; stdout is the protocol.
   log: (line) => process.stderr.write(`nexus codex ultrafast: ${line}\n`),
+  runKeyExport,
 });
 
 process.stdin.setEncoding("utf8");

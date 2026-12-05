@@ -1,3 +1,4 @@
+import path from "node:path";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
@@ -7,9 +8,16 @@ import { withCodexConstantFields } from "./catalog.mjs";
 import {
   codexCatalogPath,
   codexConfigPath,
+  codexDataDir,
   fireconnectManagedVariant,
   snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
+import {
+  hasManagedCodexRateHookEvidence,
+  hasNexusCodexRateHook,
+  inspectCodexHooksFile,
+  installCodexRateHookWithStatus,
+} from "./rate-hook.mjs";
 import { parseToml } from "./toml.mjs";
 import { repairDuplicateCodexHttpHeadersRaw, stripStaleCodexWebSearchDisabledRaw } from "./toml-patch.mjs";
 
@@ -105,4 +113,70 @@ export async function repairCodexDuplicateHttpHeadersOnUpgrade(home) {
   parseToml(repaired);
   await writeFileAtomic(configPath, repaired, { mode: 0o600 });
   return true;
+}
+
+/**
+ * Re-point a managed Codex `/rate` hook whose helper path is stale after an
+ * install move or upgrade. Unmanaged user hooks are left untouched.
+ * @param {string} home
+ * @returns {Promise<boolean>} true when at least one hooks.json was updated
+ */
+export async function migrateCodexRateHookPathOnUpgrade(home) {
+  if (!home) {
+    return false;
+  }
+  const defaultConfigPath = path.resolve(codexConfigPath(home));
+  const defaultDataDir = path.resolve(codexDataDir(home));
+  const entry = (await readGlobalConfig(home).catch(() => null))?.harnesses?.[HARNESS.CODEX];
+  const candidateDataDirs = new Map([[defaultConfigPath, defaultDataDir]]);
+  for (const overrides of entry?.customPaths ?? []) {
+    if (typeof overrides?.configPath !== "string" || !overrides.configPath.trim()) {
+      continue;
+    }
+    const resolvedConfig = path.resolve(overrides.configPath);
+    const recordedDataDir = typeof overrides?.dataDir === "string" && overrides.dataDir.trim()
+      ? path.resolve(overrides.dataDir)
+      : defaultDataDir;
+    if (!candidateDataDirs.has(resolvedConfig) || recordedDataDir !== defaultDataDir) {
+      candidateDataDirs.set(resolvedConfig, recordedDataDir);
+    }
+  }
+  let changed = false;
+  let failed = false;
+  for (const [configPath, targetDataDir] of candidateDataDirs) {
+    try {
+      const inspected = await inspectCodexHooksFile(configPath);
+      if (inspected.status === "unreadable" || inspected.status === "too-large") {
+        if (await hasManagedCodexRateHookEvidence(configPath, {
+          dataDir: targetDataDir,
+          fallbackDataDir: defaultDataDir,
+          inspected,
+        })) {
+          failed = true;
+        }
+        continue;
+      }
+      if (inspected.status !== "ok" || !hasNexusCodexRateHook(inspected.doc)) {
+        continue;
+      }
+      const res = await installCodexRateHookWithStatus(configPath, {
+        passConfigPathArg: configPath !== defaultConfigPath,
+        dataDir: targetDataDir,
+      });
+      if (res.status === "installed") {
+        changed = true;
+      } else if (
+        res.status === "skipped"
+        && (res.reason === "unreadable" || res.reason === "too-large" || res.reason === "corrupt" || res.reason === "unsafe")
+      ) {
+        failed = true;
+      }
+    } catch {
+      failed = true;
+    }
+  }
+  if (failed) {
+    throw new Error("Could not update every Codex /rate hook path");
+  }
+  return changed;
 }

@@ -43,7 +43,7 @@ export {
 import { writeFileAtomic } from "../io/atomic-write.mjs";
 import { KeyringTimeoutError, withKeyringTimeout } from "./keyring-timeout.mjs";
 import { macKeychainItemExists } from "./keychain-item-probe.mjs";
-import { MAC_SECRET_UNREAD, deleteMacSecret, readMacSecret, writeMacSecret } from "./macos-security.mjs";
+import { MAC_SECRET_UNREAD, MacKeychainAccessError, deleteMacSecret, readMacSecret, writeMacSecret } from "./macos-security.mjs";
 import { shouldPreferFileBackendOnLinux } from "../config/secret-storage-policy.mjs";
 import { fileBackendDetectionResult } from "./secret-backend-detect.mjs";
 import { createSecretFallbackHandlers, warnStaleSecretCopy } from "./secret-fallbacks.mjs";
@@ -216,14 +216,15 @@ async function runHomeScopedEnv(resolvedHome, fn) {
 
 /**
  * @param {string} resolvedHome
+ * @param {{ readOnly?: boolean }} [options]
  * @returns {Promise<string | null>}
  */
-async function readPlaintextSecretIfAvailable(resolvedHome) {
+async function readPlaintextSecretIfAvailable(resolvedHome, { readOnly = false } = {}) {
   if (!plaintextSecretStoreAvailable(resolvedHome)) {
     return null;
   }
   try {
-    const plaintext = await readPlaintextSecret(resolvedHome);
+    const plaintext = await readPlaintextSecret(resolvedHome, { readOnly });
     if (plaintext?.trim()) {
       lastReadError = null;
       return plaintext;
@@ -358,34 +359,40 @@ async function memoryHas(account = SECRET_ACCOUNT) {
 
 /**
  * Lazily import cross-keychain once per process. On first failure, attempts
- * `npm install` in packages/setup-cli (repairs global/checkouts missing deps).
+ * `npm install` in packages/setup-cli (repairs global/checkouts missing deps)
+ * unless `allowDepInstall` is false (read-only hot paths like `/rate` hooks).
  * Returns null if the module still cannot be loaded so callers can fall back
  * to the built-in encrypted-file store.
+ * @param {{ allowDepInstall?: boolean }} [options]
  * @returns {Promise<typeof import("cross-keychain") | null>}
  */
-async function loadKeychainModule() {
+async function loadKeychainModule({ allowDepInstall = true } = {}) {
   if (keychainModule) {
     return keychainModule;
   }
+  if (!allowDepInstall) {
+    return keychainModulePromise ?? loadKeychainModuleAttempt(false, { allowDepInstall: false });
+  }
   if (!keychainModulePromise) {
-    keychainModulePromise = loadKeychainModuleAttempt();
+    keychainModulePromise = loadKeychainModuleAttempt(false, { allowDepInstall: true });
   }
   return keychainModulePromise;
 }
 
 /**
  * @param {boolean} [retried]
+ * @param {{ allowDepInstall?: boolean }} [options]
  * @returns {Promise<typeof import("cross-keychain") | null>}
  */
-async function loadKeychainModuleAttempt(retried = false) {
+async function loadKeychainModuleAttempt(retried = false, { allowDepInstall = true } = {}) {
   try {
     const mod = await import("cross-keychain");
     keychainModule = mod;
     return mod;
   } catch {
-    if (!retried && ensureCliDependencies()) {
+    if (allowDepInstall && !retried && ensureCliDependencies()) {
       keychainModulePromise = null;
-      return loadKeychainModuleAttempt(true);
+      return loadKeychainModuleAttempt(true, { allowDepInstall });
     }
     keychainModule = null;
     return null;
@@ -405,8 +412,8 @@ function useBuiltinFileFallback() {
  * @param {string} [home]
  * @returns {Promise<"keychain" | "file">}
  */
-async function secureBackendKind(home) {
-  const keychain = await loadKeychainModule();
+async function secureBackendKind(home, { allowDepInstall = true, readOnly = false } = {}) {
+  const keychain = await loadKeychainModule({ allowDepInstall });
   if (!keychain) {
     return "file";
   }
@@ -418,7 +425,7 @@ async function secureBackendKind(home) {
     return "keychain";
   }
   // Same rule ensureBackendEnv applies: SSH/WSL writes go to the file backend.
-  if (!forced && await withHomeScopedEnv(resolveHome(home), prefersFileBackend)) {
+  if (!forced && await withHomeScopedEnv(resolveHome(home), () => prefersFileBackend({ readOnly }))) {
     return "file";
   }
   let backends = [];
@@ -435,12 +442,12 @@ async function secureBackendKind(home) {
  * can't read counts too, so the desktop reports the file error instead of
  * reading (or starting) a keychain copy the file may have replaced.
  */
-async function linuxFileKeyPresent() {
+async function linuxFileKeyPresent({ readOnly = false } = {}) {
   if (process.platform !== "linux" || effectiveKeyStorageOverride() || !builtinFileStoreAvailable()) {
     return false;
   }
   try {
-    return Boolean((await builtinGetPassword(SECRET_SERVICE, SECRET_ACCOUNT))?.trim());
+    return Boolean((await builtinGetPassword(SECRET_SERVICE, SECRET_ACCOUNT, { readOnly }))?.trim());
   } catch {
     try {
       statSync(secretsFilePath());
@@ -451,9 +458,9 @@ async function linuxFileKeyPresent() {
   }
 }
 
-async function prefersFileBackend() {
+async function prefersFileBackend({ readOnly = false } = {}) {
   return shouldPreferFileBackendOnLinux()
-    || shouldPreferFileBackendOnLinux({ fileKeyPresent: await linuxFileKeyPresent() });
+    || shouldPreferFileBackendOnLinux({ fileKeyPresent: await linuxFileKeyPresent({ readOnly }) });
 }
 
 /**
@@ -597,7 +604,11 @@ async function fileFallbackCommitted(resolvedHome) {
  * @param {string} [home]
  * @returns {Promise<string | null | typeof MAC_SECRET_UNREAD>}
  */
-async function readSecretFromSecureBackend(home, account = SECRET_ACCOUNT, { migrateMacItems = true } = {}) {
+async function readSecretFromSecureBackend(
+  home,
+  account = SECRET_ACCOUNT,
+  { migrateMacItems = true, allowDepInstall = true, readOnly = false } = {},
+) {
   const resolvedHome = resolveHome(home);
   const cacheKey = secureCacheKey(resolvedHome, account);
   // Serve repeated reads in the same command from cache so we prompt the OS
@@ -608,12 +619,11 @@ async function readSecretFromSecureBackend(home, account = SECRET_ACCOUNT, { mig
     return secureReadCache.get(cacheKey);
   }
   return withHomeScopedEnv(resolvedHome, async () => {
-    const keychain = await fileFallbackCommitted(resolvedHome) ? null : await loadKeychainModule();
-    if (!keychain) {
+    const readBuiltinFile = async () => {
       if (builtinFileStoreAvailable()) {
         lastReadError = null;
         try {
-          const value = await builtinGetPassword(SECRET_SERVICE, account);
+          const value = await builtinGetPassword(SECRET_SERVICE, account, { readOnly });
           lastUndecryptableError = null;
           secureReadCache.set(cacheKey, value ?? null);
           return value;
@@ -625,10 +635,28 @@ async function readSecretFromSecureBackend(home, account = SECRET_ACCOUNT, { mig
       }
       lastReadError = new Error("cross-keychain module unavailable");
       return null;
+    };
+    const keychain = await fileFallbackCommitted(resolvedHome)
+      ? null
+      : await loadKeychainModule({ allowDepInstall });
+    if (!keychain) {
+      return readBuiltinFile();
+    }
+    if (readOnly) {
+      const forced = effectiveKeyStorageOverride();
+      if (forced === NULL_BACKEND_ID) {
+        return null;
+      }
+      const useFile = forced === FILE_BACKEND_ID
+        || (!forced && await prefersFileBackend({ readOnly: true }))
+        || (!forced && !pickNativeBackendId(await keychain.listBackends().catch(() => [])));
+      if (useFile) {
+        return readBuiltinFile();
+      }
     }
 
     try {
-      await ensureBackendEnv(keychain);
+      await ensureBackendEnv(keychain, { readOnly });
       const macSecurity = await usesMacSecurity(keychain);
       const value = macSecurity
         ? await readMacSecret(SECRET_SERVICE, account, { migrate: migrateMacItems })
@@ -899,9 +927,9 @@ function pickNativeBackendId(backends) {
  * when no native backend is detected.
  * @param {typeof import("cross-keychain")} keychain
  */
-async function ensureBackendEnv(keychain) {
+async function ensureBackendEnv(keychain, { readOnly = false } = {}) {
   const forced = effectiveKeyStorageOverride();
-  if (!forced && await prefersFileBackend()) {
+  if (!forced && await prefersFileBackend({ readOnly })) {
     applyCrossKeychainBackend(FILE_BACKEND_ID);
     return;
   }
@@ -1156,10 +1184,13 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
 
 /**
  * @param {string} [home]
- * @param {{ fresh?: boolean, migrateMacItems?: boolean }} [options]
+ * @param {{ fresh?: boolean, migrateMacItems?: boolean, allowDepInstall?: boolean, readOnly?: boolean }} [options]
  * @returns {Promise<string | null | typeof MAC_SECRET_UNREAD>}
  */
-export async function getSecret(home, { fresh = false, migrateMacItems = true } = {}) {
+export async function getSecret(
+  home,
+  { fresh = false, migrateMacItems = true, allowDepInstall = true, readOnly = false } = {},
+) {
   if (useMemoryStore()) {
     if (fresh && memoryBackend) {
       memoryBackend.delete(memoryKey(SECRET_ACCOUNT));
@@ -1174,7 +1205,7 @@ export async function getSecret(home, { fresh = false, migrateMacItems = true } 
   const cacheEntry = await readKeyStorageCacheEntry(resolvedHome, { fresh });
   if (cacheEntry?.storage === "plaintext") {
     try {
-      const plaintext = await readPlaintextSecret(resolvedHome);
+      const plaintext = await readPlaintextSecret(resolvedHome, { readOnly });
       if (plaintext?.trim()) {
         lastReadError = null;
         return plaintext;
@@ -1182,34 +1213,60 @@ export async function getSecret(home, { fresh = false, migrateMacItems = true } 
     } catch (error) {
       lastReadError = /** @type {Error} */ (error);
     }
-    await clearKeyStorageCache(resolvedHome);
+    if (!readOnly) {
+      await clearKeyStorageCache(resolvedHome);
+    }
     if (cacheEntry.reason) {
       return null;
     }
   }
 
   if (homeOverride) {
-    const plaintext = await readPlaintextSecretIfAvailable(resolvedHome);
+    const plaintext = await readPlaintextSecretIfAvailable(resolvedHome, { readOnly });
     if (plaintext) {
       return plaintext;
     }
   }
 
-  const secure = await readSecretFromSecureBackend(home, SECRET_ACCOUNT, { migrateMacItems });
-  if (secure === MAC_SECRET_UNREAD) return migrateMacItems ? null : secure;
+  const secure = await readSecretFromSecureBackend(home, SECRET_ACCOUNT, {
+    migrateMacItems: readOnly ? false : migrateMacItems,
+    allowDepInstall: readOnly ? false : allowDepInstall,
+    readOnly,
+  });
+  if (secure === MAC_SECRET_UNREAD) return migrateMacItems && !readOnly ? null : secure;
   if (secure?.trim()) {
     lastReadError = null;
     return secure;
   }
+  if (lastReadError instanceof MacKeychainAccessError) {
+    return null;
+  }
 
   if (!homeOverride) {
-    const plaintext = await readPlaintextSecretIfAvailable(resolvedHome);
+    const plaintext = await readPlaintextSecretIfAvailable(resolvedHome, { readOnly });
     if (plaintext) {
       return plaintext;
     }
   }
 
   return null;
+}
+
+/**
+ * Strictly read-only secret lookup for hot paths like `/rate` hooks.
+ * Never installs dependencies, mutates macOS Keychain ACLs, clears storage
+ * caches, chmods credential files/directories, or creates encrypted-store key files.
+ * @param {string} [home]
+ * @param {{ fresh?: boolean }} [options]
+ * @returns {Promise<string | null | typeof MAC_SECRET_UNREAD>}
+ */
+export async function getSecretReadOnly(home, { fresh = false } = {}) {
+  return getSecret(home, {
+    fresh,
+    migrateMacItems: false,
+    allowDepInstall: false,
+    readOnly: true,
+  });
 }
 
 /**
@@ -1297,10 +1354,16 @@ export async function hasSecret(home) {
   if (await hasSecretInSecureBackend(home)) {
     return true;
   }
+  if (lastReadError instanceof MacKeychainAccessError) {
+    return false;
+  }
 
   if (!homeOverride && plaintextSecretStoreAvailable(resolvedHome)) {
     try {
-      return await hasPlaintextSecret(resolvedHome);
+      if (await hasPlaintextSecret(resolvedHome)) {
+        lastReadError = null;
+        return true;
+      }
     } catch (error) {
       lastReadError = /** @type {Error} */ (error);
     }

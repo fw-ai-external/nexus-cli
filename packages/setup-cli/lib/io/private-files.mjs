@@ -9,7 +9,7 @@ export async function writePrivateFileAtomic(filePath, data, { root, ...options 
   await writeFileAtomic(filePath, data, { mode: 0o600, ...options });
 }
 
-export function ensurePrivateParent(filePath, { create = true, root, platform = process.platform, uid = process.getuid?.() } = {}) {
+export function ensurePrivateParent(filePath, { create = true, chmod = true, root, platform = process.platform, uid = process.getuid?.() } = {}) {
   const parent = path.dirname(path.resolve(filePath));
   if (platform === "win32") {
     if (create) mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -32,7 +32,11 @@ export function ensurePrivateParent(filePath, { create = true, root, platform = 
       fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const info = fstatSync(fd);
       if (!info.isDirectory() || info.uid !== uid) throw new Error("Unsafe private directory");
-      if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700);
+      if (chmod) {
+        if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700);
+      } else if ((info.mode & 0o077) !== 0) {
+        throw new Error("Unsafe private directory");
+      }
     } catch (error) {
       if (error.code === "ENOENT" && !create) throw error;
       throw new Error("Cannot secure private files. Check directory ownership, permissions, and symlinks.");

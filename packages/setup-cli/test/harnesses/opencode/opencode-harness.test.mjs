@@ -11,7 +11,9 @@ import {
   OPENCODE_FIREWORKS_PROVIDER_ID,
   opencodeBackupPath,
   opencodeConfigPath,
+  opencodeConfiguredFireworksProviderId,
   opencodeDataDir,
+  retireOpencodeModelOverrides,
   shouldSnapshotOpencodeConfig,
 } from "../../../lib/harnesses/opencode/core.mjs";
 import { opencodeV2ProviderEntry } from "../../../lib/harnesses/opencode/providers-v2.mjs";
@@ -761,6 +763,13 @@ describe("shouldSnapshotOpencodeConfig across routing cases", () => {
         ...opencodeV2ProviderEntry(fireworks(nexusHeaders).provider["fireworks-ai"]),
         models: { mine: { name: "Mine" } },
       }), true],
+      // Mixed retired v2 `providers.fireworks` beside attributed v1 `provider["fireworks-ai"]`:
+      // `fireworks/auto` must stay on `fireworks` (not remap to `fireworks-ai`) and be snapshotted.
+      [{
+        model: "fireworks/auto",
+        provider: { "fireworks-ai": { options: { apiKey: OPENCODE_API_KEY_ENV_REF, headers: nexusHeaders } } },
+        providers: { fireworks: { settings: {} } },
+      }, true],
       // ⟨.azure, _, mirrored⟩: Nexus-only id, owned
       [azure, false],
       [withV2(azure, OPENCODE_AZURE_PROVIDER_ID, opencodeV2ProviderEntry(azure.provider[OPENCODE_AZURE_PROVIDER_ID])), false],
@@ -788,5 +797,43 @@ describe("shouldSnapshotOpencodeConfig across routing cases", () => {
     }
     // ⟨.fireworks, unattributed⟩ with a stale flag: the user's own provider.
     assert.equal(shouldSnapshotOpencodeConfig({ config: fireworks(undefined), hasBackup: false, wasGloballyEnabled: true }), true);
+  });
+
+  it("shares retired-provider remapping between top-level models and override refs across v1 and v2 configs", () => {
+    // When v2 `providers.fireworks` exists beside v1 `provider["fireworks-ai"]`,
+    // `fireworks/...` must stay on `fireworks` and never remap to `fireworks-ai`.
+    const withV2Fireworks = {
+      model: "fireworks/firerouter",
+      small_model: "fireworks/firerouter",
+      agent: { build: { model: "fireworks/firerouter" } },
+      provider: {
+        "fireworks-ai": { options: { apiKey: OPENCODE_API_KEY_ENV_REF, headers: nexusHeaders } },
+      },
+      providers: {
+        fireworks: { settings: { apiKey: "fw_user_v2_fireworks" } },
+      },
+    };
+    assert.equal(opencodeConfiguredFireworksProviderId(withV2Fireworks), "fireworks");
+    const unchanged = retireOpencodeModelOverrides(withV2Fireworks, "fireworks-ai");
+    assert.equal(unchanged.small_model, "fireworks/firerouter");
+    assert.equal(unchanged.agent.build.model, "fireworks/firerouter");
+    const retiredOwn = retireOpencodeModelOverrides(withV2Fireworks, "fireworks");
+    assert.equal(retiredOwn.small_model, "fireworks/auto");
+    assert.equal(retiredOwn.agent.build.model, "fireworks/auto");
+
+    // When only v2 `providers["fireworks-ai"]` is configured without any `fireworks`
+    // entry, `fireworks/...` overrides remap to `fireworks-ai` just like top-level models.
+    const withV2FireworksAiOnly = {
+      model: "fireworks/firerouter",
+      small_model: "fireworks/firerouter",
+      agent: { build: { model: "fireworks/firerouter" } },
+      providers: {
+        "fireworks-ai": { headers: nexusHeaders, settings: { apiKey: OPENCODE_API_KEY_ENV_REF } },
+      },
+    };
+    assert.equal(opencodeConfiguredFireworksProviderId(withV2FireworksAiOnly), "fireworks-ai");
+    const retiredRemapped = retireOpencodeModelOverrides(withV2FireworksAiOnly, "fireworks-ai");
+    assert.equal(retiredRemapped.small_model, "fireworks-ai/auto");
+    assert.equal(retiredRemapped.agent.build.model, "fireworks-ai/auto");
   });
 });

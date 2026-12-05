@@ -16,12 +16,18 @@ import {
   CODEX_PROVIDER_TABLE,
   codexCatalogPath,
   codexChatgptLoginFireworksKey,
+  codexChatgptLoginTable,
   codexConfigPath,
+  codexConfigUsesKeyExport,
   codexCurrentModelId,
   fireconnectManagedVariant,
   readCodexTomlIfExists,
 } from "./core.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
+import { keyExportArgv } from "../../cli/path.mjs";
+import { exportFireworksApiKey } from "../../keys/export-key.mjs";
+import { gatewayKeyExportStatus, installedCodexVersions, planCodexKeyExport } from "./key-export-plan.mjs";
+import { CODEX_KEY_EXPORT_MIN_VERSION, codexKeyExportBlocker, codexNexusKeyExport, sameCodexKeyExport } from "./key-export.mjs";
 import { canPatchCodexUltrafast, configuredCodexUltrafastCacheFile, configuredCodexUltrafastServer, stripCodexUltrafastRaw } from "./ultrafast-patch.mjs";
 
 export const CODEX_SIGN_IN_UPGRADE_NOTE =
@@ -29,6 +35,27 @@ export const CODEX_SIGN_IN_UPGRADE_NOTE =
   + "your Fireworks key in the x-fireworks-api-key header, so your ChatGPT plan or the OpenAI key "
   + "you sign Codex in with pays for GPT turns. Run `codex login` if Codex asks you to sign in, "
   + "then restart Codex.";
+
+export const CODEX_KEY_EXPORT_NOTE =
+  "Removed your Fireworks key from Codex's config.toml: Codex now gets it from Nexus's key store "
+  + "through `nexus key export` when it needs it. Restart Codex to pick it up.";
+
+export const CODEX_KEY_EXPORT_MOVED_NOTE =
+  "Pointed Codex's Fireworks key lookup at the updated Nexus. Restart Codex to pick it up.";
+
+export const CODEX_KEY_EXPORT_OLD_CODEX_NOTE =
+  `Your Codex is older than ${CODEX_KEY_EXPORT_MIN_VERSION} and can't fetch your Fireworks key from Nexus's `
+  + "key store, so your Fireworks key is saved in Codex's config.toml again. Update Codex, then run "
+  + "`nexus codex on` to keep it only in Nexus's key store. Restart Codex to pick it up.";
+
+export const CODEX_KEY_BACK_IN_CONFIG_NOTE =
+  "Your Fireworks key is saved in Codex's config.toml again: Codex couldn't be set up to fetch it "
+  + "from Nexus's key store. Run `nexus codex on` to see why. Restart Codex to pick it up.";
+
+export const CODEX_KEY_EXPORT_ROLLBACK_NOTE =
+  "The Fireworks gateway no longer accepts your key the way Codex fetches it from Nexus's key store, "
+  + "so your Fireworks key is saved in Codex's config.toml again. A later Nexus upgrade or "
+  + "`nexus codex on` moves it back out once the gateway accepts it. Restart Codex to pick it up.";
 
 export const CODEX_ENV_PROVIDER_KEYS_NOTE =
   "Removed the ANTHROPIC_API_KEY / OPENAI_API_KEY references an earlier FireConnect wrote into "
@@ -110,8 +137,12 @@ async function codexReonReason(home) {
   if (fireconnectManagedVariant(doc) !== "fireworks") {
     return "";
   }
-  if (!codexChatgptLoginFireworksKey(doc.tables[CODEX_PROVIDER_TABLE])) {
+  if (!codexChatgptLoginTable(doc.tables[CODEX_PROVIDER_TABLE])) {
     return CODEX_SIGN_IN_UPGRADE_NOTE;
+  }
+  const keyExport = await codexKeyExportReonReason(doc.tables[CODEX_PROVIDER_TABLE], home);
+  if (keyExport) {
+    return keyExport;
   }
   if (hasEnvProviderKeyHeaders(doc.tables[CODEX_PROVIDER_TABLE])) {
     return CODEX_ENV_PROVIDER_KEYS_NOTE;
@@ -159,6 +190,76 @@ async function codexReonReason(home) {
 }
 
 /**
+ * The Fireworks key after an upgrade: move a key still saved in config.toml
+ * into Codex's key export once this machine's Codex and the gateway it uses
+ * support it (and the key store holds that same key), or re-point an export
+ * whose Nexus command moved (a reinstall can change the node or CLI path, and
+ * Codex would fail to get the key). A current export is kept unless the
+ * gateway definitely refuses an exported key (gatewayKeyExportStatus
+ * "rejected"): then Codex would get 401s with no way out, so the re-on writes
+ * the key back into the header (its plan sees the same refusal). Offline or
+ * any other doubt keeps the export. A definite Codex downgrade (an installed
+ * Codex too old to run the export) returns CODEX_KEY_EXPORT_OLD_CODEX_NOTE, so
+ * the re-on writes the key back. "" otherwise. Never rejects.
+ * @param {Record<string, any> | undefined} table the gateway provider table
+ * @param {string} home
+ * @param {{ plan?: typeof planCodexKeyExport, argv?: typeof keyExportArgv, gatewayStatus?: typeof gatewayKeyExportStatus, storedKey?: (home: string) => Promise<string>, versions?: typeof installedCodexVersions }} [deps]
+ */
+export async function codexKeyExportReonReason(table, home, {
+  plan = planCodexKeyExport,
+  argv = keyExportArgv,
+  gatewayStatus = gatewayKeyExportStatus,
+  storedKey = (dir) => exportFireworksApiKey(dir, { storedOnly: true }),
+  versions = installedCodexVersions,
+} = {}) {
+  try {
+    const configured = codexNexusKeyExport(table);
+    if (configured) {
+      if (await codexTooOld(home, versions)) {
+        return CODEX_KEY_EXPORT_OLD_CODEX_NOTE;
+      }
+      if (!sameCodexKeyExport(configured, argv(home))) {
+        return CODEX_KEY_EXPORT_MOVED_NOTE;
+      }
+      return (await keyExportRejected(table, home, { gatewayStatus, storedKey })) ? CODEX_KEY_EXPORT_ROLLBACK_NOTE : "";
+    }
+    const key = codexChatgptLoginFireworksKey(table);
+    if (!key) {
+      return "";
+    }
+    const { keyExport } = await plan({ home, effectiveKey: key, baseUrl: table.base_url });
+    return keyExport ? CODEX_KEY_EXPORT_NOTE : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Whether an installed Codex is definitely too old for the export. Never rejects. */
+async function codexTooOld(home, versions) {
+  try {
+    return codexKeyExportBlocker({ ...(await versions(home)) }) === "old";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the gateway in `table` definitely refuses the stored key as Codex exports it. Never rejects. */
+async function keyExportRejected(table, home, { gatewayStatus, storedKey }) {
+  let key = "";
+  try {
+    key = (await storedKey(home))?.trim() ?? "";
+  } catch {
+    return false;
+  }
+  if (!key) return false;
+  try {
+    return (await gatewayStatus({ baseUrl: table?.base_url, key })) === "rejected";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The Ultra-fast footer after an upgrade: re-point it when the server script
  * moved (a reinstall changes the package folder, and Codex would report the
  * status line unavailable) or when an older `on` wrote it without a status
@@ -202,9 +303,25 @@ export async function reapplyCodexOnUpgrade(home, { run = runHarnessCommand } = 
     if (!reason) {
       return [];
     }
+    const configPath = codexConfigPath(home);
+    const wasKeyless = await codexConfigUsesKeyExport(configPath);
     const { route, ctx } = parseCli(["--home", home, "codex", "on", "--force"]);
     await run(route, { ...ctx, quiet: true });
-    return [reason];
+    // `on` checks the export and the gateway again: report a key move only if
+    // it happened, and never put the key back into config.toml silently (the
+    // quiet re-on prints none of its own notes).
+    const nowKeyless = await codexConfigUsesKeyExport(configPath);
+    const expectKeyless = {
+      [CODEX_KEY_EXPORT_NOTE]: true,
+      [CODEX_KEY_EXPORT_MOVED_NOTE]: true,
+      [CODEX_KEY_EXPORT_ROLLBACK_NOTE]: false,
+      [CODEX_KEY_EXPORT_OLD_CODEX_NOTE]: false,
+    }[reason];
+    const notes = expectKeyless === undefined || nowKeyless === expectKeyless ? [reason] : [];
+    if (wasKeyless && !nowKeyless && expectKeyless !== false) {
+      notes.push(CODEX_KEY_BACK_IN_CONFIG_NOTE);
+    }
+    return notes;
   } catch {
     return [CODEX_UPGRADE_REON_FAILURE];
   }

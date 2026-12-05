@@ -53,7 +53,13 @@ import { HARNESS } from "../../harness/id.mjs";
 import { hasFireconnectAttributionHeader, mergeFireconnectTelemetryHeaders } from "../../telemetry/request-headers.mjs";
 import { dropOpencodeProvider, isMirroredOpencodeV2Provider, mirrorOpencodeV2Providers } from "./providers-v2.mjs";
 import { installOpencodePlugin, removeOpencodePlugin } from "./nexus-plugin.mjs";
-import { FIREWORKS_PROVIDER_ID, FIREWORKS_PROVIDER_IDS, LEGACY_FIREWORKS_PROVIDER_IDS, NATIVE_FIREWORKS_PROVIDER_ID } from "./nexus-plugin/ultrafast.mjs";
+import {
+  FIREWORKS_PROVIDER_ID,
+  FIREWORKS_PROVIDER_IDS,
+  LEGACY_FIREWORKS_PROVIDER_IDS,
+  NATIVE_FIREWORKS_PROVIDER_ID,
+  remapRetiredFireworksProviderId,
+} from "./nexus-plugin/ultrafast.mjs";
 import { DATA_DIRNAME, LEGACY_DATA_DIRNAME } from "../../system/data-dir.mjs";
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
@@ -270,11 +276,7 @@ export function opencodeFireworksModelProviderId(config) {
 }
 
 export function opencodeConfiguredFireworksProviderId(config) {
-  const id = opencodeFireworksModelProviderId(config);
-  if (id === "fireworks" && !config.provider?.[id] && config.provider?.[OPENCODE_NATIVE_FIREWORKS_PROVIDER_ID]) {
-    return OPENCODE_NATIVE_FIREWORKS_PROVIDER_ID;
-  }
-  return id;
+  return remapRetiredFireworksProviderId(config, opencodeFireworksModelProviderId(config));
 }
 
 export function opencodeProviderStatus(config) {
@@ -711,10 +713,7 @@ function opencodeOverrideProviderId(config, ref) {
   const slash = ref.indexOf("/");
   if (slash <= 0) return undefined;
   const id = ref.slice(0, slash);
-  return id === "fireworks" && !config.provider?.[id] && !config.providers?.[id]
-    && config.provider?.[OPENCODE_NATIVE_FIREWORKS_PROVIDER_ID]
-    ? OPENCODE_NATIVE_FIREWORKS_PROVIDER_ID
-    : id;
+  return remapRetiredFireworksProviderId(config, id);
 }
 
 function opencodeOverrideModelKey(ref) {

@@ -17,8 +17,10 @@ import {
   CODEX_CATALOG_RELATIVE_PATH,
   CODEX_DATA_RELATIVE_DIR,
   codexConfigPath,
+  codexDataDir,
   snapshotReferencesFireworksCatalog,
 } from "../../harnesses/codex/core.mjs";
+import { removeCodexRateHook, removeCustomCodexRateHooks } from "../../harnesses/codex/rate-hook.mjs";
 import {
   DEEPSEEK_DATA_RELATIVE_DIR,
 } from "../../harnesses/deepseek/constants.mjs";
@@ -1149,6 +1151,7 @@ async function restoreHarness(ctx, home, harnessId, force, { quiet = false } = {
     force,
     quiet,
     restoreAllVscodeProfiles: harnessId === HARNESS.VSCODE,
+    removeCustomCodexRateHooks: harnessId === HARNESS.CODEX,
   };
   try {
     const outcome = await adapter.off(offCtx);
@@ -1484,6 +1487,21 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
         console.error(`Warning: failed to restore ${harnessId}: ${result.error.message}`);
         console.error(`Restart ${result.error.label} manually to clear any Fireworks settings.`);
       }
+    }
+  }
+
+  if (offErrors.length === 0 && !harnessIds.includes(HARNESS.CODEX)) {
+    const defaultConfigPath = codexConfigPath(home);
+    const dataDir = codexDataDir(home);
+    try {
+      await removeCodexRateHook(defaultConfigPath, { dataDir });
+      await removeCustomCodexRateHooks(home, {
+        defaultConfigPath,
+        dataDir,
+      });
+    } catch (error) {
+      const adapter = getHarness(HARNESS.CODEX);
+      offErrors.push({ harnessId: HARNESS.CODEX, label: adapter.label, message: error.message });
     }
   }
 

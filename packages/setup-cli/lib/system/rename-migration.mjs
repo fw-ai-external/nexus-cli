@@ -10,6 +10,7 @@ import {
   migrateClaudeStatusLinePathOnUpgrade,
 } from "../harnesses/claude/upgrade-migrations.mjs";
 import { codexConfigPath } from "../harnesses/codex/core.mjs";
+import { migrateCodexRateHookPathOnUpgrade } from "../harnesses/codex/upgrade-migrations.mjs";
 import {
   copilotDataDbPath,
   findFireconnectProvider,
@@ -117,6 +118,11 @@ const REPOINT_STEPS = [
     run: migrateClaudeRateHookPathOnUpgrade,
     success: "Pointed Claude Code's /rate hook at ~/.nexus.",
     failure: "Couldn't update Claude Code's /rate hook path — re-run nexus claude on.",
+  },
+  {
+    run: migrateCodexRateHookPathOnUpgrade,
+    success: "Pointed Codex's /rate hook at ~/.nexus.",
+    failure: "Couldn't update Codex's /rate hook path — re-run nexus codex on.",
   },
   {
     run: retargetHarnessReferers,

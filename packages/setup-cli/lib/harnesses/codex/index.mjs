@@ -24,10 +24,13 @@ import {
   CODEX_FIREWORKS_PROVIDER_ID,
   CODEX_PROVIDER_TABLE,
   codexAuthKeyMode,
-  codexChatgptLoginFireworksKey,
+  codexChatgptLoginTable,
+  codexConfigPath,
   codexCurrentModelId,
+  codexGatewayBaseUrl,
   codexProviderStatus,
   codexStoredAuthRef,
+  codexUsesKeyExport,
   disableCodexFireworks,
   effectiveCodexApiKey,
   enableCodexFireworks,
@@ -51,10 +54,16 @@ import {
   isCodexOpenaiModelSlug,
 } from "./catalog.mjs";
 import { ensureChatGptStopped, ensureCodexSessionsClosed, isCodexSessionRunning } from "./ide-running.mjs";
+import { removeCustomCodexRateHooks } from "./rate-hook.mjs";
 import { refreshCodexStockModels } from "./stock-models.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
+import { planCodexKeyExport } from "./key-export-plan.mjs";
+import { codexKeyBackInConfigNote, codexKeyExportProblem, codexKeyInConfigNote, codexNexusKeyExport } from "./key-export.mjs";
+import { warn } from "../../ui.mjs";
+import { FIREWORKS_API_KEY_KEYCHAIN_REF } from "../../config/global-config.mjs";
+import { LIVE_KEY } from "../../keys/key-current.mjs";
 import { HARNESS } from "../../harness/id.mjs";
-import { harnessStatusKeySource, resolveFireworksKeyWithSource } from "../../keys/api-key.mjs";
+import { exportFireworksApiKey, harnessStatusKeySource, resolveFireworksKeyWithSource } from "../../keys/api-key.mjs";
 import { existsSync } from "node:fs";
 import { fireworksInferenceUrl, recordedHarnessResidency } from "../../fireworks/residency.mjs";
 import { warmServerlessPricingCache } from "../../fireworks/models.mjs";
@@ -227,7 +236,15 @@ export default defineHarnessProfile({
     const { codexCatalog, snapshot, catalogAvailable } = await loadCodexCatalogBundle(effectiveKey, {
       modelId,
     });
-    return enableCodexFireworks({
+    const wasKeyless = codexUsesKeyExport(doc.tables[CODEX_PROVIDER_TABLE]);
+    const { keyExport, blocker: keyInConfigReason } = await planCodexKeyExport({
+      home: ctx.home,
+      effectiveKey,
+      baseUrl: codexGatewayBaseUrl(),
+      keyless: wasKeyless,
+      defaultConfig: path.resolve(paths.configPath) === path.resolve(codexConfigPath(ctx.home)),
+    });
+    const result = await enableCodexFireworks({
       configPath: paths.configPath,
       dataDir: paths.dataDir,
       apiKey: apiKeyRef,
@@ -240,7 +257,12 @@ export default defineHarnessProfile({
       telemetryHeaders,
       anthropicKey,
       ultrafast: await codexUltrafastInstall({ home: ctx.home }),
+      keyExport,
     });
+    const keyInConfigNote = keyExport
+      ? ""
+      : wasKeyless ? codexKeyBackInConfigNote(keyInConfigReason) : codexKeyInConfigNote(keyInConfigReason);
+    return { ...result, keyInConfigNote };
   },
   envHookOn: (ctx) => finishEnvHarnessOn(ctx.home, { harnessId: "codex" }),
   printConnected: ({ result }) => {
@@ -251,6 +273,9 @@ export default defineHarnessProfile({
     );
     if (result.removedProviderKeys) {
       printNote(CODEX_PROVIDER_KEYS_REMOVED_NOTE);
+    }
+    if (result.keyInConfigNote) {
+      printNote(result.keyInConfigNote);
     }
     if (isCodexOpenaiModelSlug(result.model)) {
       printNote(
@@ -272,12 +297,20 @@ export default defineHarnessProfile({
   // the catalog — they cache the model list at boot. Mirrors Cursor/VS Code's
   // `prepareOff`.
   prepareOff: (ctx) => ensureCodexStopped(ctx),
-  disable: async ({ paths, wasEnabled }) => disableCodexFireworks({
-    configPath: paths.configPath,
-    dataDir: paths.dataDir,
-    catalogPath: paths.catalogPath,
-    wasEnabled,
-  }),
+  disable: async ({ ctx, paths, wasEnabled }) => {
+    if (ctx.removeCustomCodexRateHooks) {
+      await removeCustomCodexRateHooks(ctx.home, {
+        defaultConfigPath: paths.configPath,
+        dataDir: paths.dataDir,
+      });
+    }
+    return disableCodexFireworks({
+      configPath: paths.configPath,
+      dataDir: paths.dataDir,
+      catalogPath: paths.catalogPath,
+      wasEnabled,
+    });
+  },
   restartHintOff: () => printCodexRestartHint({ resume: false, sessionsOpen: isCodexSessionRunning() }),
   async providerStatus(ctx) {
     ensureHomeForHarness(ctx, HARNESS.CODEX);
@@ -293,9 +326,25 @@ export default defineHarnessProfile({
       return null;
     }
     const storedAuth = codexStoredAuthRef(doc);
+    // Codex fetches the stored key itself, so it is always the current one.
+    if (storedAuth === FIREWORKS_API_KEY_KEYCHAIN_REF) {
+      return LIVE_KEY;
+    }
     // An env reference sends whatever the shell exports, which Nexus no
     // longer ties to the stored key: can't tell.
     return storedAuth === CODEX_API_KEY_ENV_REF ? null : storedAuth || null;
+  },
+
+  async keyFetchProblem(ctx) {
+    try {
+      ensureHomeForHarness(ctx, HARNESS.CODEX);
+      const { doc } = await readCodexTomlIfExists(codexPathsFor(ctx).configPath);
+      if (codexProviderStatus(doc) !== "fireworks") return "";
+      const table = doc.tables[CODEX_PROVIDER_TABLE];
+      return codexUsesKeyExport(table) ? codexKeyExportProblem(codexNexusKeyExport(table)) : "";
+    } catch {
+      return "";
+    }
   },
 
   async status(ctx) {
@@ -332,16 +381,31 @@ export default defineHarnessProfile({
 
     const model = codexCurrentModelId(doc);
     const storedAuth = codexStoredAuthRef(doc);
-    const chatgptLogin = provider === "fireworks"
-      && Boolean(codexChatgptLoginFireworksKey(doc.tables[CODEX_PROVIDER_TABLE]));
+    const providerTable = doc.tables[CODEX_PROVIDER_TABLE];
+    const chatgptLogin = provider === "fireworks" && codexChatgptLoginTable(providerTable);
+    const keyExport = provider === "fireworks" && codexUsesKeyExport(providerTable);
+    const authMode = codexAuthKeyMode(storedAuth);
+    // With the export, Codex has a key only while Nexus's key store holds one.
+    let storedKeyPresent = false;
+    if (keyExport) {
+      try {
+        storedKeyPresent = Boolean(await exportFireworksApiKey(ctx.home, { storedOnly: true }));
+      } catch {
+        storedKeyPresent = false;
+      }
+    }
+    const keyFetchProblem = keyExport ? codexKeyExportProblem(codexNexusKeyExport(providerTable)) : "";
     const payload = {
       harness: HARNESS.CODEX,
       provider,
       baseUrl: fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, recordedHarnessResidency("codex", ctx.home)),
       modelProvider: CODEX_FIREWORKS_PROVIDER_ID,
-      hasAuthToken: Boolean(effectiveCodexApiKey(storedAuth)),
+      hasAuthToken: keyExport ? storedKeyPresent : Boolean(effectiveCodexApiKey(storedAuth)),
+      authMode,
       chatgptLogin,
       ...(chatgptLogin ? { fireworksKeyHeader: CODEX_CHATGPT_FIREWORKS_KEY_HEADER } : {}),
+      keyInConfig: provider === "fireworks" ? authMode === "literal" : null,
+      ...(keyExport ? { keyFetchProblem } : {}),
       defaults: { main: CODEX_DEFAULT_MODEL },
       current: { main: model },
       modelCatalog: {
@@ -361,12 +425,18 @@ export default defineHarnessProfile({
     printStructuredHarnessStatus(HARNESS.CODEX, {
       provider: payload.provider,
       keyConfigured: payload.hasAuthToken,
-      authMode: codexAuthKeyMode(storedAuth),
+      authMode,
       model: payload.current.main,
-      keySource: chatgptLogin
-        ? `Codex sign-in; Fireworks key in ${CODEX_CHATGPT_FIREWORKS_KEY_HEADER} header in config.toml`
-        : harnessStatusKeySource(HARNESS.CODEX, provider),
+      keySource: keyExport
+        ? "Codex sign-in; Codex fetches your Fireworks key from Nexus's key store (`nexus key export`), not saved in config.toml"
+        : chatgptLogin
+          ? `Codex sign-in; Fireworks key in ${CODEX_CHATGPT_FIREWORKS_KEY_HEADER} header in config.toml`
+          : harnessStatusKeySource(HARNESS.CODEX, provider),
     });
+    if (keyFetchProblem) {
+      console.log("");
+      console.log(warn(keyFetchProblem));
+    }
     printModelAccessNote(HARNESS.CODEX, payload.modelAccess);
   },
 

@@ -21,6 +21,7 @@ import { CONFIG_HINT_FILE } from "./nexus-plugin/ultrafast.mjs";
 export const OPENCODE_PLUGIN_DIRNAME = "fireworks-nexus";
 const PLUGIN_ASSET_DIR = fileURLToPath(new URL("./nexus-plugin/", import.meta.url));
 const MOD_HOOKS_DIR = fileURLToPath(new URL("../../../mods/ultrafast-fireworks/hooks/", import.meta.url));
+const RATINGS_DIR = fileURLToPath(new URL("../../ratings/", import.meta.url));
 /**
  * What the folder holds. The entry point
  * goes last, so an install that stops partway never leaves a new tui.tsx
@@ -31,6 +32,8 @@ export const PLUGIN_FILES = [
   "ultrafast.mjs",
   [path.join(MOD_HOOKS_DIR, "frames.mjs"), "frames.mjs"],
   [path.join(MOD_HOOKS_DIR, "rewards.mjs"), "rewards.mjs"],
+  [path.join(RATINGS_DIR, "rate-core.mjs"), "rate-core.mjs"],
+  "rate.mjs",
   "tui.tsx",
 ];
 

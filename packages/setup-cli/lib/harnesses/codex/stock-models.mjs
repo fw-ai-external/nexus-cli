@@ -155,6 +155,66 @@ function windowsAppCodexCommands(home, env) {
   }
 }
 
+/**
+ * The other desktop apps that read Codex's config.toml: the bundled `codex`
+ * of each, or "" for one installed whose binary isn't known (its version
+ * then can't be checked). macOS: the standalone Codex app and every ChatGPT
+ * app copy (/Applications and ~/Applications). Windows: the OpenAI Store
+ * packages and Codex's own installer path. Linux: the `chatgpt` command and
+ * ChatGPT or Codex AppImages and /opt installs. Mirrors the Codex install
+ * rules in detect.mjs. Never throws.
+ * @param {string} home
+ * @param {{ platform?: string, root?: string, env?: NodeJS.ProcessEnv }} [options] `root` prefixes system folders, as in detect.mjs
+ * @returns {string[]}
+ */
+export function otherCodexDesktopApps(home, { platform = process.platform, root = "/", env = process.env } = {}) {
+  const found = [];
+  const entries = (dir) => {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return [];
+    }
+  };
+  if (platform === "darwin") {
+    for (const [apps, name] of [path.join(root, "Applications"), path.join(home, "Applications")]
+      .flatMap((dir) => ["Codex.app", "ChatGPT.app"].map((app) => [dir, app]))) {
+      const app = path.join(apps, name);
+      if (!existsSync(app)) continue;
+      const bin = ["codex-cli/bin/codex", "codex", "bin/codex"]
+        .map((rel) => path.join(app, "Contents", "Resources", ...rel.split("/")))
+        .find((candidate) => {
+          try {
+            accessSync(candidate, constants.X_OK);
+            return statSync(candidate).isFile();
+          } catch {
+            return false;
+          }
+        });
+      found.push(bin ?? "");
+    }
+  } else if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    for (const name of entries(path.join(localAppData, "Packages"))) {
+      if (/^OpenAI\.(Codex|ChatGPT)/i.test(name)) found.push("");
+    }
+    const installed = path.join(localAppData, "Programs", "OpenAI", "Codex", "bin", "codex.exe");
+    if (existsSync(installed)) found.push(installed);
+  } else if (platform === "linux") {
+    // A desktop launcher, not codex: never run it for a version, count it as unreadable.
+    if (findCommand("chatgpt", { env, platform })) found.push("");
+    for (const dir of [path.join(home, "Applications"), path.join(home, ".local", "bin"), path.join(home, "AppImages"), path.join(root, "opt")]) {
+      for (const name of entries(dir)) {
+        if (/^(chatgpt|codex).*\.appimage$/i.test(name)) found.push("");
+      }
+    }
+    for (const name of entries(path.join(root, "opt"))) {
+      if (/^(chatgpt|codex)$/i.test(name)) found.push("");
+    }
+  }
+  return found;
+}
+
 const VERSION_TIMEOUT_MS = 3_000;
 
 /**
@@ -185,6 +245,21 @@ function readCodexVersion(bin) {
       resolve("");
     }
   });
+}
+
+/**
+ * The version core of the codex at `bin` (e.g. the ChatGPT app's), or "" when
+ * it can't be read in time. Never rejects.
+ * @param {string} bin
+ * @param {{ version?: (bin: string) => Promise<string> }} [options]
+ */
+export async function codexBinaryVersion(bin, { version = readCodexVersion } = {}) {
+  if (!bin) return "";
+  try {
+    return codexVersionCore(await version(bin));
+  } catch {
+    return "";
+  }
 }
 
 /**
