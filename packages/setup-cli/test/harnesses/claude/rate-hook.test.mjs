@@ -33,13 +33,14 @@ import {
 } from "../../../lib/harnesses/claude/core.mjs";
 import { FIREWORKS_BASE_URL } from "../../../lib/fireworks/model-id.mjs";
 import { writeMintedKeyState } from "../../../lib/keys/mint-api-key.mjs";
-import { runFireconnect, seedServerlessCatalogCache, withTempHome } from "../../helpers.mjs";
+import { isolatedProfileEnv, runFireconnect, seedServerlessCatalogCache, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
 
 const TEST_KEY = "fw_test_rate_key_0000000000000000";
 const OTHER_KEY = "fw_test_other_key_111111111111111";
 const ACCOUNT_ID = "example-account";
 const OTHER_ACCOUNT_ID = "other-account";
 const HOOK_BIN = fileURLToPath(new URL("../../../bin/claude-rate-hook.mjs", import.meta.url));
+const CLAUDE_RATE_HOOK_URL = new URL("../../../lib/harnesses/claude/rate-hook.mjs", import.meta.url).href;
 
 async function snapshotDirTree(root) {
   const entries = [];
@@ -520,9 +521,11 @@ describe("claude stateless /rate hook", () => {
     }
   });
 
-  it("enforces HTTPS *.fireworks.ai egress, rejects redirects, and honors NEXUS_TEST offline guard", async () => {
+  it("enforces HTTPS api.fireworks.ai (and regional subdomain) egress, rejects redirects, and honors NEXUS_TEST offline guard", async () => {
     assert.equal(normalizeSignalsGatewayUrl("https://api.fireworks.ai/"), "https://api.fireworks.ai");
     assert.equal(normalizeSignalsGatewayUrl("https://us.api.fireworks.ai"), "https://us.api.fireworks.ai");
+    assert.equal(normalizeSignalsGatewayUrl("https://docs.fireworks.ai"), "");
+    assert.equal(normalizeSignalsGatewayUrl("https://fireworks.ai"), "");
     assert.equal(normalizeSignalsGatewayUrl("http://api.fireworks.ai"), "");
     assert.equal(normalizeSignalsGatewayUrl("https://evil.example.com"), "");
     assert.equal(normalizeSignalsGatewayUrl("http://127.0.0.1:8080"), "");
@@ -796,6 +799,70 @@ globalThis.fetch = (url, init) => {
       );
       assert.equal(res.decision, "block");
       assert.equal(res.reason, "Could not record rating: no Fireworks API key found — run `nexus login`.");
+      assert.deepEqual(await snapshotDirTree(home), before);
+    });
+
+    // 3b2. Reasonless plaintext cache with missing .api-key falls through read-only to secure storage without deleting key-storage.json.
+    await withTempHome("rate-plaintext-reasonless-ro-", async (home) => {
+      const nexusDir = path.join(home, ".nexus");
+      const builtinStoreUrl = new URL("../../../lib/keys/builtin-file-secret-store.mjs", import.meta.url).href;
+      await mkdir(nexusDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        await chmod(nexusDir, 0o700);
+      }
+      await writeFile(path.join(nexusDir, "config.json"), JSON.stringify({ apiKey: "{keychain:fireworks-api-key}" }), { mode: 0o600 });
+      await writeFile(path.join(nexusDir, "key-storage.json"), JSON.stringify({ storage: "plaintext" }), { mode: 0o600 });
+
+      const childEnv = {
+        ...process.env,
+        ...isolatedProfileEnv(home),
+        HOME: home,
+        USERPROFILE: home,
+        NEXUS_TEST: "1",
+        NEXUS_KEY_STORAGE: "file",
+        KEYRING_FILE_MASTER_KEY: "e".repeat(64),
+      };
+      delete childEnv.NEXUS_SECRET_STORE;
+      delete childEnv.FIREWORKS_API_KEY;
+      execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const { builtinSetPassword } = await import(${JSON.stringify(builtinStoreUrl)});
+           await builtinSetPassword("FireworksAI", "fireworks-api-key", ${JSON.stringify(TEST_KEY)});`,
+        ],
+        { env: childEnv, encoding: "utf8" },
+      );
+
+      const before = await snapshotDirTree(home);
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const { executeClaudeRateHook } = await import(${JSON.stringify(CLAUDE_RATE_HOOK_URL)});
+           let sentKey = "";
+           const res = await executeClaudeRateHook(
+             { session_id: "sess-pt-reasonless", prompt: "/rate good" },
+             {
+               home: ${JSON.stringify(home)},
+               verifyKey: async () => ({ ok: true, accountId: ${JSON.stringify(ACCOUNT_ID)}, status: 200 }),
+               fetchFn: async (_u, init) => {
+                 sentKey = init.headers["X-Api-Key"];
+                 return { ok: true, status: 200, text: async () => "{}" };
+               },
+               env: { NEXUS_GATEWAY_URL: "http://127.0.0.1:9999", NEXUS_KEY_STORAGE: "file" },
+             },
+           );
+           process.stdout.write(JSON.stringify({ res, sentKey }));`,
+        ],
+        { env: childEnv, encoding: "utf8" },
+      );
+      const parsed = JSON.parse(out);
+      assert.equal(parsed.res.decision, "block");
+      assert.match(parsed.res.reason, /Rating recorded/);
+      assert.equal(parsed.sentKey, TEST_KEY);
       assert.deepEqual(await snapshotDirTree(home), before);
     });
 
@@ -1145,6 +1212,87 @@ globalThis.fetch = (url, init) => {
         encoding: "utf8",
       });
       assert.equal(normalStillPasses, "");
+    });
+  });
+
+  it("reports a dedicated macOS Keychain unread message when getSecretReadOnly returns MAC_SECRET_UNREAD", async () => {
+    await withTempHomeEnv("claude-rate-mac-unread", async (home) => {
+      const nexusDir = path.join(home, ".nexus");
+      const settingsPath = userSettingsPath(home);
+      await mkdir(nexusDir, { recursive: true });
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, "{}\n");
+      await writeFile(
+        path.join(nexusDir, "config.json"),
+        `${JSON.stringify({ apiKey: "{keychain:fireworks-api-key}" }, null, 2)}\n`,
+      );
+
+      const loaderCode = `
+        export async function resolve(specifier, context, nextResolve) {
+          if (specifier.endsWith("/macos-security.mjs")) {
+            return { url: "nexus-test://mock-macos-security", shortCircuit: true };
+          }
+          if (specifier === "cross-keychain") {
+            return { url: "nexus-test://mock-cross-keychain", shortCircuit: true };
+          }
+          return nextResolve(specifier, context);
+        }
+        export async function load(url, context, nextLoad) {
+          if (url === "nexus-test://mock-macos-security") {
+            return {
+              format: "module",
+              source: [
+                'export const MAC_SECRET_UNREAD = Symbol("macOS secret not read");',
+                "export class MacKeychainAccessError extends Error {}",
+                "export async function readMacSecret() { return MAC_SECRET_UNREAD; }",
+                "export async function writeMacSecret() {}",
+                "export async function deleteMacSecret() {}",
+              ].join("\\n"),
+              shortCircuit: true,
+            };
+          }
+          if (url === "nexus-test://mock-cross-keychain") {
+            return {
+              format: "module",
+              source: 'export async function listBackends() { return [{ id: "native-macos", priority: 100 }]; }',
+              shortCircuit: true,
+            };
+          }
+          return nextLoad(url, context);
+        }
+      `;
+      const script = `
+        import { register } from "node:module";
+        register("data:text/javascript," + encodeURIComponent(${JSON.stringify(loaderCode)}));
+        const { executeClaudeRateHook } = await import(${JSON.stringify(CLAUDE_RATE_HOOK_URL)});
+        const res = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "claude-unread-1" },
+          { home: ${JSON.stringify(home)}, settingsPath: ${JSON.stringify(settingsPath)} },
+        );
+        process.stdout.write(JSON.stringify(res));
+      `;
+      const childEnv = {
+        ...process.env,
+        ...isolatedProfileEnv(home),
+        NEXUS_TEST: "1",
+        NEXUS_KEY_STORAGE: "keychain",
+      };
+      delete childEnv.NEXUS_SECRET_STORE;
+      delete childEnv.NEXUS_GATEWAY_URL;
+      delete childEnv.FIREWORKS_API_KEY;
+      delete childEnv.SSH_CONNECTION;
+      delete childEnv.SSH_TTY;
+      delete childEnv.WSL_DISTRO_NAME;
+      delete childEnv.WSL_INTEROP;
+      const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+        env: childEnv,
+        encoding: "utf8",
+      });
+      const parsed = JSON.parse(out);
+      assert.deepEqual(parsed, {
+        decision: "block",
+        reason: "Could not read your Fireworks key from the macOS Keychain — run `nexus login` to re-save it.",
+      });
     });
   });
 });

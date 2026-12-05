@@ -178,7 +178,230 @@ function branchMessages(ctx) {
     .map((entry) => entry.message);
 }
 
+const RATE_GRADE_OPTIONS = [
+  { value: "good", label: "good", description: "Positive session rating" },
+  { value: "bad", label: "bad", description: "Negative session rating" },
+];
+
+export function rateArgumentCompletions(prefix) {
+  const trimmed = String(prefix ?? "").trimStart();
+  if (trimmed.includes(" ")) return null;
+  const lower = trimmed.toLowerCase();
+  const matches = RATE_GRADE_OPTIONS.filter((opt) => opt.value.startsWith(lower));
+  return matches.length > 0 ? matches : null;
+}
+
+const RATE_COMMAND_NAME = "rate";
+const RATE_COMMAND_DESCRIPTION = "Rate this Pi session (good [reason] or bad [reason], $0 tokens)";
+const RATE_KEY_LOOKUP_TIMEOUT_MS = 1_000;
+
+function normalizeFilePath(filePath, { caseInsensitive = false } = {}) {
+  if (typeof filePath !== "string" || !filePath) return "";
+  let normalized = filePath.replaceAll("\\", "/");
+  if (/^\/[A-Za-z]:\//.test(normalized)) normalized = normalized.slice(1);
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+function currentModuleFilePath() {
+  try {
+    const url = new URL(import.meta.url);
+    if (url.protocol === "file:") {
+      return normalizeFilePath(decodeURIComponent(url.pathname));
+    }
+  } catch {
+    // Ignore non-file URLs.
+  }
+  return "";
+}
+
+function sameNormalizedPath(a, b, { caseInsensitive = false } = {}) {
+  if (!a || !b) return false;
+  const left = caseInsensitive ? a.toLowerCase() : a;
+  const right = caseInsensitive ? b.toLowerCase() : b;
+  if (left === right) return true;
+  const stripPrivate = (p) => (p.startsWith("/private/") ? p.slice("/private".length) : p);
+  return stripPrivate(left) === stripPrivate(right);
+}
+
+/**
+ * Resolve the effective slash command name Pi assigned to Nexus's `/rate`
+ * command. When another extension also registers `rate`, Pi's ExtensionRunner
+ * suffixes colliding commands as `rate:1`, `rate:2`, etc., and exposes them
+ * through `pi.getCommands()` on `cmd.name` (matched using `cmd.source`,
+ * `cmd.description`, and `cmd.sourceInfo?.path`).
+ */
+export function resolvePiRateCommandName(pi) {
+  try {
+    if (typeof pi?.getCommands !== "function") return `/${RATE_COMMAND_NAME}`;
+    const commands = pi.getCommands();
+    if (!Array.isArray(commands)) return `/${RATE_COMMAND_NAME}`;
+    const rateCommands = commands.filter((cmd) => (
+      cmd?.source === "extension"
+      && typeof cmd?.name === "string"
+      && (cmd.name === RATE_COMMAND_NAME || cmd.name.startsWith(`${RATE_COMMAND_NAME}:`))
+    ));
+    if (rateCommands.length === 0) return `/${RATE_COMMAND_NAME}`;
+    const selfPath = currentModuleFilePath();
+    const allowCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
+    const matchesDescription = (cmd) => cmd?.description === RATE_COMMAND_DESCRIPTION;
+    const matchesExactPath = (cmd) => selfPath && sameNormalizedPath(normalizeFilePath(cmd?.sourceInfo?.path), selfPath);
+    const matchesFoldedPath = (cmd) => (
+      allowCaseInsensitive
+      && selfPath
+      && sameNormalizedPath(normalizeFilePath(cmd?.sourceInfo?.path), selfPath, { caseInsensitive: true })
+    );
+    const matched = rateCommands.find((cmd) => matchesExactPath(cmd) && matchesDescription(cmd))
+      ?? rateCommands.find(matchesExactPath)
+      ?? rateCommands.find((cmd) => matchesFoldedPath(cmd) && matchesDescription(cmd))
+      ?? rateCommands.find(matchesDescription)
+      ?? rateCommands.find(matchesFoldedPath)
+      ?? rateCommands.find((cmd) => normalizeFilePath(cmd?.sourceInfo?.path).endsWith("/fireworks-nexus/index.js"))
+      ?? (allowCaseInsensitive
+        ? rateCommands.find((cmd) => normalizeFilePath(cmd?.sourceInfo?.path, { caseInsensitive: true }).endsWith("/fireworks-nexus/index.js"))
+        : null)
+      ?? (rateCommands.length === 1 ? rateCommands[0] : null);
+    return matched ? `/${matched.name}` : `/${RATE_COMMAND_NAME}`;
+  } catch {
+    return `/${RATE_COMMAND_NAME}`;
+  }
+}
+
+function formatRateCommandName(commandName) {
+  const raw = typeof commandName === "string" ? commandName.trim() : "";
+  if (!raw) return `/${RATE_COMMAND_NAME}`;
+  return raw.startsWith("/") ? raw : `/${raw}`;
+}
+
+function safeNotify(ctx, message, level) {
+  try {
+    ctx?.ui?.notify?.(message, level);
+  } catch {
+    // Never let a UI notification error mask a rating outcome or escape into Pi.
+  }
+}
+
+/**
+ * Resolve Pi's Fireworks provider key with an async timeout bound.
+ *
+ * Boundary note: `ctx.modelRegistry.getApiKeyForProvider` (backed by Pi's
+ * `runtime.getAuth`) is Pi's sole extension API for provider credentials.
+ * For uncached `!cmd` auth entries, Pi's `resolveConfigValue` runs `spawnSync`
+ * (bounded by Pi's own 10s subprocess timeout and cached for process lifetime),
+ * which blocks the event loop until it returns; `handlePiRateCommand` still
+ * checks the remaining wall-clock deadline before any network call.
+ */
+async function resolvePiProviderKeyBounded(ctx, timeoutMs) {
+  const getter = ctx?.modelRegistry?.getApiKeyForProvider;
+  if (typeof getter !== "function") {
+    return { ok: true, apiKey: "" };
+  }
+  let timer;
+  try {
+    const lookup = Promise.resolve().then(() => getter.call(ctx.modelRegistry, PROVIDER));
+    const raced = await Promise.race([
+      lookup.then(
+        (value) => ({ timedOut: false, apiKey: fireworksKey(value) }),
+        () => ({ timedOut: false, apiKey: "" }),
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true, apiKey: "" }), Math.max(1, timeoutMs));
+      }),
+    ]);
+    return raced.timedOut
+      ? { ok: false, timedOut: true, apiKey: "" }
+      : { ok: true, apiKey: raced.apiKey };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Stateless `/rate good|bad [reason]` handler for Pi. Never writes to disk and
+ * never throws.
+ *
+ * Submits Pi's `sessionManager.getSessionId()` consistently with Claude Code
+ * and Codex (Pi's extension API does not expose outbound inference headers or
+ * cache-retention configuration).
+ */
+export async function handlePiRateCommand(
+  args,
+  ctx,
+  {
+    fetchFn = globalThis.fetch,
+    env = process.env,
+    cache = null,
+    timeoutMs,
+    commandName = `/${RATE_COMMAND_NAME}`,
+    loadRateCore = () => import("./rate-core.mjs"),
+  } = {},
+) {
+  const cmd = formatRateCommandName(commandName);
+  let result;
+  try {
+    if (env?.NEXUS_RATINGS === "0") {
+      result = { ok: false, message: "Session ratings are disabled (NEXUS_RATINGS=0)." };
+    } else {
+      const {
+        DEFAULT_RATE_TIMEOUT_MS = 2_500,
+        SESSION_ID_RE,
+        USAGE_MESSAGE,
+        formatUsageMessage,
+        parseRateArgs,
+        rateSession,
+      } = await loadRateCore();
+      const parsed = parseRateArgs(String(args ?? ""));
+      if (!parsed.ok) {
+        const usage = typeof formatUsageMessage === "function"
+          ? formatUsageMessage(cmd)
+          : (cmd === `/${RATE_COMMAND_NAME}`
+            ? USAGE_MESSAGE
+            : `Usage: ${cmd} good [reason] or ${cmd} bad [reason] (handled locally, $0 tokens).`);
+        result = { ok: false, message: usage };
+      } else {
+        const sessionId = String(ctx?.sessionManager?.getSessionId?.() ?? "").trim();
+        if (!SESSION_ID_RE.test(sessionId)) {
+          result = { ok: false, message: "Could not record rating: missing session id." };
+        } else if (env?.NEXUS_TEST === "1" && fetchFn === globalThis.fetch) {
+          result = { ok: false, message: `Could not verify your Fireworks account right now — please try ${cmd} again.` };
+        } else {
+          const totalBudget = Math.max(1, timeoutMs ?? DEFAULT_RATE_TIMEOUT_MS);
+          const deadline = Date.now() + totalBudget;
+          const keyResult = await resolvePiProviderKeyBounded(
+            ctx,
+            Math.min(RATE_KEY_LOOKUP_TIMEOUT_MS, totalBudget),
+          );
+          if (!keyResult.ok) {
+            result = { ok: false, message: `Could not send rating right now — please try ${cmd} again.` };
+          } else {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              result = { ok: false, message: `Could not send rating right now — please try ${cmd} again.` };
+            } else {
+              result = await rateSession({
+                grade: parsed.grade,
+                reason: parsed.reason,
+                sessionId,
+                apiKey: keyResult.apiKey,
+                timeoutMs: remaining,
+                fetchFn,
+                env,
+                cache,
+                commandName: cmd,
+              });
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    result = { ok: false, message: `Could not send rating right now — please try ${cmd} again.` };
+  }
+  safeNotify(ctx, result.message, result.ok ? "info" : "warning");
+  return result;
+}
+
 export default function fireworksNexus(pi) {
+  const rateAccountCache = {};
   let shown;
   const show = (ctx, text) => {
     if (text === shown || typeof ctx?.ui?.setStatus !== "function") return;
@@ -274,5 +497,26 @@ export default function fireworksNexus(pi) {
     }));
   } catch {
     // An older Pi without one of these events: no footer line.
+  }
+
+  if (typeof pi?.registerCommand === "function") {
+    try {
+      pi.registerCommand(RATE_COMMAND_NAME, {
+        description: RATE_COMMAND_DESCRIPTION,
+        getArgumentCompletions: rateArgumentCompletions,
+        handler: (args, ctx) => handlePiRateCommand(args, ctx, {
+          cache: rateAccountCache,
+          commandName: resolvePiRateCommandName(pi),
+        }),
+      });
+    } catch (error) {
+      if (process.env.NEXUS_DEBUG === "1") {
+        try {
+          process.stderr.write(`[nexus] could not register Pi /rate command: ${error?.message ?? error}\n`);
+        } catch {
+          // Never break Pi initialization.
+        }
+      }
+    }
   }
 }

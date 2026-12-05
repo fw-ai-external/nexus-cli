@@ -10,7 +10,7 @@ import {
   findFireconnectProvider,
   upsertFireconnectProvider,
 } from "../../lib/harnesses/copilot-app/sqlite.mjs";
-import { RENAME_KEY_MESSAGE, renameHeadline } from "../../lib/system/data-dir.mjs";
+import { RENAME_KEY_MESSAGE, renameHeadline, renameMigrationIncomplete } from "../../lib/system/data-dir.mjs";
 
 const RENAME_HEADLINE = renameHeadline();
 import { runRenameMigration } from "../../lib/system/rename-migration.mjs";
@@ -339,6 +339,60 @@ describe("runRenameMigration", () => {
       const result = await runFireconnect(["finalize-install"], { HOME: home });
 
       assert.ok(!(result.stdout + result.stderr).includes("FireConnect"), result.stdout + result.stderr);
+    });
+  });
+
+  it("keeps the rename incomplete and emits the recovery note when Codex /rate hook migration fails", async () => {
+    await withTempHome("rename-migration-codex-hook-fail-", async (home) => {
+      await mkdir(path.join(home, ".fireconnect"), { recursive: true });
+      await writeFile(path.join(home, ".fireconnect/config.json"), "{}\n");
+      await mkdir(path.join(home, ".codex"), { recursive: true });
+      const hooksPath = path.join(home, ".codex/hooks.json");
+      await writeFile(hooksPath, JSON.stringify({
+        pad: "x".repeat(600 * 1024),
+        hooks: {
+          UserPromptSubmit: [
+            { hooks: [{ type: "command", command: "node /old/.fireconnect/bin/codex-rate-hook.mjs", timeout: 5 }] },
+          ],
+        },
+      }));
+
+      const notes = await runRenameMigration(home);
+      assert.ok(notes.includes("Couldn't update Codex's /rate hook path — re-run nexus codex on."), JSON.stringify(notes));
+      assert.equal(renameMigrationIncomplete(home), true, "rename stays incomplete until Codex hook step succeeds");
+
+      // Shrink hooks.json and rerun: migration now completes and writes completion marker.
+      await writeFile(hooksPath, JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            { hooks: [{ type: "command", command: "node /old/.fireconnect/bin/codex-rate-hook.mjs", timeout: 5 }] },
+          ],
+        },
+      }));
+      const retryNotes = await runRenameMigration(home);
+      assert.ok(retryNotes.includes("Pointed Codex's /rate hook at ~/.nexus."), JSON.stringify(retryNotes));
+      assert.equal(renameMigrationIncomplete(home), false);
+    });
+  });
+
+  it("does not report Codex's /rate hook as repointed when an external rate hook caused Nexus's hook to be stripped", async () => {
+    await withTempHome("rename-migration-codex-hook-external-", async (home) => {
+      await mkdir(path.join(home, ".codex"), { recursive: true });
+      const hooksPath = path.join(home, ".codex/hooks.json");
+      await writeFile(hooksPath, JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            { hooks: [{ type: "command", command: "node /old/.fireconnect/bin/codex-rate-hook.mjs", timeout: 5 }] },
+            { hooks: [{ type: "command", command: "node /usr/local/bin/codex-rate-hook.mjs --team example", timeout: 5 }] },
+          ],
+        },
+      }));
+
+      const notes = await runRenameMigration(home);
+      assert.equal(notes.includes("Pointed Codex's /rate hook at ~/.nexus."), false);
+      const after = JSON.parse(await readFile(hooksPath, "utf8"));
+      assert.equal(after.hooks.UserPromptSubmit.length, 1);
+      assert.equal(after.hooks.UserPromptSubmit[0].hooks[0].command, "node /usr/local/bin/codex-rate-hook.mjs --team example");
     });
   });
 });

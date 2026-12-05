@@ -1,6 +1,13 @@
 {
   "releases": [
     {
+      "version": "0.12.6",
+      "highlights": [
+        "Code cleanup and small reliability fixes."
+      ],
+      "improvements": []
+    },
+    {
       "version": "0.12.5",
       "highlights": [
         "VS Code Copilot: Fireworks models get their earlier reasoning back on every turn, which stops reasoning models from looping or repeating tool calls. Nexus updates your VS Code setup when it updates. If VS Code was open, quit it and run the command the update showed (`nexus vscode`, with `--vscode-path` for a profile elsewhere).",

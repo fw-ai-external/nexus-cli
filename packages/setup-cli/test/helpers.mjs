@@ -287,7 +287,11 @@ export async function withTempHome(prefix, fn) {
 export async function withTempHomeEnv(prefix, fn) {
   return withTempHome(prefix, async (home) => {
     const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
     process.env.HOME = home;
+    if (process.platform === "win32") {
+      process.env.USERPROFILE = home;
+    }
     try {
       return await fn(home);
     } finally {
@@ -295,6 +299,13 @@ export async function withTempHomeEnv(prefix, fn) {
         delete process.env.HOME;
       } else {
         process.env.HOME = prevHome;
+      }
+      if (process.platform === "win32") {
+        if (prevUserProfile === undefined) {
+          delete process.env.USERPROFILE;
+        } else {
+          process.env.USERPROFILE = prevUserProfile;
+        }
       }
     }
   });

@@ -3,6 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { stableNodeExec } from "../system/node-exec.mjs";
+import { nodeFinderArgv } from "../system/node-finder.mjs";
 
 /**
  * Absolute path to the Nexus CLI entrypoint for apiKeyHelper / shell hooks.
@@ -38,6 +39,28 @@ export function keyExportCommand(home = process.env.HOME ?? "") {
     return `${shellQuote(stableNodeExec(process.execPath))} ${shellQuote(cliPath)}${homeFlag} key export --stored-only`;
   }
   return `${shellQuote(cliPath)}${homeFlag} key export --stored-only`;
+}
+
+/**
+ * `key export --stored-only` as an argv for callers that run it without a
+ * shell (Codex's `gateway_oauth.credential_export`): no quoting, so it works
+ * the same on Windows. It runs `bin/nexus-key-export.mjs`, which loads only
+ * the key store: a harness waits on it before its first request, and the full
+ * CLI takes seconds to load where every file Node opens is scanned. It runs
+ * on the absolute Node that runs Nexus now (Codex runs it with its own PATH),
+ * through `/bin/sh` and the node-finder script so removing that Node version
+ * (nvm, fnm, Volta…) falls back to another instead of breaking every session.
+ * On Windows `command` is that Node itself. An upgrade that moves either path
+ * re-points it.
+ * @param {string} [home]
+ * @param {{ execPath?: string, platform?: NodeJS.Platform }} [options]
+ * @returns {{ command: string, args: string[] }}
+ */
+export function keyExportArgv(home = process.env.HOME ?? "", { execPath = process.execPath, platform = process.platform } = {}) {
+  const script = fileURLToPath(new URL("../../bin/nexus-key-export.mjs", import.meta.url));
+  // Absolute: Codex runs it from whatever folder it was started in.
+  const tail = [...(home ? ["--home", path.resolve(home)] : []), "key", "export", "--stored-only"];
+  return nodeFinderArgv(stableNodeExec(execPath), [script, ...tail], { platform });
 }
 
 /** @param {string} p */

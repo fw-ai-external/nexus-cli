@@ -114,11 +114,36 @@ describe("release notes", () => {
     assert.doesNotMatch(formatted, /\u2014/);
   });
 
+  it("lists the current package version first", async () => {
+    const { version } = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+    const releases = await readReleaseNotes();
+    assert.equal(releases[0].version, version);
+  });
+
+  it("formats the v0.12.6 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.6");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.6/);
+    assert.deepEqual(release, {
+      version: "0.12.6",
+      highlights: [
+        "Code cleanup and small reliability fixes.",
+      ],
+      improvements: [],
+    });
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.5", "0.12.6").map((entry) => entry.version), ["0.12.6"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.5 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.5");
     assert.ok(release);
-    assert.equal(releases[0].version, "0.12.5");
 
     const formatted = formatReleaseNotes(release);
     assert.match(formatted, /What's new in Nexus CLI v0\.12\.5/);

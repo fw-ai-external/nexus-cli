@@ -165,16 +165,115 @@ function Badge(props: { modules: Modules; boost: any; now: number }) {
   )
 }
 
+function debugPlugin(message: string, error: unknown, env?: Record<string, string | undefined>) {
+  const proc = (globalThis as any).process
+  if ((env?.NEXUS_DEBUG ?? proc?.env?.NEXUS_DEBUG) === "1") {
+    proc?.stderr?.write?.(`[nexus] ${message}: ${(error as any)?.message ?? error}\n`)
+  }
+}
+
 function setupUltrafast(context: any): () => void {
   const env: Record<string, string | undefined> = (globalThis as any).process?.env ?? {}
   const [modules, setModules] = createSignal<Modules | null>(null)
   const [playing, setPlaying] = createSignal<Playing | null>(null)
   const [boost, setBoost] = createSignal<any>(null)
+  const [rateNotice, setRateNotice] = createSignal<string | null>(null)
   const [now, setNow] = createSignal(Date.now())
   let frameTimer: ReturnType<typeof setInterval> | null = null
   let stopTimer: ReturnType<typeof setTimeout> | null = null
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null
   let poll: ReturnType<typeof setInterval> | null = null
   let disposed = false
+  const rateAccountCache: Record<string, any> = {}
+
+  const showRateFeedback = (message: string, variant: "success" | "warning" | "info") => {
+    if (disposed) return
+    try {
+      if (typeof context?.ui?.toast?.show === "function") {
+        context.ui.toast.show({ message, variant })
+        return
+      }
+    } catch {}
+    setRateNotice(message)
+    if (noticeTimer) clearTimeout(noticeTimer)
+    noticeTimer = setTimeout(() => {
+      if (!disposed) setRateNotice(null)
+    }, 5_000)
+  }
+
+  const runRate = (opts: { grade?: string; reason?: string; args?: string }) => {
+    if (env?.NEXUS_RATINGS === "0") {
+      showRateFeedback("Session ratings are disabled (NEXUS_RATINGS=0).", "warning")
+      return
+    }
+    const routeSessionId = (() => {
+      try {
+        const route = context?.ui?.router?.current?.()
+        return route?.type === "session" && route.sessionID ? String(route.sessionID) : ""
+      } catch {
+        return ""
+      }
+    })()
+    if (!routeSessionId) {
+      showRateFeedback("Open a session first, then run /rate-good [reason] or /rate-bad [reason].", "warning")
+      return
+    }
+    const messages = (() => {
+      try {
+        return context?.data?.session?.message?.list?.(routeSessionId)
+      } catch {
+        return null
+      }
+    })()
+    const revertMessageId = (() => {
+      try {
+        const revertId = context?.data?.session?.get?.(routeSessionId)?.revert?.messageID
+        return typeof revertId === "string" ? revertId : ""
+      } catch {
+        return ""
+      }
+    })()
+    const currentProviderId = (() => {
+      try {
+        const current = context?.ui?.model?.current?.()
+        return typeof current?.providerID === "string" ? current.providerID : ""
+      } catch {
+        return ""
+      }
+    })()
+    const pluginDir = fileURLToPath(new URL(".", import.meta.url))
+    import("./rate.mjs")
+      .then(
+        (rateModule) => {
+          const { activeSessionProviderId, runtimeProviderBaseURLs, submitOpencodeRating } = rateModule ?? {}
+          if (typeof submitOpencodeRating !== "function") {
+            debugPlugin("could not load OpenCode rating module", "missing submitOpencodeRating export", env)
+            showRateFeedback("Could not load the rating module — re-run `nexus opencode on`.", "warning")
+            return
+          }
+          Promise.resolve()
+            .then(() => {
+              const providerId = activeSessionProviderId({ messages, revertMessageId, currentProviderId })
+              return submitOpencodeRating({
+                ...opts,
+                sessionId: routeSessionId,
+                providerId,
+                runtimeBaseURLs: runtimeProviderBaseURLs(context, providerId),
+                pluginDir,
+                env,
+                fetchFn: globalThis.fetch,
+                cache: rateAccountCache,
+              })
+            })
+            .then((res) => showRateFeedback(res.message, res.ok ? "success" : "warning"))
+            .catch(() => showRateFeedback("Could not send rating right now — please try /rate-good [reason] or /rate-bad [reason] again.", "warning"))
+        },
+        (error) => {
+          debugPlugin("could not load OpenCode rating module", error, env)
+          showRateFeedback("Could not load the rating module — re-run `nexus opencode on`.", "warning")
+        },
+      )
+  }
 
   // ultrafast.mjs's createVisitTracker, once the modules load: which
   // activation each session played, in memory only.
@@ -294,9 +393,9 @@ function setupUltrafast(context: any): () => void {
     })
     .catch(() => {})
 
-  // `/ultrafast-demo` previews the banner, like the Claude Code mod's. The
-  // layer is made inside a rendered component, as OpenCode's own plugins do:
-  // the keymap ties it to that component's lifetime.
+  // `/ultrafast-demo` and stateless `/rate` commands. Each layer is made inside a
+  // rendered component, as OpenCode's own plugins do: the keymap ties it to
+  // that component's lifetime.
   function DemoCommand() {
     try {
       context?.keymap?.layer?.(() => ({
@@ -320,11 +419,63 @@ function setupUltrafast(context: any): () => void {
     return null
   }
 
+  function RateCommands() {
+    const palette = env?.NEXUS_RATINGS === "0" ? undefined : true
+    try {
+      context?.keymap?.layer?.(() => ({
+        mode: "global",
+        commands: [
+          {
+            id: "fireworks.nexus.rate",
+            title: "Rate session (good or bad)",
+            description: "Rate the current session ($0 tokens); use /rate-good [reason] or /rate-bad [reason]",
+            group: "Fireworks Nexus",
+            slash: { name: "rate", arguments: true },
+            palette,
+            run: (args?: unknown) => {
+              if (env?.NEXUS_RATINGS === "0") {
+                showRateFeedback("Session ratings are disabled (NEXUS_RATINGS=0).", "warning")
+                return
+              }
+              if (typeof args === "string" && args.trim()) {
+                runRate({ args })
+                return
+              }
+              showRateFeedback("Use /rate-good [reason] or /rate-bad [reason] to rate this session ($0 tokens).", "info")
+            },
+          },
+          {
+            id: "fireworks.nexus.rate-good",
+            title: "Rate session: good",
+            description: "Record a positive rating for the current session (optional reason, $0 tokens)",
+            group: "Fireworks Nexus",
+            slash: { name: "rate-good", arguments: true },
+            palette,
+            run: (args?: unknown) => runRate({ grade: "good", reason: typeof args === "string" ? args : "" }),
+          },
+          {
+            id: "fireworks.nexus.rate-bad",
+            title: "Rate session: bad",
+            description: "Record a negative rating for the current session (optional reason, $0 tokens)",
+            group: "Fireworks Nexus",
+            slash: { name: "rate-bad", arguments: true },
+            palette,
+            run: (args?: unknown) => runRate({ grade: "bad", reason: typeof args === "string" ? args : "" }),
+          },
+        ],
+      }))
+    } catch (error) {
+      debugPlugin("could not register OpenCode rating commands", error, env)
+    }
+    return null
+  }
+
   try {
     context?.ui?.slot?.({
       append: "app",
       render: () => (
         <ErrorBoundary fallback={() => null}>
+          <RateCommands />
           {/* Only once the banner's modules loaded, so the command never does nothing. */}
           <Show when={modules()}>
             <DemoCommand />
@@ -339,6 +490,7 @@ function setupUltrafast(context: any): () => void {
       append: "prompt.footer.status",
       render: () => (
         <ErrorBoundary fallback={() => null}>
+          <Show when={rateNotice()}>{(msg) => <text flexShrink={0}>{msg()}</text>}</Show>
           <Show when={modules()}>{(loaded) => <Badge modules={loaded()} boost={boost()} now={now()} />}</Show>
         </ErrorBoundary>
       ),
@@ -352,6 +504,7 @@ function setupUltrafast(context: any): () => void {
       disposeView?.()
     } catch {}
     clearInterval(clock)
+    if (noticeTimer) clearTimeout(noticeTimer)
     if (poll) clearInterval(poll)
   }
 }

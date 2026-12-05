@@ -452,6 +452,94 @@ describe("fireconnect login / logout", () => {
     });
   });
 
+  it("logout doesn't count a Codex that reads the stored key as keeping a copy", async () => {
+    await withTempHome("logout-keyless-codex-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeGlobalConfig(home, { harnesses: { opencode: { enabled: true }, codex: { enabled: true, provider: "fireworks" } } });
+      await mkdir(path.join(home, ".codex"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), [
+      'model_provider = "fireworks-ai"',
+      'model = "auto"',
+      "",
+      "[model_providers.fireworks-ai]",
+      'name = "Fireworks"',
+      'base_url = "https://api.fireworks.ai/inference/v1"',
+      'wire_api = "responses"',
+      "requires_openai_auth = true",
+      'gateway_oauth = { credential_export = { command = "/usr/bin/node", args = ["/opt/nexus/bin/nexus-key-export.mjs", "key", "export", "--stored-only"] }, '
+        + 'delivery = { kind = "header", name = "x-fireworks-api-key", scheme = "Bearer" } }',
+      "",
+    ].join("\n"));
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /OpenCode still has a copy of the key in its settings/);
+      assert.doesNotMatch(result.stdout, /Codex/);
+    });
+  });
+
+  it("logout still counts Codex when a --config-path copy holds the key", async () => {
+    await withTempHome("logout-keyless-codex-custom-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      const custom = path.join(home, "work", "config.toml");
+      await writeGlobalConfig(home, { harnesses: { codex: { enabled: true, provider: "fireworks", customPaths: [{ configPath: custom }] } } });
+      await mkdir(path.join(home, ".codex"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), [
+      'model_provider = "fireworks-ai"',
+      'model = "auto"',
+      "",
+      "[model_providers.fireworks-ai]",
+      'name = "Fireworks"',
+      'base_url = "https://api.fireworks.ai/inference/v1"',
+      'wire_api = "responses"',
+      "requires_openai_auth = true",
+      'gateway_oauth = { credential_export = { command = "/usr/bin/node", args = ["/opt/nexus/bin/nexus-key-export.mjs", "key", "export", "--stored-only"] }, '
+        + 'delivery = { kind = "header", name = "x-fireworks-api-key", scheme = "Bearer" } }',
+      "",
+    ].join("\n"));
+      await mkdir(path.dirname(custom), { recursive: true });
+      await writeFile(custom, '[model_providers.fireworks-ai]\nhttp_headers = { "x-fireworks-api-key" = "fw_example_custom_copy" }\n');
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Codex CLI still has a copy of the key in its settings/);
+    });
+  });
+
+  it("logout still counts Codex when a copy only a backup names holds the key", async () => {
+    await withTempHome("logout-keyless-codex-backup-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      const custom = path.join(home, "work", "config.toml");
+      await writeGlobalConfig(home, { harnesses: { codex: { enabled: true, provider: "fireworks" } } });
+      // Connected by an older Nexus: recorded only in its backup, not in customPaths.
+      await mkdir(path.join(home, ".nexus", "codex"), { recursive: true });
+      await writeFile(path.join(home, ".nexus", "codex", "config-backup.0123456789abcdef.json"), JSON.stringify({ configPath: custom, existed: false, raw: "" }));
+      await mkdir(path.join(home, ".codex"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), [
+      'model_provider = "fireworks-ai"',
+      'model = "auto"',
+      "",
+      "[model_providers.fireworks-ai]",
+      'name = "Fireworks"',
+      'base_url = "https://api.fireworks.ai/inference/v1"',
+      'wire_api = "responses"',
+      "requires_openai_auth = true",
+      'gateway_oauth = { credential_export = { command = "/usr/bin/node", args = ["/opt/nexus/bin/nexus-key-export.mjs", "key", "export", "--stored-only"] }, '
+        + 'delivery = { kind = "header", name = "x-fireworks-api-key", scheme = "Bearer" } }',
+      "",
+    ].join("\n"));
+      await mkdir(path.dirname(custom), { recursive: true });
+      await writeFile(custom, '[model_providers.fireworks-ai]\nhttp_headers = { "x-fireworks-api-key" = "fw_example_custom_copy" }\n');
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Codex CLI still has a copy of the key in its settings/);
+    });
+  });
+
   it("logout clears provider keys even without a stored Fireworks key", async () => {
     await withTempHome("logout-provider-only-", async (home) => {
       await writeGlobalConfig(home, {

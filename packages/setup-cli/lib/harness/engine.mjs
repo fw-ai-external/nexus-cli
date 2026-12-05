@@ -95,6 +95,8 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
  * @property {(ctx: import("./types.mjs").HarnessContext) => Promise<void>} [usage]
  * @property {(ctx: import("./types.mjs").HarnessContext) => Promise<string | object | null>} [keyInUse]
  *   See HarnessAdapter.keyInUse.
+ * @property {(ctx: import("./types.mjs").HarnessContext) => Promise<string>} [keyFetchProblem]
+ *   See HarnessAdapter.keyFetchProblem.
  * @property {(ctx: import("./types.mjs").HarnessContext) => Promise<boolean>} [ownsRouting]
  *   See HarnessAdapter.ownsRouting.
  */
@@ -573,6 +575,7 @@ export function defineHarnessProfile(profile) {
     ...(profile.providerStatus ? { providerStatus: profile.providerStatus } : {}),
     ...(profile.ownsRouting ? { ownsRouting: profile.ownsRouting } : {}),
     ...(profile.keyInUse ? { keyInUse: profile.keyInUse } : {}),
+    ...(profile.keyFetchProblem ? { keyFetchProblem: profile.keyFetchProblem } : {}),
     ...(profile.configuredModels ? { configuredModels: profile.configuredModels } : {}),
     ...(profile.servedOutsideCatalog ? { servedOutsideCatalog: profile.servedOutsideCatalog } : {}),
     ...(profile.usage ? { usage: profile.usage } : {}),

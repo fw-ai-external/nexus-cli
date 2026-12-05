@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
@@ -5,6 +6,31 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { ensurePrivateParent } from "../io/private-files.mjs";
+
+const READ_ONLY_KEY_FILE_MAX_BYTES = 1024;
+const READ_ONLY_STORE_MAX_BYTES = 512 * 1024;
+
+async function readBoundedBufferFromHandle(handle, maxBytes) {
+  const info = await handle.stat();
+  if (info.size > maxBytes) {
+    throw new Error("File key store entry is too large");
+  }
+  const chunks = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+  while (total <= maxBytes) {
+    const toRead = Math.min(chunkSize, maxBytes + 1 - total);
+    const chunk = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(chunk, 0, toRead, total);
+    if (bytesRead === 0) break;
+    chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
+    total += bytesRead;
+  }
+  if (total > maxBytes) {
+    throw new Error("File key store entry is too large");
+  }
+  return Buffer.concat(chunks, total);
+}
 
 /**
  * Minimal encrypted-file secret store compatible with cross-keychain's `file`
@@ -142,7 +168,7 @@ function environmentKey() {
   return Buffer.from(value, "hex");
 }
 
-async function openPrivate(file, flags, directory = false) {
+async function openPrivate(file, flags, directory = false, { readOnly = false } = {}) {
   let handle;
   try {
     const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -152,7 +178,13 @@ async function openPrivate(file, flags, directory = false) {
       if (info.uid !== process.getuid() || !(directory ? info.isDirectory() : info.isFile())) {
         throw new Error("Unsafe file store entry");
       }
-      await handle.chmod(directory ? 0o700 : 0o600);
+      if (readOnly) {
+        if ((info.mode & 0o077) !== 0) {
+          throw new Error("Unsafe file store entry");
+        }
+      } else {
+        await handle.chmod(directory ? 0o700 : 0o600);
+      }
     }
     return handle;
   } catch (error) {
@@ -162,33 +194,35 @@ async function openPrivate(file, flags, directory = false) {
   }
 }
 
-async function secureDirectory(dir, create = false) {
+async function secureDirectory(dir, create = false, { readOnly = false } = {}) {
   try {
-    ensurePrivateParent(path.join(dir, ".entry"), { create });
+    ensurePrivateParent(path.join(dir, ".entry"), { create: create && !readOnly, chmod: !readOnly });
   } catch (error) {
     if (error.code === "ENOENT") throw error;
     throw new Error("Cannot secure file key store. Check ownership, permissions, and symlinks.");
   }
   if (process.platform === "win32") {
-    if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (create && !readOnly) await mkdir(dir, { recursive: true, mode: 0o700 });
     return;
   }
   let handle;
   try {
-    handle = await openPrivate(dir, constants.O_RDONLY, true);
+    handle = await openPrivate(dir, constants.O_RDONLY, true, { readOnly });
   } catch (error) {
-    if (!create || error.code !== "ENOENT") throw error;
+    if (!create || readOnly || error.code !== "ENOENT") throw error;
     await mkdir(dir, { recursive: true, mode: 0o700 });
     handle = await openPrivate(dir, constants.O_RDONLY, true);
   }
   await handle.close();
 }
 
-async function readPrivate(file) {
-  await secureDirectory(path.dirname(file));
-  const handle = await openPrivate(file, constants.O_RDONLY);
+async function readPrivate(file, { readOnly = false, maxBytes = readOnly ? READ_ONLY_STORE_MAX_BYTES : Infinity } = {}) {
+  await secureDirectory(path.dirname(file), false, { readOnly });
+  const handle = await openPrivate(file, constants.O_RDONLY, false, { readOnly });
   try {
-    return await handle.readFile();
+    return Number.isFinite(maxBytes)
+      ? await readBoundedBufferFromHandle(handle, maxBytes)
+      : await handle.readFile();
   } finally {
     await handle.close();
   }
@@ -205,18 +239,22 @@ async function createPrivate(file, data) {
 }
 
 /**
+ * @param {{ readOnly?: boolean }} [options]
  * @returns {Promise<Buffer>}
  */
-async function getKeyMaterial() {
+async function getKeyMaterial({ readOnly = false } = {}) {
   const envKey = environmentKey();
   if (envKey) return envKey;
 
   const keyFile = keyFilePath();
   let key;
   try {
-    key = await readPrivate(keyFile);
+    key = await readPrivate(keyFile, {
+      readOnly,
+      maxBytes: readOnly ? READ_ONLY_KEY_FILE_MAX_BYTES : Infinity,
+    });
   } catch (error) {
-    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") {
+    if (readOnly || /** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") {
       throw error;
     }
     try {
@@ -249,9 +287,10 @@ async function encryptStore(store) {
 
 /**
  * @param {Buffer} data
+ * @param {{ readOnly?: boolean }} [options]
  * @returns {Promise<Record<string, Record<string, string>>>}
  */
-async function decryptStore(data) {
+async function decryptStore(data, { readOnly = false } = {}) {
   const version = data[0];
   if (version !== 1) {
     throw new Error(`Unsupported store format version: ${version}`);
@@ -259,7 +298,7 @@ async function decryptStore(data) {
   const iv = data.subarray(1, 13);
   const authTag = data.subarray(13, 29);
   const encrypted = data.subarray(29);
-  const key = await getKeyMaterial();
+  const key = await getKeyMaterial({ readOnly });
   const decipher = createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAuthTag(authTag);
   let decrypted;
@@ -293,18 +332,18 @@ async function atomicWrite(file, buf) {
 /**
  * @returns {Promise<Record<string, Record<string, string>>>}
  */
-async function readStore(initialize = false) {
+async function readStore(initialize = false, { readOnly = false } = {}) {
   environmentKey();
   const file = secretsFilePath();
   if (!file) {
     throw new Error("HOME is not set and XDG_DATA_HOME is unset");
   }
   try {
-    const data = await readPrivate(file);
-    return decryptStore(data);
+    const data = await readPrivate(file, { readOnly });
+    return decryptStore(data, { readOnly });
   } catch (error) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") {
-      if (!initialize) return {};
+      if (!initialize || readOnly) return {};
       const encrypted = await encryptStore({});
       try {
         await createPrivate(file, encrypted);
@@ -339,10 +378,11 @@ export function builtinFileStoreAvailable() {
 /**
  * @param {string} service
  * @param {string} account
+ * @param {{ readOnly?: boolean }} [options]
  * @returns {Promise<string | null>}
  */
-export async function builtinGetPassword(service, account) {
-  const store = await readStore();
+export async function builtinGetPassword(service, account, { readOnly = false } = {}) {
+  const store = await readStore(false, { readOnly });
   return store[service]?.[account] ?? null;
 }
 

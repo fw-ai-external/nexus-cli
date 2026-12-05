@@ -56,6 +56,7 @@ export const deleteMacSecret = deletePassword;
 
 export async function macKeychainItemExists(service, account) {
   logCall("itemExists");
+  if (mode === "denied") return null;
   return mode === "working" && Object.hasOwn(readStore(), `${service}/${account}`);
 }
 

@@ -418,6 +418,48 @@ describe("Codex Ultra-fast server", () => {
     }
   });
 
+  it("with the key export, checks use the exported key, reuse it for a minute, then read it again", async () => {
+    const keyless = [
+      `[${CODEX_PROVIDER_TABLE}]`,
+      "requires_openai_auth = true",
+      'gateway_oauth = { credential_export = { command = "/usr/bin/node", args = ["/opt/nexus/bin/nexus-key-export.mjs", "key", "export", "--stored-only"] }, '
+        + 'delivery = { kind = "header", name = "x-fireworks-api-key", scheme = "Bearer" } }',
+      "",
+    ].join("\n");
+    const h = harness({ files: { "/h/.codex/config.toml": keyless }, statusBody: runningStatus(NOW + 4 * HOUR), columns: 80 });
+    const runs = [];
+    let exported = "fw_exported_key";
+    const lines = [];
+    const server = createStatusServer({
+      ...h.deps,
+      log: (line) => lines.push(line),
+      runKeyExport: async (command, args) => {
+        runs.push([command, ...args]);
+        return `${exported}\n`;
+      },
+    });
+    await server.check();
+    assert.deepEqual(runs, [["/usr/bin/node", "/opt/nexus/bin/nexus-key-export.mjs", "key", "export", "--stored-only"]]);
+    assert.ok(h.requests.length > 0 && h.requests.every((r) => r.auth === "Bearer fw_exported_key"));
+    h.tick(30_000);
+    await server.check();
+    assert.equal(runs.length, 1, "reused within a minute");
+    exported = "fw_rotated_key";
+    h.tick(31_000);
+    h.requests.length = 0;
+    await server.check();
+    assert.equal(runs.length, 2, "read again by the next two-minute check, so a re-login shows at once");
+    assert.ok(h.requests.length > 0 && h.requests.every((r) => r.auth === "Bearer fw_rotated_key"), "picks up a rotated key");
+    exported = "";
+    h.tick(2 * 60_000);
+    h.requests.length = 0;
+    await server.check();
+    assert.equal(h.requests.length, 0, "no key, no request");
+    assert.ok(lines.includes("key export returned no key"));
+    assert.ok(!lines.join("").includes("fw_"), "never logs a key");
+    assert.ok(!JSON.stringify(h.written).includes("fw_exported_key"), "the key is never written anywhere");
+  });
+
   it("a check with no answer is logged once, without the key, and the tool says unavailable", async () => {
     const lines = [];
     const h = harness({ files: { "/h/.codex/config.toml": CONFIG }, statusCode: 503 });
@@ -555,5 +597,24 @@ describe("Codex Ultra-fast server after a login", () => {
     h.deps.fetch = async () => ({ status: 503, ok: false, headers: {}, text: "" });
     await h.server.check();
     assert.equal(JSON.parse(h.written["/h/.codex/pets/fireworks-nexus/pet.json"]).animations.level, undefined);
+  });
+});
+
+describe("Codex Ultra-fast key source", () => {
+  it("reads the stored key in process for the export's --home, and never rejects", async () => {
+    const { storedKeyForExport } = await import("../../mods/codex-ultrafast/key-source.mjs");
+    const args = ["/anything/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"];
+    const calls = [];
+    const exportKey = async (home, options) => {
+      calls.push({ home, ...options });
+      return " fw_stored_key\n";
+    };
+    assert.equal(await storedKeyForExport(args, { exportKey }), "fw_stored_key");
+    assert.deepEqual(calls, [{ home: "/home/example", storedOnly: true, fresh: true }], "fresh, so a re-login shows on the next check");
+    assert.equal(await storedKeyForExport(args, { exportKey: async () => { throw new Error("locked"); } }), "");
+    assert.equal(await storedKeyForExport(args, { exportKey: () => new Promise(() => {}), timeoutMs: 20 }), "", "a hung store");
+    assert.equal(await storedKeyForExport(["/x/nexus-key-export.mjs", "key", "export"], { exportKey }), "", "not the export shape");
+    assert.equal(await storedKeyForExport(undefined, { exportKey }), "");
+    assert.equal(calls.length, 1, "nothing else reached the store");
   });
 });
