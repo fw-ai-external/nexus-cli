@@ -10,6 +10,11 @@
  * and nothing but the chosen Node writes to stdout (the caller reads a secret
  * from it).
  *
+ * Claude Code's apiKeyHelper runs in any project folder, whose settings can
+ * set session variables, so it uses NODE_FINDER_STRICT_SCRIPT instead: it
+ * clears NODE_CODE_LOADING_ENV and falls back only to Nodes under the
+ * export's own `--home` and the fixed system places.
+ *
  * Pure leaf: Node built-ins only.
  */
 import { accessSync, constants, readdirSync } from "node:fs";
@@ -53,16 +58,71 @@ export const NODE_FINDER_SCRIPT = [
 ].join("\n");
 
 /**
- * `{ command, args }` that runs `node args…` through the finder; on Windows,
- * where there is no `/bin/sh` and Node installs keep a fixed path, `node`
- * itself.
+ * Environment variables that load code into the Node that reads the key
+ * store: Node's own (`NODE_OPTIONS=--import …`, `--require …`, NODE_PATH),
+ * the dynamic loader's (LD_PRELOAD, DYLD_INSERT_LIBRARIES and their library
+ * paths), and the startup files a shell started from it would read
+ * (BASH_ENV, ENV). Cleared before Node starts. The shell Claude Code itself
+ * starts the command with runs before this; Claude Code keeps a project's
+ * settings from setting the shell and loader ones there.
+ */
+export const NODE_CODE_LOADING_ENV = Object.freeze([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "BASH_ENV",
+  "ENV",
+]);
+
+/**
+ * NODE_FINDER_STRICT_SCRIPT's fallbacks after the recorded Node, in order:
+ * nvm's and fnm's Nodes under
+ * the home the command's own `--home` names (`$h`), then where package
+ * managers put it. Never PATH, HOME or NVM_DIR: those are session variables
+ * a project's settings can set, so they could point at a workspace Node,
+ * which would then read the key store. Nor Volta, mise or asdf shims: each
+ * picks its Node from session variables (VOLTA_HOME, MISE_DATA_DIR, …).
+ * Without an absolute `--home`, only the fixed system places.
+ */
+const HOME_FALLBACKS = [
+  "\"$h/.nvm\"/versions/node/*/bin/node",
+  "\"$h/.local/share/fnm/aliases/default/bin/node\"",
+  "\"$h/Library/Application Support/fnm/aliases/default/bin/node\"",
+];
+const SYSTEM_FALLBACKS = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+
+export const NODE_FINDER_STRICT_SCRIPT = [
+  `${NODE_FINDER_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone.`,
+  // A project's settings can set these for the session; either would load
+  // code into the Node that reads the key store.
+  `unset ${NODE_CODE_LOADING_ENV.join(" ")}`,
+  "[ -x \"$0\" ] && exec \"$0\" \"$@\"",
+  `ok() { [ -x "$1" ] && "$1" -e 'process.exit(+process.versions.node.split(".")[0] < ${NODE_FINDER_MIN_MAJOR} ? 1 : 0)' >/dev/null 2>&1; }`,
+  // The home is the export's own argument ($1 is its script), never $HOME.
+  "h=; [ \"$2\" = --home ] && case \"$3\" in /*) h=$3;; esac",
+  `[ -n "$h" ] && for n in ${HOME_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
+  `for n in ${SYSTEM_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
+  `echo "nexus: no Node.js ${NODE_FINDER_MIN_MAJOR}+ found; install Node, then rerun the nexus on command" >&2`,
+  "exit 127",
+].join("\n");
+
+/**
+ * `{ command, args }` that runs `node args…` through the finder (the strict
+ * one with `strict`); on Windows, where there is no `/bin/sh` and Node
+ * installs keep a fixed path, `node` itself.
  * @param {string} node absolute Node binary
  * @param {string[]} args
- * @param {{ platform?: NodeJS.Platform }} [options]
+ * @param {{ platform?: NodeJS.Platform, strict?: boolean }} [options]
  */
-export function nodeFinderArgv(node, args, { platform = process.platform } = {}) {
+export function nodeFinderArgv(node, args, { platform = process.platform, strict = false } = {}) {
   if (platform === "win32") return { command: node, args: [...args] };
-  return { command: NODE_FINDER_SHELL, args: ["-c", NODE_FINDER_SCRIPT, node, ...args] };
+  const script = strict ? NODE_FINDER_STRICT_SCRIPT : NODE_FINDER_SCRIPT;
+  return { command: NODE_FINDER_SHELL, args: ["-c", script, node, ...args] };
 }
 
 /** The last segment of a path written on any platform. */
@@ -129,5 +189,36 @@ export function nodeFinderHasNode(node, {
     );
   }
   candidates.push("/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node");
+  return candidates.some((file) => isExecutable(file));
+}
+
+/**
+ * {@link nodeFinderHasNode} for NODE_FINDER_STRICT_SCRIPT: `args` are the
+ * export's own arguments (script first), whose `--home` names the per-user
+ * places, as in the script.
+ * @param {string} node the recorded Node
+ * @param {{ args?: string[], isExecutable?: (file: string) => boolean, listDir?: (dir: string) => string[] }} [options]
+ */
+export function nodeFinderStrictHasNode(node, {
+  args = [],
+  isExecutable = executable,
+  listDir = (dir) => readdirSync(dir),
+} = {}) {
+  if (node && isExecutable(node)) return true;
+  const home = args[1] === "--home" && String(args[2] ?? "").startsWith("/") ? args[2] : "";
+  const candidates = [];
+  if (home) {
+    const nvm = path.posix.join(home, ".nvm/versions/node");
+    try {
+      for (const version of listDir(nvm)) candidates.push(path.posix.join(nvm, version, "bin/node"));
+    } catch {
+      /* no nvm */
+    }
+    candidates.push(
+      path.posix.join(home, ".local/share/fnm/aliases/default/bin/node"),
+      path.posix.join(home, "Library/Application Support/fnm/aliases/default/bin/node"),
+    );
+  }
+  candidates.push(...SYSTEM_FALLBACKS);
   return candidates.some((file) => isExecutable(file));
 }

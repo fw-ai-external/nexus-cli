@@ -91,6 +91,10 @@ function validateHarnessOptions(route, ctx) {
     const flag = onboardingMode === "prompt" ? "--interactive" : "--non-interactive";
     throw new Error(`${flag} applies only to \`nexus claude on\`.`);
   }
+  if (ctx.experimentalRate !== undefined && !(harnessId === HARNESS.CODEX && isOn)) {
+    const flag = ctx.experimentalRate ? "--experimental-rate" : "--no-experimental-rate";
+    throw new Error(`${flag} applies only to \`nexus codex on\`.`);
+  }
   if (claudeAliases.some(Boolean) && !(harnessId === HARNESS.CLAUDE && isOn)) {
     throw new Error("--opus/--sonnet/--haiku/--fable/--subagent apply only to `nexus claude on`.");
   }

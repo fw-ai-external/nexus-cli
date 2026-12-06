@@ -20,7 +20,7 @@ import {
   codexDataDir,
   snapshotReferencesFireworksCatalog,
 } from "../../harnesses/codex/core.mjs";
-import { removeCodexRateHook, removeCustomCodexRateHooks } from "../../harnesses/codex/rate-hook.mjs";
+import { removeCodexRateHookWithBestBackup, removeCustomCodexRateHooks } from "../../harnesses/codex/rate-hook.mjs";
 import {
   DEEPSEEK_DATA_RELATIVE_DIR,
 } from "../../harnesses/deepseek/constants.mjs";
@@ -180,14 +180,30 @@ function claudeHelp() {
       ["--settings-path <path>", "Explicit Claude Code settings file."],
       OPT_DATA_DIR,
     ]),
+    "",
+    // Padded to the longest name: these are wider than the option column.
+    cmdBlock("Environment for on", [
+      ["NEXUS_CLAUDE_KEY_HELPER=1", "Keep the Fireworks key out of settings.json: Claude Code gets it from Nexus's key store. Later runs keep it; =0 puts the key back. While Claude Code is signed in to claude.ai the key stays in settings.json."],
+      ["NEXUS_CLAUDE_KEY_HELPER=always", "The same, even while signed in to claude.ai: Claude Code then uses API-key auth and turns off claude.ai connectors."],
+    ]),
   );
 }
 
-function configHarnessHelp(id, label, { configPath, configPathNote = "", codexNote = "", displayId = id, force = false, usage = false } = {}) {
+function configHarnessHelp(id, label, {
+  configPath,
+  configPathNote = "",
+  codexNote = "",
+  displayId = id,
+  force = false,
+  usage = false,
+  extraOnOpts = [],
+  envForOn = [],
+} = {}) {
   const onOpts = standardOnOpts({
     azure: Boolean(getHarness(id).azure),
     modelNote: id === "deepseek" ? "default: auto" : id === "hermes" ? "default: Nexus Auto" : id === "codex" ? "default: auto; a re-on keeps the current model" : "",
   });
+  onOpts.push(...extraOnOpts);
   if (force) {
     onOpts.push(["--force", "Write while the ChatGPT app is running (not recommended)."]);
   }
@@ -226,6 +242,7 @@ function configHarnessHelp(id, label, { configPath, configPathNote = "", codexNo
     ]),
     "",
     optBlock("Options for all commands", allOpts),
+    ...(envForOn.length > 0 ? ["", cmdBlock("Environment for on", envForOn)] : []),
   );
 }
 
@@ -303,6 +320,13 @@ export function printHelp(topic = "") {
       + "`codex login --with-api-key`), else by an OpenAI Provider Key on your Fireworks account.",
     force: true,
     usage: true,
+    extraOnOpts: [
+      ["--experimental-rate", "Install the experimental Codex rating hook (~/.codex/hooks.json; Codex prompts once to trust it)."],
+      ["--no-experimental-rate", "Remove the experimental Codex rating hook on `on`."],
+    ],
+    envForOn: [
+      ["NEXUS_CODEX_RATE_HOOK=1", "Same as --experimental-rate (persisted across plain runs; =0 turns it off)."],
+    ],
   };
   const harnessHelp = {
     claude: claudeHelp(),
@@ -1494,7 +1518,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     const defaultConfigPath = codexConfigPath(home);
     const dataDir = codexDataDir(home);
     try {
-      await removeCodexRateHook(defaultConfigPath, { dataDir });
+      await removeCodexRateHookWithBestBackup(defaultConfigPath, { home, dataDir });
       await removeCustomCodexRateHooks(home, {
         defaultConfigPath,
         dataDir,

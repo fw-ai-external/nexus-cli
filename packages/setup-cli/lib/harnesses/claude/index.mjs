@@ -27,6 +27,7 @@ import {
   isNexusApiKeyHelper,
   stripManagedApiKeyHelper,
 } from "./core.mjs";
+import { isNativeClaudeCredential } from "./env-key.mjs";
 import {
   FIREWORKS_BASE_URL,
 } from "../../fireworks/model-id.mjs";
@@ -76,6 +77,7 @@ import {
   CLAUDE_CODE_PRICING_DISCLAIMER,
 } from "../../fireworks/pricing.mjs";
 import {
+  FIREWORKS_GATEWAY_URL,
   loadRegisterableModels,
   warmServerlessPricingCache,
 } from "../../fireworks/models.mjs";
@@ -111,8 +113,18 @@ import {
   persistApiKeyFromFlag,
   resolveFireworksApiKeyValue,
 } from "../../keys/api-key.mjs";
+import { isEnvConfigRef } from "../../keys/config-ref.mjs";
 import { harnessFullKey, missingHarnessKeyError } from "../../keys/harness-api-key.mjs";
 import { LIVE_KEY } from "../../keys/key-current.mjs";
+import {
+  CLAUDE_KEY_HELPER_NO_STORED_KEY,
+  CLAUDE_KEY_HELPER_OVER_SIGN_IN_NOTE,
+  claudeKeyHelperNote,
+  claudeKeyHelperOptIn,
+  claudeKeyHelperOverSignIn,
+  claudeKeyHelperProblem,
+  planClaudeKeyHelper,
+} from "./key-helper.mjs";
 import { detectSecretBackend } from "../../keys/secret-store.mjs";
 import { assertBackendCanStore } from "../../keys/storage-report.mjs";
 import { disableWebsearchMcp } from "../../system/websearch-mcp.mjs";
@@ -246,6 +258,30 @@ async function claudeSettingsRouted(ctx) {
     return Boolean(claudeFireconnectIntent(settings, { backup, state }));
   } catch {
     return true;
+  }
+}
+
+/**
+ * Warm Fireworks pricing with the key Claude Code sends: the one in its
+ * settings, or, when it gets the key from Nexus's apiKeyHelper, the stored
+ * key. Catalog requests honor NEXUS_GATEWAY_URL, so the stored key is never
+ * sent to it: only to the official gateway, and not at all under NEXUS_TEST
+ * (specs stay offline; list prices still refresh). Never throws.
+ * `storedKey` shares one stored-key read with a caller that needs it too.
+ * @param {{ token: string, helperKeyMode: boolean, home: string, reuseFreshCache?: boolean, storedKey?: () => Promise<string> }} options
+ */
+async function warmClaudePricing({ token, helperKeyMode, home, reuseFreshCache = false, storedKey }) {
+  try {
+    if (token || !helperKeyMode) {
+      await warmServerlessPricingCache(token, { reuseFreshCache });
+      return;
+    }
+    // Read only if the catalog must be fetched (a fresh cache needs no key).
+    const readStored = storedKey ?? (() => resolveFireworksApiKeyValue({ home }).catch(() => ""));
+    const stored = process.env.NEXUS_TEST === "1" ? async () => "" : readStored;
+    await warmServerlessPricingCache(stored, { reuseFreshCache, gatewayUrl: FIREWORKS_GATEWAY_URL });
+  } catch {
+    /* static spec fallbacks */
   }
 }
 
@@ -474,11 +510,6 @@ async function claudeApiKeyForOn(ctx, snapshot) {
   return token;
 }
 
-function isNativeClaudeCredential(value) {
-  const key = typeof value === "string" ? value.trim() : "";
-  // Older releases also wrote Fire Pass (fpk_) keys; never keep one as Anthropic auth.
-  return Boolean(key) && key !== "fireconnect" && !isFireworksKey(key) && !key.startsWith("fpk_");
-}
 
 function settingsFromSnapshot(backup) {
   if (backup.snapshot === undefined) {
@@ -852,6 +883,22 @@ export default defineHarnessProfile({
       dataDir,
       intent: snapshot.intent,
     });
+    // After the migration above, so a key it just stored counts as stored.
+    // Opt-in: NEXUS_CLAUDE_KEY_HELPER=1 turns it on and =0 off; otherwise the
+    // saved choice holds (or, from a release before it was saved, a helper
+    // set up already), so a run a credential blocked doesn't drop it.
+    const keyHelperOptIn = claudeKeyHelperOptIn(snapshot.settings, snapshot.state);
+    const keyHelperOverSignIn = claudeKeyHelperOverSignIn(snapshot.state);
+    const keyHelper = await planClaudeKeyHelper({
+      home: ctx.home,
+      effectiveKey: fireworksKey,
+      nativeAuth,
+      current: keyHelperOptIn,
+      overSignIn: keyHelperOverSignIn,
+      settingsPath,
+      settings: snapshot.settings,
+      state: snapshot.state,
+    });
     const nexusProviders = formatAutoProviders(
       (await readGlobalConfig(ctx.home)).auto.providers,
     );
@@ -881,6 +928,9 @@ export default defineHarnessProfile({
       catalogServed,
       claudeMods,
       rateHookSettingsPath: overrides.settingsPath ?? "",
+      keyHelperCommand: keyHelper.command,
+      keyHelperOptIn,
+      keyHelperOverSignIn,
     }).catch(async (error) => {
       // Nothing routed there after all: drop the new record; see engineOn.
       if (!recordedBefore && !await claudeSettingsRouted(ctx)) {
@@ -913,6 +963,10 @@ export default defineHarnessProfile({
     }
     if (removedAnthropicKey) {
       footnotes.push(() => printNote(CLAUDE_ANTHROPIC_KEY_REMOVED_NOTE));
+    }
+    const keyHelperNote = keyHelper.signedIn ? CLAUDE_KEY_HELPER_OVER_SIGN_IN_NOTE : claudeKeyHelperNote(keyHelper.blocker);
+    if (keyHelperNote) {
+      footnotes.push(() => printNote(keyHelperNote));
     }
     const replacedDefault = blockedDefaultReplacedNote(snapshot.settings, enabledSettings, servedCatalog);
     if (replacedDefault) {
@@ -1011,6 +1065,19 @@ export default defineHarnessProfile({
     return auth.token || null;
   },
 
+  async keyFetchProblem(ctx) {
+    try {
+      ensureHomeForHarness(ctx, HARNESS.CLAUDE);
+      const { settingsPath, dataDir } = claudePathsFor(ctx);
+      const settings = await readJsonIfExists(settingsPath);
+      if (providerStatusFromEnv(settings.env ?? {}) !== "fireworks") return "";
+      const state = await readJsonIfExists(providerStatePath(dataDir));
+      return isNexusApiKeyHelper(settings.apiKeyHelper, state) ? claudeKeyHelperProblem(settings.apiKeyHelper) : "";
+    } catch {
+      return "";
+    }
+  },
+
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.CLAUDE);
     const { settingsPath, dataDir } = claudePathsFor(ctx);
@@ -1019,10 +1086,11 @@ export default defineHarnessProfile({
     const env = settings.env ?? {};
     const auth = resolveClaudeAuthState(settings, state);
     const token = auth.token;
-    if (token) {
+    const helperKeyMode = auth.authMode === "apiKeyHelper" && isNexusApiKeyHelper(settings.apiKeyHelper, state);
+    if (token || helperKeyMode) {
       // Only `--json`'s pricing reads the catalog, so a TTL-fresh cache is
       // enough; refetching made every status wait on the listing.
-      await warmServerlessPricingCache(token, { reuseFreshCache: true });
+      await warmClaudePricing({ token, helperKeyMode, home: ctx.home, reuseFreshCache: true });
     }
     const currentMapping = mappingFromSettings(settings);
     // Claude's own rows are not Nexus registrations and are not reported.
@@ -1045,6 +1113,22 @@ export default defineHarnessProfile({
       modelAccess: await harnessModelAccess(HARNESS.CLAUDE, ctx),
     };
     payload.keyType = "fireworks";
+    const usesNexusHelper = isNexusApiKeyHelper(settings.apiKeyHelper, state);
+    let keyFetchProblem = "";
+    if (helperKeyMode && payload.provider === "fireworks") {
+      // With the helper, Claude Code has a key only while Nexus has one
+      // stored (`nexus logout` leaves the helper and removes the key). The
+      // config's key reference says so without reading the key store; an
+      // env reference isn't one the export reads. An unreadable config
+      // leaves the answer as it was, without a warning.
+      const config = await readGlobalConfig(ctx.home).catch(() => null);
+      const ref = typeof config?.apiKey === "string" ? config.apiKey.trim() : "";
+      const hasStoredKey = config ? Boolean(ref) && !isEnvConfigRef(ref) : null;
+      if (hasStoredKey !== null) payload.hasAuthToken = hasStoredKey;
+      keyFetchProblem = claudeKeyHelperProblem(settings.apiKeyHelper)
+        || (hasStoredKey === false ? CLAUDE_KEY_HELPER_NO_STORED_KEY : "");
+    }
+    if (usesNexusHelper) payload.keyFetchProblem = keyFetchProblem;
 
     if (ctx.json) {
       console.log(JSON.stringify(payload, null, 2));
@@ -1068,6 +1152,9 @@ export default defineHarnessProfile({
         authMode: auth.authMode,
       }),
     });
+    if (keyFetchProblem) {
+      warn(keyFetchProblem);
+    }
     printModelAccessNote(HARNESS.CLAUDE, payload.modelAccess);
     if (routed && hasLegacyAnthropicMainEnv(settings)) {
       printNote(CLAUDE_LEGACY_ANTHROPIC_MODEL_WARNING);
@@ -1095,11 +1182,17 @@ export default defineHarnessProfile({
     }
     const creditDisabled = process.env.NEXUS_CREDIT_STATUS === "0";
     let initialCredentialSig = "";
+    // One stored-key read for pricing and credit standing, so the keychain
+    // is asked once even when both need it at the same time.
+    let storedKeyRead;
+    const storedKey = () => {
+      storedKeyRead ??= resolveFireworksApiKeyValue({ home: ctx.home }).catch(() => "");
+      return storedKeyRead;
+    };
     const [, creditIndicator] = await Promise.all([
-      // Preserve pre-PR pricing warm scope: only use Claude's explicitly
-      // configured key (never the machine's stored secret, since catalog
-      // requests honor NEXUS_GATEWAY_URL).
-      warmServerlessPricingCache(claudeKey).catch(() => {
+      // Claude's explicitly configured key, or with Nexus's helper the stored
+      // key it sends, pinned to the official gateway (see warmClaudePricing).
+      warmClaudePricing({ token: claudeKey, helperKeyMode: usesNexusHelper, home: ctx.home, storedKey }).catch(() => {
         /* fall back to static spec pricing */
       }),
       creditDisabled
@@ -1110,7 +1203,7 @@ export default defineHarnessProfile({
           // Fireworks gateway and ignores NEXUS_GATEWAY_URL.
           let creditKey = claudeKey;
           if (!creditKey && usesNexusHelper) {
-            creditKey = await resolveFireworksApiKeyValue({ home: ctx.home }).catch(() => "");
+            creditKey = await storedKey();
             initialCredentialSig = (await readStoredCredentialSignature(ctx.home)).version;
           }
           if (!creditKey) return null;

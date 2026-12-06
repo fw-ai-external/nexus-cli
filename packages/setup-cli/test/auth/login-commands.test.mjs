@@ -540,6 +540,98 @@ describe("fireconnect login / logout", () => {
     });
   });
 
+  it("logout doesn't count a Claude Code on Nexus's apiKeyHelper as keeping a copy", async () => {
+    await withTempHome("logout-keyless-claude-", async (home) => {
+      await mkdir(path.join(home, ".nexus", "claude"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeGlobalConfig(home, { harnesses: { opencode: { enabled: true }, claude: { enabled: true, provider: "fireworks" } } });
+      const helper = "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only";
+      await mkdir(path.join(home, ".claude"), { recursive: true });
+      await writeFile(path.join(home, ".claude", "settings.json"), JSON.stringify({
+        apiKeyHelper: helper,
+        env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference", ANTHROPIC_API_KEY: "" },
+      }));
+      await writeFile(path.join(home, ".nexus", "claude", "provider-state.json"), JSON.stringify({ managedApiKeyHelper: helper }));
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /OpenCode still has a copy of the key in its settings/);
+      assert.doesNotMatch(result.stdout, /Claude Code/);
+    });
+  });
+
+  it("logout doesn't count Claude Code connected only at a custom path on the helper", async () => {
+    await withTempHome("logout-keyless-claude-custom-", async (home) => {
+      await mkdir(path.join(home, ".nexus", "claude"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      const settingsPath = path.join(home, "work", ".claude", "settings.json");
+      await writeGlobalConfig(home, { harnesses: { claude: { enabled: true, provider: "fireworks", customPaths: [{ settingsPath }] } } });
+      const helper = "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only";
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, JSON.stringify({
+        apiKeyHelper: helper,
+        env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference", ANTHROPIC_API_KEY: "" },
+      }));
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /Claude Code/);
+    });
+  });
+
+  it("logout still counts Claude Code when a connected settings file can't be read", async () => {
+    await withTempHome("logout-unreadable-claude-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      const custom = path.join(home, "work", ".claude", "settings.json");
+      await writeGlobalConfig(home, { harnesses: { claude: { enabled: true, provider: "fireworks", customPaths: [{ settingsPath: custom }] } } });
+      await mkdir(path.join(home, ".claude"), { recursive: true });
+      await writeFile(path.join(home, ".claude", "settings.json"), "{ not json, may hold a key");
+      await mkdir(path.dirname(custom), { recursive: true });
+      await writeFile(custom, JSON.stringify({
+        apiKeyHelper: "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only",
+        env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference", ANTHROPIC_API_KEY: "" },
+      }));
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Claude Code still has a copy of the key in its settings/);
+    });
+  });
+
+  it("logout still counts Claude Code when a key sits next to the helper", async () => {
+    await withTempHome("logout-helper-and-key-claude-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeGlobalConfig(home, { harnesses: { claude: { enabled: true, provider: "fireworks" } } });
+      await mkdir(path.join(home, ".claude"), { recursive: true });
+      await writeFile(path.join(home, ".claude", "settings.json"), JSON.stringify({
+        apiKeyHelper: "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only",
+        env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference", ANTHROPIC_CUSTOM_HEADERS: "X-Fireworks-Api-Key: fw_example_header_copy" },
+      }));
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Claude Code still has a copy of the key in its settings/);
+    });
+  });
+
+  it("logout still counts Claude Code when its settings hold the key", async () => {
+    await withTempHome("logout-header-claude-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeGlobalConfig(home, { harnesses: { claude: { enabled: true, provider: "fireworks" } } });
+      await mkdir(path.join(home, ".claude"), { recursive: true });
+      await writeFile(path.join(home, ".claude", "settings.json"), JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference", ANTHROPIC_CUSTOM_HEADERS: "X-Fireworks-Api-Key: fw_example_header_copy" },
+      }));
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Claude Code still has a copy of the key in its settings/);
+    });
+  });
+
   it("logout clears provider keys even without a stored Fireworks key", async () => {
     await withTempHome("logout-provider-only-", async (home) => {
       await writeGlobalConfig(home, {

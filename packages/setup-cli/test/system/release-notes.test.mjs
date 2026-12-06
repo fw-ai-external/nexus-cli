@@ -120,6 +120,24 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.7 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.7");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.equal(formatted, [
+      "What's new in Nexus CLI v0.12.7",
+      "",
+      "• Claude Code: You can now keep your Fireworks API key out of settings.json on macOS and Linux.",
+      "• Codex: The experimental rating hook is now opt-in, so it no longer triggers approval prompts by default.",
+    ].join("\n"));
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.6", "0.12.7").map((entry) => entry.version), ["0.12.7"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.6 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.6");

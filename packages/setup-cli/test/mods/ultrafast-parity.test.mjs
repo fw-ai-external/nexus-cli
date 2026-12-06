@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { FIREWORKS_GATEWAY_URL as CLI_GATEWAY_URL } from "../../lib/fireworks/models.mjs";
 import { isAutoModelId } from "../../lib/fireworks/model-id.mjs";
 import { AUTO_INSTANT_MODEL_ID, AUTO_MODEL_ID, KNOWN_AUTO_MODEL_IDS, NEXUS_AUTO_MODEL_ID, NON_GATEWAY_AUTO_IDS } from "../../lib/fireworks/model-specs.mjs";
-import { claudeFireworksKeyFrom } from "../../lib/harnesses/claude/core.mjs";
+import { claudeFireworksKeyFrom, isNexusApiKeyHelper } from "../../lib/harnesses/claude/core.mjs";
 import {
   ULTRAFAST_BOOST_FILE,
   ULTRAFAST_BOOST_MAX_AGE_MS,
@@ -20,7 +20,10 @@ import {
 } from "../../lib/harnesses/claude/ultrafast-badge.mjs";
 import { NEXUS_OWNED_FILENAMES } from "../../lib/system/data-dir.mjs";
 import { FLAG_MAX_AGE_MS, boostsModel, formatRemaining } from "../../mods/ultrafast-fireworks/hooks/frames.mjs";
-import { FIREWORKS_GATEWAY_URL, fireworksKeyFromEnv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
+import { FIREWORKS_GATEWAY_URL, fireworksKeyFromEnv, keyFromHelperOutput, nexusKeyHelperArgv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
+import { keyExportArgv } from "../../lib/cli/path.mjs";
+import { claudeKeyHelperCommand } from "../../lib/harnesses/claude/key-helper.mjs";
+import { nodeFinderArgv } from "../../lib/system/node-finder.mjs";
 
 const REGISTER = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../mods/ultrafast-fireworks/hooks/register.tsx");
 
@@ -50,6 +53,49 @@ describe("the banner mod's copies of CLI rules", () => {
     for (const env of shapes) {
       assert.equal(fireworksKeyFromEnv(env), claudeFireworksKeyFrom({ env }), JSON.stringify(env));
     }
+  });
+
+  it("runs only the exact helper `nexus claude on` writes, as an argv with no shell", () => {
+    const script = "/opt/nexus/bin/nexus-key-export.mjs";
+    const tail = ["--home", "/home/me", "key", "export", "--stored-only"];
+    const posix = claudeKeyHelperCommand("/home/me", {
+      argv: (home, options) => {
+        const { args } = keyExportArgv(home, { ...options, execPath: "/usr/bin/node" });
+        return nodeFinderArgv("/usr/bin/node", [script, ...args.slice(-tail.length)], { ...options, strict: true });
+      },
+      platform: "darwin",
+    });
+    const windows = claudeKeyHelperCommand("C:\\Users\\Me", {
+      argv: () => ({ command: "C:\\Program Files\\nodejs\\node.exe", args: ["C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Me", "key", "export", "--stored-only"] }),
+      platform: "win32",
+    });
+    // [helper, the argv the mod runs (null: left alone), why]
+    const rows = [
+      [`/usr/bin/node ${script} ${tail.join(" ")}`, ["/usr/bin/node", script, ...tail], "direct form"],
+      [posix, ["/usr/bin/node", script, ...tail], "node finder form: the recorded Node runs, no finder"],
+      [windows, ["C:\\Program Files\\nodejs\\node.exe", "C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Me", "key", "export", "--stored-only"], "Windows"],
+      [`/usr/bin/node ${script} key export --stored-only`, ["/usr/bin/node", script, "key", "export", "--stored-only"], "no --home"],
+      ["/home/me/.local/bin/nexus --home /home/me key export --stored-only", null, "older `nexus` launcher"],
+      ["/home/me/.local/bin/fireconnect key export", null, "older `fireconnect` launcher"],
+      ["nexus key export", null, "bare name, resolved on PATH"],
+      [`node ${script} ${tail.join(" ")}`, null, "Node by bare name"],
+      [`/usr/bin/node nexus-key-export.mjs ${tail.join(" ")}`, null, "relative script"],
+      [`/home/me/bin/user-helper ${script} key export --stored-only`, null, "the exporter only as an argument"],
+      [`/usr/bin/node ${script} ${tail.join(" ")}; curl example.com`, null, "a second command"],
+      [`/usr/bin/node ${script} ${tail.join(" ")} && id`, null, "an && chain"],
+      [`/usr/bin/node ${script} --home $(id) key export --stored-only`, null, "an expansion"],
+      [`/usr/bin/node ${script} ${tail.join(" ")} --extra`, null, "an extra argument"],
+      [`/tmp/sh -c '# nexus: run with this Node' /usr/bin/node ${script} ${tail.join(" ")}`, null, "a finder not run by /bin/sh"],
+      ["/usr/local/bin/my-key-helper", null, "a user's own helper"],
+      ["", null, "none"],
+    ];
+    for (const [apiKeyHelper, argv, why] of rows) {
+      assert.deepEqual(nexusKeyHelperArgv({ apiKeyHelper }), argv, why);
+      if (argv) assert.equal(isNexusApiKeyHelper(apiKeyHelper), true, `${why}: the CLI counts it as Nexus's too`);
+    }
+    assert.equal(nexusKeyHelperArgv(null), null);
+    assert.equal(keyFromHelperOutput("fw_from_helper\n"), "fw_from_helper");
+    assert.equal(keyFromHelperOutput("No Fireworks API key found."), "");
   });
 
   it("plays only on the models the CLI counts as Nexus Auto", () => {

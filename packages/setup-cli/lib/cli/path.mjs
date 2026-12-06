@@ -53,14 +53,16 @@ export function keyExportCommand(home = process.env.HOME ?? "") {
  * On Windows `command` is that Node itself. An upgrade that moves either path
  * re-points it.
  * @param {string} [home]
- * @param {{ execPath?: string, platform?: NodeJS.Platform }} [options]
+ * @param {{ execPath?: string, platform?: NodeJS.Platform, strict?: boolean }} [options]
+ *   `strict`: the node finder for a command a project's settings can reach
+ *   (Claude Code's apiKeyHelper; see lib/system/node-finder.mjs)
  * @returns {{ command: string, args: string[] }}
  */
-export function keyExportArgv(home = process.env.HOME ?? "", { execPath = process.execPath, platform = process.platform } = {}) {
+export function keyExportArgv(home = process.env.HOME ?? "", { execPath = process.execPath, platform = process.platform, strict = false } = {}) {
   const script = fileURLToPath(new URL("../../bin/nexus-key-export.mjs", import.meta.url));
   // Absolute: Codex runs it from whatever folder it was started in.
   const tail = [...(home ? ["--home", path.resolve(home)] : []), "key", "export", "--stored-only"];
-  return nodeFinderArgv(stableNodeExec(execPath), [script, ...tail], { platform });
+  return nodeFinderArgv(stableNodeExec(execPath), [script, ...tail], { platform, strict });
 }
 
 /** @param {string} p */

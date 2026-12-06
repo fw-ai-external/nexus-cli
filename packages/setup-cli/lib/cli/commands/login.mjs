@@ -11,6 +11,8 @@ import {
 import { isEnabledFireworksHarness, readGlobalConfig, writeGlobalConfig } from "../../config/global-config.mjs";
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
 import { codexConfigUsesKeyExport } from "../../harnesses/codex/core.mjs";
+import { claudeSettingsKeyCopy } from "../../harnesses/claude/key-helper.mjs";
+import { claudePathsFor } from "../../harness/context.mjs";
 import { deleteSecret, hasSecret } from "../../keys/secret-store.mjs";
 import { connectedConfigFiles, syncBakedKeysAfterStore } from "../../keys/sync.mjs";
 import { identityLabel, verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
@@ -620,7 +622,15 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   // Only when every config it is connected at does: the same set key sync re-points.
   const codexConfigs = await connectedConfigFiles(home, HARNESS.CODEX, config.harnesses?.[HARNESS.CODEX]?.customPaths);
   const codexKeyless = (await Promise.all(codexConfigs.map((file) => codexConfigUsesKeyExport(file)))).every(Boolean);
-  const keyless = new Set(codexKeyless ? [HARNESS.CODEX] : []);
+  // Claude Code with Nexus's apiKeyHelper likewise: every settings file `on`
+  // set up that is still routed through Fireworks gets the key from the
+  // helper and holds no Fireworks key of its own.
+  const claudeSettings = [{}, ...(config.harnesses?.[HARNESS.CLAUDE]?.customPaths ?? [])]
+    .map((overrides) => claudePathsFor({ home, ...overrides }));
+  const claudeCopies = (await Promise.all(claudeSettings.map((paths) => claudeSettingsKeyCopy(paths))))
+    .filter((copy) => copy !== "unrouted");
+  const claudeKeyless = claudeCopies.length > 0 && claudeCopies.every((copy) => copy === "none");
+  const keyless = new Set([...(codexKeyless ? [HARNESS.CODEX] : []), ...(claudeKeyless ? [HARNESS.CLAUDE] : [])]);
   const bakedLine = bakedKeyCopiesNote(config.harnesses ?? {}, keyless);
 
   const savedProviderKeys = savedAutoProviderKeyStatus(config);

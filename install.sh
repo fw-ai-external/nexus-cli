@@ -313,11 +313,61 @@ const hasFireworksMapping = env.ANTHROPIC_BASE_URL === "https://api.fireworks.ai
   || mappingKeys.some((key) => Boolean(withoutContextSuffix(env[key])));
 const fireworksHeader = header("x-fireworks-api-key");
 const currentHelper = typeof settings.apiKeyHelper === "string" ? settings.apiKeyHelper : "";
+// Mirrors runsLeanExporter in packages/setup-cli/lib/harnesses/claude/env-key.mjs:
+// Node (or the node finder) running nexus-key-export.mjs as its script, with
+// exactly its argument shape and no shell operator (lib/system/shell-words.mjs).
+const unquotedSpecial = /[|&;<>()$`*?[\]{}~#!%^\r\n]/;
+const helperWords = (text) => {
+  const words = [];
+  let word = null;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === " " || c === "\t") {
+      if (word !== null) words.push(word);
+      word = null;
+      i += 1;
+      continue;
+    }
+    word ??= "";
+    if (c === "'" || c === '"') {
+      const close = text.indexOf(c, i + 1);
+      if (close === -1) return null;
+      const inside = text.slice(i + 1, close);
+      if (c === '"' && /[$`]/.test(inside)) return null;
+      word += inside;
+      i = close + 1;
+    } else if (c === "\\" && i + 1 < text.length) {
+      word += text[i + 1];
+      i += 2;
+    } else {
+      if (unquotedSpecial.test(c)) return null;
+      word += c;
+      i += 1;
+    }
+  }
+  if (word !== null) words.push(word);
+  return words;
+};
+const runsLeanExporter = (helper) => {
+  const words = helperWords(helper.trim());
+  if (!words || !words.length) return false;
+  const finder = (words[0].split(/[\\/]/).pop() === "sh") && words[1] === "-c"
+    && typeof words[2] === "string" && words[2].startsWith("# nexus: run with this Node") && Boolean(words[3]);
+  const node = finder ? words[3] : words[0];
+  const [script = "", ...tail] = finder ? words.slice(4) : words.slice(1);
+  const rest = tail[0] === "--home" && tail[1] ? tail.slice(2) : tail;
+  const isNode = finder || /^node(?:\.exe)?$/i.test(node.split(/[\\/]/).pop() ?? "");
+  return isNode && /(?:^|[\\/])nexus-key-export\.mjs$/.test(script)
+    && rest.length === 3 && rest.join(" ") === "key export --stored-only";
+};
 const hasManagedHelper = Boolean(currentHelper) && (
   (Boolean(state.managedApiKeyHelper) && currentHelper === state.managedApiKeyHelper)
   || (
-    /(?:^|[/\\])(?:fireconnect|nexus)(?:\.mjs|\.cmd)?['"]?(?:\s|$)/.test(currentHelper)
-    && /(?:^|\s)key\s+export(?:\s|$)/.test(currentHelper)
+    /(?:^|\s)key\s+export(?:\s|$)/.test(currentHelper)
+    && (
+      /(?:^|[/\\])(?:fireconnect|nexus)(?:\.mjs|\.cmd)?['"]?(?:\s|$)/.test(currentHelper)
+      || runsLeanExporter(currentHelper)
+    )
   )
 );
 const hasManagedEvidence = Object.hasOwn(backup, "snapshot")

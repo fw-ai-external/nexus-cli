@@ -195,6 +195,15 @@ describe("harness option validation", () => {
         ["claude", "on", "--interactive"],
         /--interactive is not supported/,
       );
+      await rejects(home, ["claude", "on", "--experimental-rate"], /--experimental-rate applies only to `nexus codex on`/);
+      await rejects(home, ["codex", "off", "--experimental-rate"], /--experimental-rate applies only to `nexus codex on`/);
+      await rejects(home, ["codex", "status", "--no-experimental-rate"], /--no-experimental-rate applies only to `nexus codex on`/);
+      await rejects(home, ["status", "--experimental-rate"], /--experimental-rate applies only to `nexus codex on`/);
+      await rejects(
+        home,
+        ["codex", "on", "--experimental-rate", "--no-experimental-rate"],
+        /cannot be used together/,
+      );
     });
   });
 

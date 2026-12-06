@@ -1,15 +1,28 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { after, before, describe, it } from "node:test";
 
-import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { readGlobalConfig, recordHarnessCustomPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { FIREWORKS_BASE_URL } from "../../lib/fireworks/model-id.mjs";
 import { buildServerlessCatalogSnapshot } from "../../lib/fireworks/models.mjs";
 import { readJsonIfExists, writeJson } from "../../lib/io/json.mjs";
 import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
-import { codexCatalogPath, codexConfigPath } from "../../lib/harnesses/codex/core.mjs";
+import { codexCatalogPath, codexConfigPath, codexDataDir } from "../../lib/harnesses/codex/core.mjs";
+import {
+  CODEX_CONFIG_MAX_BYTES,
+  CODEX_RATE_HOOK_ENV,
+  codexHooksBackupPath,
+  codexHooksPathFor,
+  codexRateHookCommand,
+  codexRateHookInstallWarning,
+  hasNexusCodexRateHook,
+  installCodexRateHook,
+} from "../../lib/harnesses/codex/rate-hook.mjs";
+import { migrateCodexRateHookOptInOnUpgrade } from "../../lib/harnesses/codex/upgrade-migrations.mjs";
 import {
   disableOpencodeFireworks,
   opencodeBackupPath,
@@ -23,7 +36,7 @@ import { chatLanguageModelsPath } from "../../lib/harnesses/vscode/core.mjs";
 import { copilotCliPathsFor } from "../../lib/harness/context.mjs";
 import { ensureAutoCatalogEntry } from "../../lib/harness/auto-catalog.mjs";
 import { migrateRetiredRoutingPreferenceNotes, runHarnessForwardMigrations } from "../../lib/system/forward-migrations.mjs";
-import { warmTestCatalogSnapshot, withTempHome } from "../helpers.mjs";
+import { warmTestCatalogSnapshot, withTempHome, withTempHomeEnv } from "../helpers.mjs";
 import { setServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
   clearModelsDevFireworksRegistry,
@@ -31,12 +44,21 @@ import {
 } from "../../lib/fireworks/models-dev-registry.mjs";
 
 describe("runHarnessForwardMigrations", () => {
+  let prevCodexRateHookEnv;
+
   before(() => {
+    prevCodexRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
     warmTestCatalogSnapshot();
   });
 
   after(() => {
     setServerlessCatalogSnapshot(null);
+    if (prevCodexRateHookEnv === undefined) {
+      delete process.env[CODEX_RATE_HOOK_ENV];
+    } else {
+      process.env[CODEX_RATE_HOOK_ENV] = prevCodexRateHookEnv;
+    }
   });
 
   it("backfills ENABLE_TOOL_SEARCH for an enabled Claude and reports a note", async () => {
@@ -1018,5 +1040,448 @@ describe("runHarnessForwardMigrations", () => {
       assert.deepEqual(provider.models.map((m) => m.id), ["auto", "firerouter"]);
       assert.deepEqual(provider.models[1], firerouter);
     });
+  });
+
+  it("removes un-opted Codex /rate hooks on upgrade while preserving user hooks, and installs when rateHook is opted in", async () => {
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      await withTempHomeEnv("forward-migrate-codex-rate-optin-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const customConfigPath = path.join(home, "custom-codex", "config.toml");
+        const dataDir = codexDataDir(home);
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks" } },
+        });
+        await recordHarnessCustomPath(home, "codex", { configPath: customConfigPath }, true);
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await writeFile(
+          defaultConfigPath,
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nrequires_openai_auth = true\nhttp_headers = { "X-Fireworks-Api-Key" = "fw_test_key" }\n',
+        );
+        await writeFile(customConfigPath, 'model = "gpt-5"\n');
+        await writeJson(codexHooksPathFor(defaultConfigPath), {
+          hooks: {
+            UserPromptSubmit: [
+              { hooks: [{ type: "command", command: "echo user-hook", timeout: 5 }] },
+            ],
+          },
+        });
+        await installCodexRateHook(defaultConfigPath, { dataDir });
+        await installCodexRateHook(customConfigPath, { passConfigPathArg: true, dataDir });
+
+        // Without rateHook opt-in, upgrade strips Nexus's hooks while keeping user hooks.
+        const removedNotes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          removedNotes.some((n) => n.includes("Removed Codex's experimental /rate hook") && n.includes("--experimental-rate")),
+          removedNotes.join("\n"),
+        );
+        const afterDefault = JSON.parse(await readFile(codexHooksPathFor(defaultConfigPath), "utf8"));
+        assert.equal(hasNexusCodexRateHook(afterDefault), false);
+        assert.equal(afterDefault.hooks.UserPromptSubmit[0].hooks[0].command, "echo user-hook");
+        assert.equal(existsSync(codexHooksPathFor(customConfigPath)), false);
+        assert.equal(
+          (await runHarnessForwardMigrations(home)).some((n) => n.includes("/rate hook")),
+          false,
+          "idempotent once removed",
+        );
+
+        // An external seed of `{ harnesses: { codex: { enabled: true, rateHook: true } } }`
+        // installs the hook on upgrade and keeps it across subsequent runs.
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks", rateHook: true } },
+        });
+        const installedNotes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          installedNotes.some((n) => n.includes("Experimental Codex rating hook is enabled")),
+          installedNotes.join("\n"),
+        );
+        const installedDoc = JSON.parse(await readFile(codexHooksPathFor(defaultConfigPath), "utf8"));
+        assert.equal(hasNexusCodexRateHook(installedDoc), true);
+        assert.equal(installedDoc.hooks.UserPromptSubmit[1].hooks[0].command, codexRateHookCommand());
+        assert.equal(
+          (await runHarnessForwardMigrations(home)).some((n) => n.includes("Experimental Codex rating hook")),
+          false,
+          "idempotent once installed",
+        );
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
+  });
+
+  it("reports a warning on upgrade when rateHook is opted in but hooks-backup or hooks.json is unusable", async () => {
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      await withTempHome("forward-migrate-codex-rate-skip-warn-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const dataDir = codexDataDir(home);
+        const hooksPath = codexHooksPathFor(defaultConfigPath);
+        const backupPath = codexHooksBackupPath(dataDir, defaultConfigPath);
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks", rateHook: true } },
+        });
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(dataDir, { recursive: true });
+        await writeFile(
+          defaultConfigPath,
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+        );
+        await writeFile(hooksPath, "{}\n");
+        await writeFile(backupPath, "{ not valid json");
+
+        const corruptBackupNotes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          corruptBackupNotes.includes(codexRateHookInstallWarning(hooksPath, "corrupt")),
+          corruptBackupNotes.join("\n"),
+        );
+        assert.equal(await readFile(hooksPath, "utf8"), "{}\n");
+
+        // Also emits a warning when hooks.json itself is malformed JSON.
+        await rm(backupPath, { force: true });
+        await writeFile(hooksPath, "{ invalid hooks json");
+        const invalidHooksNotes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          invalidHooksNotes.includes(codexRateHookInstallWarning(hooksPath, "invalid-json")),
+          invalidHooksNotes.join("\n"),
+        );
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
+  });
+
+  it("restores default hooks.json from a recorded --data-dir backup on un-opted upgrade and cleans extra backups", async () => {
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      await withTempHome("forward-migrate-codex-rate-datadir-backup-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const defaultDataDir = codexDataDir(home);
+        const customDataDir = path.join(home, "custom-codex-data");
+        const hooksPath = codexHooksPathFor(defaultConfigPath);
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks" } },
+        });
+        await recordHarnessCustomPath(
+          home,
+          "codex",
+          { configPath: path.resolve(defaultConfigPath), dataDir: path.resolve(customDataDir) },
+          true,
+        );
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await writeFile(hooksPath, "{}\n");
+        assert.equal(await installCodexRateHook(defaultConfigPath, { dataDir: customDataDir }), true);
+
+        // Also seed a managed-only backup in the default dataDir to verify extraOkBackupPaths cleanup.
+        const defaultBackupPath = codexHooksBackupPath(defaultDataDir, defaultConfigPath);
+        await mkdir(defaultDataDir, { recursive: true });
+        await writeJson(defaultBackupPath, {
+          configPath: path.resolve(defaultConfigPath),
+          hooksPath,
+          snapshot: null,
+          managed: true,
+        });
+
+        const notes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          notes.some((n) => n.includes("Removed Codex's experimental /rate hook")),
+          notes.join("\n"),
+        );
+        assert.equal(existsSync(hooksPath), true, "preexisting '{}' hooks.json must be restored, not unlinked");
+        assert.equal(await readFile(hooksPath, "utf8"), "{}\n");
+        assert.equal(existsSync(codexHooksBackupPath(customDataDir, defaultConfigPath)), false);
+        assert.equal(existsSync(defaultBackupPath), false);
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
+  });
+
+  it("only installs the Codex /rate hook on routed configs during upgrade, leaving an unrouted default profile untouched", async () => {
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      await withTempHome("forward-migrate-codex-rate-custom-only-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const customConfigPath = path.join(home, "work-codex", "config.toml");
+        await writeGlobalConfig(home, {
+          harnesses: {
+            codex: {
+              enabled: true,
+              provider: "fireworks",
+              rateHook: true,
+              customPaths: [{ configPath: path.resolve(customConfigPath) }],
+            },
+          },
+        });
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await writeFile(defaultConfigPath, 'model = "gpt-5"\n');
+        await writeFile(
+          customConfigPath,
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+        );
+
+        const notes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          notes.some((n) => n.includes("Experimental Codex rating hook is enabled")),
+          notes.join("\n"),
+        );
+        assert.equal(
+          existsSync(codexHooksPathFor(defaultConfigPath)),
+          false,
+          "unrouted default profile must not get a hooks.json",
+        );
+        const customHooks = JSON.parse(await readFile(codexHooksPathFor(customConfigPath), "utf8"));
+        assert.equal(hasNexusCodexRateHook(customHooks), true);
+        assert.equal(
+          customHooks.hooks.UserPromptSubmit[0].hooks[0].command,
+          codexRateHookCommand({ configPath: customConfigPath }),
+        );
+        assert.equal(
+          (await runHarnessForwardMigrations(home)).some((n) => n.includes("Experimental Codex rating hook")),
+          false,
+          "idempotent on subsequent upgrades",
+        );
+
+        // If custom profile is also unrouted (and default unrouted), upgrade installs nothing.
+        await rm(codexHooksPathFor(customConfigPath), { force: true });
+        await writeFile(customConfigPath, 'model = "gpt-5"\n');
+        const unroutedNotes = await runHarnessForwardMigrations(home);
+        assert.equal(unroutedNotes.some((n) => n.includes("Experimental Codex rating hook")), false);
+        assert.equal(existsSync(codexHooksPathFor(defaultConfigPath)), false);
+        assert.equal(existsSync(codexHooksPathFor(customConfigPath)), false);
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
+  });
+
+  it("preserves harnesses.codex.rateHook when written without an enabled key", async () => {
+    await withTempHome("global-cfg-ratehook-only-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await writeJson(path.join(home, ".nexus", "config.json"), {
+        harnesses: { codex: { rateHook: true } },
+      });
+      const cfg = await readGlobalConfig(home);
+      assert.equal(cfg.harnesses.codex?.enabled, false);
+      assert.equal(cfg.harnesses.codex?.rateHook, true);
+    });
+  });
+
+  it("skips a custom FIFO config path during opted-in Codex /rate upgrade without stalling", async () => {
+    if (process.platform === "win32") return;
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      await withTempHomeEnv("forward-migrate-codex-rate-fifo-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const fifoConfigPath = path.join(home, "fifo-codex", "config.toml");
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(path.dirname(fifoConfigPath), { recursive: true });
+        try {
+          execFileSync("mkfifo", [fifoConfigPath]);
+        } catch {
+          return;
+        }
+        await writeFile(
+          defaultConfigPath,
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+        );
+        await writeGlobalConfig(home, {
+          harnesses: {
+            codex: {
+              enabled: true,
+              provider: "fireworks",
+              rateHook: true,
+              customPaths: [{ configPath: path.resolve(fifoConfigPath) }],
+            },
+          },
+        });
+
+        const notes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          notes.some((n) => n.includes("Experimental Codex rating hook is enabled")),
+          notes.join("\n"),
+        );
+        assert.ok(
+          notes.some((n) => n.includes(codexRateHookInstallWarning(codexHooksPathFor(fifoConfigPath), "config-unsafe"))),
+          notes.join("\n"),
+        );
+        assert.equal(existsSync(codexHooksPathFor(fifoConfigPath)), false, "FIFO profile skipped without blocking");
+        const defaultHooks = JSON.parse(await readFile(codexHooksPathFor(defaultConfigPath), "utf8"));
+        assert.equal(hasNexusCodexRateHook(defaultHooks), true, "valid sibling profile still receives hook");
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
+  });
+
+  it(
+    "warns on opted-in Codex /rate upgrade when config.toml is unreadable",
+    { skip: process.platform === "win32" || process.getuid?.() === 0 },
+    async () => {
+      const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+      delete process.env[CODEX_RATE_HOOK_ENV];
+      try {
+        await withTempHomeEnv("forward-migrate-codex-rate-unreadable-config-", async (home) => {
+          const defaultConfigPath = codexConfigPath(home);
+          const hooksPath = codexHooksPathFor(defaultConfigPath);
+          await writeGlobalConfig(home, {
+            harnesses: { codex: { enabled: true, provider: "fireworks", rateHook: true } },
+          });
+          await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+          await writeFile(
+            defaultConfigPath,
+            'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+          );
+          await chmod(defaultConfigPath, 0o000);
+          try {
+            const result = await migrateCodexRateHookOptInOnUpgrade(home);
+            assert.deepEqual(result, {
+              action: "skipped",
+              hooksPath,
+              reason: "config-unreadable",
+              skipped: [{ hooksPath, reason: "config-unreadable" }],
+            });
+
+            const notes = await runHarnessForwardMigrations(home);
+            const expectedWarning = codexRateHookInstallWarning(hooksPath, "config-unreadable");
+            assert.match(expectedWarning, /could not read config\.toml/);
+            assert.ok(notes.includes(expectedWarning), notes.join("\n"));
+            assert.equal(existsSync(hooksPath), false, "hooks.json must not be created when config.toml is unreadable");
+          } finally {
+            await chmod(defaultConfigPath, 0o600).catch(() => {});
+          }
+        });
+      } finally {
+        if (prevRateHookEnv === undefined) {
+          delete process.env[CODEX_RATE_HOOK_ENV];
+        } else {
+          process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+        }
+      }
+    },
+  );
+
+  it("warns on opted-in Codex /rate upgrade when config.toml has malformed TOML or exceeds max size", async () => {
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      await withTempHomeEnv("forward-migrate-codex-rate-bad-config-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const hooksPath = codexHooksPathFor(defaultConfigPath);
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks", rateHook: true } },
+        });
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+
+        await writeFile(defaultConfigPath, "model_provider = [\n");
+        const invalidNotes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          invalidNotes.includes(codexRateHookInstallWarning(hooksPath, "config-invalid-toml")),
+          invalidNotes.join("\n"),
+        );
+        assert.equal(existsSync(hooksPath), false);
+
+        await writeFile(defaultConfigPath, `${"#".repeat(CODEX_CONFIG_MAX_BYTES + 1)}\n`);
+        const tooLargeNotes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          tooLargeNotes.includes(codexRateHookInstallWarning(hooksPath, "config-too-large")),
+          tooLargeNotes.join("\n"),
+        );
+        assert.equal(existsSync(hooksPath), false);
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
+  });
+
+  it("cleans healthy sibling Codex /rate hooks on un-opted upgrade even when default or an earlier custom backup is corrupt", async () => {
+    const prevRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
+    delete process.env[CODEX_RATE_HOOK_ENV];
+    try {
+      // 1. Corrupt backup on default profile must not block custom profile cleanup.
+      await withTempHomeEnv("forward-migrate-codex-rate-default-fail-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const customConfigPath = path.join(home, "healthy-custom", "config.toml");
+        const dataDir = codexDataDir(home);
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks" } },
+        });
+        await recordHarnessCustomPath(home, "codex", { configPath: customConfigPath }, true);
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await installCodexRateHook(defaultConfigPath, { dataDir });
+        await installCodexRateHook(customConfigPath, { passConfigPathArg: true, dataDir });
+        await writeFile(codexHooksBackupPath(dataDir, defaultConfigPath), "{ corrupt default backup");
+
+        await assert.rejects(() => migrateCodexRateHookOptInOnUpgrade(home), /corrupt/);
+        assert.equal(existsSync(codexHooksPathFor(defaultConfigPath)), true, "default hook with corrupt backup left intact");
+        assert.equal(existsSync(codexHooksPathFor(customConfigPath)), false, "healthy custom hook still cleaned");
+      });
+
+      // 2. Corrupt backup on first custom profile must not block default or sibling custom profile cleanup.
+      await withTempHomeEnv("forward-migrate-codex-rate-custom-fail-", async (home) => {
+        const defaultConfigPath = codexConfigPath(home);
+        const customBadPath = path.join(home, "bad-custom", "config.toml");
+        const customGoodPath = path.join(home, "good-custom", "config.toml");
+        const dataDir = codexDataDir(home);
+        await writeGlobalConfig(home, {
+          harnesses: { codex: { enabled: true, provider: "fireworks" } },
+        });
+        await recordHarnessCustomPath(home, "codex", { configPath: customBadPath }, true);
+        await recordHarnessCustomPath(home, "codex", { configPath: customGoodPath }, true);
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(path.dirname(customBadPath), { recursive: true });
+        await mkdir(path.dirname(customGoodPath), { recursive: true });
+        await installCodexRateHook(defaultConfigPath, { dataDir });
+        await installCodexRateHook(customBadPath, { passConfigPathArg: true, dataDir });
+        await installCodexRateHook(customGoodPath, { passConfigPathArg: true, dataDir });
+        await writeFile(codexHooksBackupPath(dataDir, customBadPath), "{ corrupt custom backup");
+
+        const notes = await runHarnessForwardMigrations(home);
+        assert.ok(
+          notes.includes("Couldn't update Codex's experimental /rate hook. Re-run nexus codex on."),
+          notes.join("\n"),
+        );
+        assert.equal(existsSync(codexHooksPathFor(defaultConfigPath)), false, "healthy default hook cleaned");
+        assert.equal(existsSync(codexHooksPathFor(customBadPath)), true, "custom hook with corrupt backup left intact");
+        assert.equal(existsSync(codexHooksPathFor(customGoodPath)), false, "healthy sibling custom hook still cleaned");
+      });
+    } finally {
+      if (prevRateHookEnv === undefined) {
+        delete process.env[CODEX_RATE_HOOK_ENV];
+      } else {
+        process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
+      }
+    }
   });
 });

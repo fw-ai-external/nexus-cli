@@ -5,6 +5,7 @@
  */
 import { spawn } from "node:child_process";
 import process from "node:process";
+import { SHELL_ONLY_KEY_STORE_ENV, withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
 import { keyExportArgv } from "../../cli/path.mjs";
 import { FIREWORKS_OPENAI_BASE_URL } from "../../fireworks/model-id.mjs";
 import { isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
@@ -29,27 +30,8 @@ const GATEWAY_PROBE_TIMEOUT_MS = 5_000;
 const KEY_EXPORT_RUN_TIMEOUT_MS = 10_000;
 // A key is well under 1 KiB; anything longer is not one.
 const KEY_EXPORT_MAX_OUTPUT_BYTES = 16 * 1024;
-// Key store settings only a shell sets. Codex started from the Dock, a
-// launcher or the ChatGPT app runs the export without them, so the check
-// does too.
-// That includes where the encrypted file store lives (XDG_*) and the
-// keyring library's own backend selector.
-const SHELL_ONLY_KEY_STORE_ENV = Object.freeze([
-  "KEYRING_FILE_MASTER_KEY",
-  "NEXUS_KEY_STORAGE",
-  "FIRECONNECT_KEY_STORAGE",
-  "FIRECONNECT_SECRET_BACKEND",
-  "TS_KEYRING_BACKEND",
-  "XDG_DATA_HOME",
-  "XDG_CONFIG_HOME",
-]);
-
-/** `env` without the shell-only key store settings. @param {NodeJS.ProcessEnv} env */
-export function withoutShellKeyStoreEnv(env) {
-  const out = { ...env };
-  for (const name of SHELL_ONLY_KEY_STORE_ENV) delete out[name];
-  return out;
-}
+// Shared with Claude's key helper check; re-exported for existing callers.
+export { withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
 
 /**
  * @typedef {"accepted" | "rejected" | "unknown"} GatewayKeyExportStatus

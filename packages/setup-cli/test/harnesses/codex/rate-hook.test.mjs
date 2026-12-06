@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { recordHarnessCustomPath } from "../../../lib/config/global-config.mjs";
+import { readGlobalConfig, recordHarnessCustomPath } from "../../../lib/config/global-config.mjs";
 import { HARNESS } from "../../../lib/harness/id.mjs";
 import {
   codexConfigPath,
@@ -20,6 +20,8 @@ import { tomlString } from "../../../lib/harnesses/codex/toml.mjs";
 import { keyExportArgv } from "../../../lib/cli/path.mjs";
 import { nodeFinderArgv } from "../../../lib/system/node-finder.mjs";
 import {
+  CODEX_RATE_HOOK_ENABLED_NOTE,
+  CODEX_RATE_HOOK_ENV,
   codexHooksBackupPath,
   codexHooksPathFor,
   codexRateHookCommand,
@@ -30,16 +32,22 @@ import {
   isNexusCodexRateHookCommand,
   parseCodexRatePrompt,
   removeCodexRateHook,
+  removeCustomCodexRateHooks,
+  resolveCodexRateHookOptIn,
   stripCodexRateHook,
   withCodexRateHook,
 } from "../../../lib/harnesses/codex/rate-hook.mjs";
-import { migrateCodexRateHookPathOnUpgrade } from "../../../lib/harnesses/codex/upgrade-migrations.mjs";
+import {
+  migrateCodexRateHookOptInOnUpgrade,
+  migrateCodexRateHookPathOnUpgrade,
+} from "../../../lib/harnesses/codex/upgrade-migrations.mjs";
 import { mintedKeyStatePath } from "../../../lib/keys/mint-api-key.mjs";
 import { resolveRateAccountId } from "../../../lib/ratings/hook-auth.mjs";
 import { MAX_SIGNALS_RESPONSE_BYTES, submitRatingSignal } from "../../../lib/ratings/rate-core.mjs";
-import { CAN_SYMLINK, isolatedProfileEnv, withTempHomeEnv } from "../../helpers.mjs";
+import { CAN_SYMLINK, isolatedProfileEnv, runCli, seedKeychainConfig, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
 
 const BIN_PATH = fileURLToPath(new URL("../../../bin/codex-rate-hook.mjs", import.meta.url));
+const RATE_PROMPT_PATH = fileURLToPath(new URL("../../../lib/harnesses/codex/rate-prompt.mjs", import.meta.url));
 const KEY_EXPORT_BIN_PATH = fileURLToPath(new URL("../../../bin/nexus-key-export.mjs", import.meta.url));
 const HOOK_AUTH_URL = new URL("../../../lib/ratings/hook-auth.mjs", import.meta.url).href;
 const SECRET_STORE_URL = new URL("../../../lib/keys/secret-store.mjs", import.meta.url).href;
@@ -202,6 +210,7 @@ describe("codex stateless /rate hook", () => {
         apiKey: "fw_test_codex_key_12345",
         modelId: "auto",
         catalogModelIds: ["auto"],
+        rateHook: true,
       });
       assert.equal(existsSync(hooksPath), true);
       const hooksDoc = JSON.parse(await readFile(hooksPath, "utf8"));
@@ -240,6 +249,7 @@ describe("codex stateless /rate hook", () => {
         dataDir,
         apiKey: "fw_test_codex_key_12345",
         modelId: "auto",
+        rateHook: true,
       });
       assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
       if (process.platform !== "win32") {
@@ -252,6 +262,7 @@ describe("codex stateless /rate hook", () => {
         dataDir,
         apiKey: "fw_test_codex_key_12345",
         modelId: "auto",
+        rateHook: true,
       });
 
       await disableCodexFireworks({ configPath, dataDir, wasEnabled: true });
@@ -273,6 +284,7 @@ describe("codex stateless /rate hook", () => {
         dataDir,
         apiKey: "fw_test_codex_key_12345",
         modelId: "auto",
+        rateHook: true,
       });
       await disableCodexFireworks({ configPath, dataDir, wasEnabled: true });
       assert.equal(await readFile(hooksPath, "utf8"), customRaw);
@@ -395,6 +407,7 @@ describe("codex stateless /rate hook", () => {
           dataDir,
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
+          rateHook: true,
         });
       } finally {
         console.log = origLog;
@@ -522,7 +535,7 @@ describe("codex stateless /rate hook", () => {
         await mkdir(path.dirname(configPath), { recursive: true });
         await writeFile(configPath, originalConfig);
 
-        await enableCodexFireworks({ configPath, dataDir, apiKey: "fw_test_codex_key_12345", modelId: "auto" });
+        await enableCodexFireworks({ configPath, dataDir, apiKey: "fw_test_codex_key_12345", modelId: "auto", rateHook: true });
         const routedConfig = await readFile(configPath, "utf8");
         await chmod(hooksPath, 0o000);
         try {
@@ -550,7 +563,7 @@ describe("codex stateless /rate hook", () => {
         await writeFile(hooksPath, '{"hooks":{"Stop":[]}}\n');
         await chmod(hooksPath, 0o000);
         try {
-          await enableCodexFireworks({ configPath, dataDir, apiKey: "fw_test_codex_key_12345", modelId: "auto" });
+          await enableCodexFireworks({ configPath, dataDir, apiKey: "fw_test_codex_key_12345", modelId: "auto", rateHook: true });
           assert.equal(existsSync(codexHooksBackupPath(dataDir, configPath)), false);
           await disableCodexFireworks({ configPath, dataDir, wasEnabled: true });
           assert.equal(await readFile(configPath, "utf8"), originalConfig, "config.toml restored despite unmanaged unreadable hooks.json");
@@ -625,7 +638,7 @@ describe("codex stateless /rate hook", () => {
       const originalConfig = 'model = "gpt-5"\n';
       await mkdir(path.dirname(configPath), { recursive: true });
       await writeFile(configPath, originalConfig);
-      await enableCodexFireworks({ configPath, dataDir, apiKey: "fw_test_codex_key_12345", modelId: "auto" });
+      await enableCodexFireworks({ configPath, dataDir, apiKey: "fw_test_codex_key_12345", modelId: "auto", rateHook: true });
       const routedConfig = await readFile(configPath, "utf8");
 
       await writeFile(hooksPath, "{ broken managed hooks.json");
@@ -1584,6 +1597,14 @@ describe("codex stateless /rate hook", () => {
         "$rate \\u0069\\u006e rates",
         "$rate \\u003f 1 : 2",
       ]) {
+        const completeExpr = await runCodexRateBin(
+          `{"prompt": "${rawExpr}", "session_id": "s1"}`,
+          { home },
+        );
+        assert.equal(completeExpr.code, 0, `complete ${rawExpr}`);
+        assert.equal(completeExpr.stdout, "", `complete ${rawExpr}`);
+        assert.equal(completeExpr.stderr, "", `complete ${rawExpr}`);
+
         const truncatedExpr = await runCodexRateBin(
           `{"prompt": "${rawExpr} ${"x".repeat(65 * 1024)}", "session_id": "s1"}`,
           { home },
@@ -1793,6 +1814,67 @@ describe("codex stateless /rate hook", () => {
       );
       assert.equal(spacedSlashSlowPartial.code, 0);
       assert.match(JSON.parse(spacedSlashSlowPartial.stdout).reason, /please try \$rate again\./);
+
+      // Zero-dependency fast path: without rate-hook.mjs, ordinary prompts and $rate operators
+      // pass silently while rate prompts fail closed with the matched command hint.
+      const minimalPkg = path.join(home, "minimal-pkg");
+      const minimalBin = path.join(minimalPkg, "bin", "codex-rate-hook.mjs");
+      await mkdir(path.join(minimalPkg, "bin"), { recursive: true });
+      await mkdir(path.join(minimalPkg, "lib", "system"), { recursive: true });
+      await mkdir(path.join(minimalPkg, "lib", "harnesses", "codex"), { recursive: true });
+      await copyFile(BIN_PATH, minimalBin);
+      await writeFile(path.join(minimalPkg, "lib", "system", "legacy-env.mjs"), "");
+      await copyFile(RATE_PROMPT_PATH, path.join(minimalPkg, "lib", "harnesses", "codex", "rate-prompt.mjs"));
+      await chmod(minimalBin, 0o755);
+
+      const minimalEnv = {
+        ...process.env,
+        ...isolatedProfileEnv(home),
+        HOME: home,
+        USERPROFILE: home,
+        NEXUS_TEST: "1",
+        NEXUS_RATINGS: "",
+      };
+      for (const silentPrompt of [
+        "ordinary prompt",
+        "$rate = 1; explain",
+        "$rate in rates",
+        "$rate ? 1 : 2",
+      ]) {
+        assert.equal(
+          execFileSync(process.execPath, [minimalBin], {
+            input: JSON.stringify({ prompt: silentPrompt, session_id: "s1" }),
+            env: minimalEnv,
+            encoding: "utf8",
+          }),
+          "",
+          silentPrompt,
+        );
+      }
+      assert.deepEqual(
+        JSON.parse(execFileSync(process.execPath, [minimalBin], {
+          input: JSON.stringify({ prompt: "/rate good", session_id: "s1" }),
+          env: minimalEnv,
+          encoding: "utf8",
+        })),
+        { decision: "block", reason: "Could not send rating right now — please try /rate again." },
+      );
+      assert.deepEqual(
+        JSON.parse(execFileSync(process.execPath, [minimalBin], {
+          input: JSON.stringify({ prompt: "$rate good", session_id: "s1" }),
+          env: minimalEnv,
+          encoding: "utf8",
+        })),
+        { decision: "block", reason: "Could not send rating right now — please try $rate again." },
+      );
+      assert.deepEqual(
+        JSON.parse(execFileSync(process.execPath, [minimalBin], {
+          input: JSON.stringify({ prompt: " /rate good", session_id: "s1" }),
+          env: minimalEnv,
+          encoding: "utf8",
+        })),
+        { decision: "block", reason: "Could not send rating right now — please try $rate again." },
+      );
     });
   });
 
@@ -2885,6 +2967,7 @@ describe("codex stateless /rate hook", () => {
       const installed = await installCodexRateHookWithStatus(configPath, { dataDir });
       assert.equal(installed.changed, true);
       assert.equal(installed.status, "installed");
+      assert.equal(installed.installed, true);
       assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
 
       assert.equal(await removeCodexRateHook(configPath, { dataDir }), true);
@@ -2910,7 +2993,7 @@ describe("codex stateless /rate hook", () => {
       // Corrupt backup JSON.
       await writeFile(backupPath, "{ not valid backup json");
       const corruptRes = await installCodexRateHookWithStatus(configPath, { dataDir });
-      assert.deepEqual(corruptRes, { changed: false, status: "skipped", reason: "corrupt", hooksPath });
+      assert.deepEqual(corruptRes, { changed: false, status: "skipped", reason: "corrupt", installed: false, hooksPath });
       assert.equal(await readFile(hooksPath, "utf8"), "{}\n");
 
       // Unreadable backup file.
@@ -2919,7 +3002,7 @@ describe("codex stateless /rate hook", () => {
         await chmod(backupPath, 0o000);
         try {
           const unreadableRes = await installCodexRateHookWithStatus(configPath, { dataDir });
-          assert.deepEqual(unreadableRes, { changed: false, status: "skipped", reason: "unreadable", hooksPath });
+          assert.deepEqual(unreadableRes, { changed: false, status: "skipped", reason: "unreadable", installed: false, hooksPath });
           assert.equal(await readFile(hooksPath, "utf8"), "{}\n");
         } finally {
           await chmod(backupPath, 0o600);
@@ -2933,7 +3016,7 @@ describe("codex stateless /rate hook", () => {
         await unlink(backupPath);
         await symlink(outside, backupPath);
         const unsafeRes = await installCodexRateHookWithStatus(configPath, { dataDir });
-        assert.deepEqual(unsafeRes, { changed: false, status: "skipped", reason: "unsafe", hooksPath });
+        assert.deepEqual(unsafeRes, { changed: false, status: "skipped", reason: "unsafe", installed: false, hooksPath });
         assert.equal(await readFile(hooksPath, "utf8"), "{}\n");
         await unlink(backupPath);
       }
@@ -3151,6 +3234,572 @@ describe("codex stateless /rate hook", () => {
         decision: "block",
         reason: "✓ Rating and feedback recorded ($0 tokens).",
       });
+    });
+  });
+
+  it("resolves Codex rating hook opt-in precedence (flag > env > config > false)", () => {
+    const cfgOn = { harnesses: { codex: { enabled: true, rateHook: true } } };
+    const cfgOff = { harnesses: { codex: { enabled: true } } };
+    assert.equal(resolveCodexRateHookOptIn({ env: {} }), false);
+    assert.equal(resolveCodexRateHookOptIn({ env: {}, config: cfgOff }), false);
+    assert.equal(resolveCodexRateHookOptIn({ env: {}, config: cfgOn }), true);
+    assert.equal(resolveCodexRateHookOptIn({ env: { [CODEX_RATE_HOOK_ENV]: "1" }, config: cfgOff }), true);
+    assert.equal(resolveCodexRateHookOptIn({ env: { [CODEX_RATE_HOOK_ENV]: "0" }, config: cfgOn }), false);
+    assert.equal(resolveCodexRateHookOptIn({ flag: true, env: { [CODEX_RATE_HOOK_ENV]: "0" }, config: cfgOff }), true);
+    assert.equal(resolveCodexRateHookOptIn({ flag: false, env: { [CODEX_RATE_HOOK_ENV]: "1" }, config: cfgOn }), false);
+  });
+
+  it("gates hooks.json behind --experimental-rate / NEXUS_CODEX_RATE_HOOK=1, persists opt-in, and cleans up on opt-out", async () => {
+    await withTempHomeEnv("codex-rate-optin-cli", async (home) => {
+      await seedKeychainConfig(home, "fw_test_codex_key_12345");
+      const hooksPath = codexHooksPathFor(codexConfigPath(home));
+
+      // Default `nexus codex on` must not install hooks.json or print the hook note.
+      const defaultOn = await runCli(["codex", "on"], { home });
+      assert.equal(defaultOn.code, 0, defaultOn.stderr);
+      assert.equal(existsSync(hooksPath), false, "default codex on leaves hooks.json absent");
+      assert.equal(defaultOn.stdout.includes(CODEX_RATE_HOOK_ENABLED_NOTE), false);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, undefined);
+
+      // `--experimental-rate` installs hooks.json, prints the note, and persists rateHook: true.
+      const optInOn = await runCli(["codex", "on", "--experimental-rate"], { home });
+      assert.equal(optInOn.code, 0, optInOn.stderr);
+      assert.equal(existsSync(hooksPath), true);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
+      assert.equal(optInOn.stdout.includes(CODEX_RATE_HOOK_ENABLED_NOTE), true);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, true);
+
+      // Plain re-on preserves the persisted opt-in and keeps hooks.json.
+      const plainReOn = await runCli(["codex", "on"], { home });
+      assert.equal(plainReOn.code, 0, plainReOn.stderr);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, true);
+
+      // `codex off` removes hooks.json while remembering rateHook: true across a later `codex on`.
+      const off = await runCli(["codex", "off"], { home });
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(existsSync(hooksPath), false);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, true);
+      const backOn = await runCli(["codex", "on"], { home });
+      assert.equal(backOn.code, 0, backOn.stderr);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
+
+      // `--no-experimental-rate` strips hooks.json while keeping Codex routed and clears rateHook.
+      const optOut = await runCli(["codex", "on", "--no-experimental-rate"], { home });
+      assert.equal(optOut.code, 0, optOut.stderr);
+      assert.equal(existsSync(hooksPath), false);
+      assert.equal(optOut.stdout.includes(CODEX_RATE_HOOK_ENABLED_NOTE), false);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.enabled, true);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, undefined);
+
+      // `NEXUS_CODEX_RATE_HOOK=1` opts in and persists; `=0` opts back out.
+      const envOn = await runCli(["codex", "on"], { home, env: { [CODEX_RATE_HOOK_ENV]: "1" } });
+      assert.equal(envOn.code, 0, envOn.stderr);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, true);
+
+      const envOff = await runCli(["codex", "on"], { home, env: { [CODEX_RATE_HOOK_ENV]: "0" } });
+      assert.equal(envOff.code, 0, envOff.stderr);
+      assert.equal(existsSync(hooksPath), false);
+      assert.equal((await readGlobalConfig(home)).harnesses.codex?.rateHook, undefined);
+
+      // Help output documents both the CLI flags and env var for `codex` and `chatgpt`.
+      for (const topic of ["codex", "chatgpt"]) {
+        const help = await runCli([topic, "help"], { home });
+        assert.equal(help.code, 0, help.stderr);
+        assert.match(help.stdout, /--experimental-rate/);
+        assert.match(help.stdout, /--no-experimental-rate/);
+        assert.match(help.stdout, /NEXUS_CODEX_RATE_HOOK=1/);
+      }
+    });
+  });
+
+  it("does not announce the rating hook as enabled under --experimental-rate when an external rate hook wins", async () => {
+    await withTempHomeEnv("codex-rate-external-notice", async (home) => {
+      await seedKeychainConfig(home, "fw_test_codex_key_12345");
+      const configPath = codexConfigPath(home);
+      const dataDir = codexDataDir(home);
+      const hooksPath = codexHooksPathFor(configPath);
+      await mkdir(path.dirname(configPath), { recursive: true });
+
+      // 1. External-only rate hook: status is "external", installed is false, no enabled note printed.
+      const externalOnly = {
+        hooks: {
+          UserPromptSubmit: [
+            { hooks: [{ type: "command", command: "node /usr/local/bin/codex-rate-hook.mjs --team example", timeout: 5 }] },
+          ],
+        },
+      };
+      await writeFile(hooksPath, `${JSON.stringify(externalOnly, null, 2)}\n`);
+      const externalStatus = await installCodexRateHookWithStatus(configPath, { dataDir });
+      assert.deepEqual(externalStatus, {
+        changed: false,
+        status: "external",
+        installed: false,
+        hooksPath,
+      });
+
+      const externalCli = await runCli(["codex", "on", "--experimental-rate"], { home });
+      assert.equal(externalCli.code, 0, externalCli.stderr);
+      assert.equal(externalCli.stdout.includes(CODEX_RATE_HOOK_ENABLED_NOTE), false, externalCli.stdout);
+      const afterExternal = JSON.parse(await readFile(hooksPath, "utf8"));
+      assert.equal(hasNexusCodexRateHook(afterExternal), false);
+      assert.equal(afterExternal.hooks.UserPromptSubmit.length, 1);
+
+      // 2. Mixed (old Nexus + external) hooks.json: Nexus entry is stripped, installed is false, no enabled note printed.
+      const mixedDoc = {
+        hooks: {
+          UserPromptSubmit: [
+            { hooks: [{ type: "command", command: "node /old/.fireconnect/bin/codex-rate-hook.mjs", timeout: 5 }] },
+            { hooks: [{ type: "command", command: "node /usr/local/bin/codex-rate-hook.mjs --team example", timeout: 5 }] },
+          ],
+        },
+      };
+      await writeFile(hooksPath, `${JSON.stringify(mixedDoc, null, 2)}\n`);
+      const mixedStatus = await installCodexRateHookWithStatus(configPath, { dataDir });
+      assert.deepEqual(mixedStatus, {
+        changed: true,
+        status: "stripped",
+        installed: false,
+        hooksPath,
+      });
+
+      await writeFile(hooksPath, `${JSON.stringify(mixedDoc, null, 2)}\n`);
+      const mixedCli = await runCli(["codex", "on", "--experimental-rate"], { home });
+      assert.equal(mixedCli.code, 0, mixedCli.stderr);
+      assert.equal(mixedCli.stdout.includes(CODEX_RATE_HOOK_ENABLED_NOTE), false, mixedCli.stdout);
+      const afterMixed = JSON.parse(await readFile(hooksPath, "utf8"));
+      assert.equal(hasNexusCodexRateHook(afterMixed), false);
+      assert.equal(afterMixed.hooks.UserPromptSubmit.length, 1);
+      assert.equal(
+        afterMixed.hooks.UserPromptSubmit[0].hooks[0].command,
+        "node /usr/local/bin/codex-rate-hook.mjs --team example",
+      );
+    });
+  });
+
+  it("restores a preexisting '{}' hooks.json from a recorded --data-dir backup on opt-out and removes extra backups", async () => {
+    await withTempHomeEnv("codex-rate-optout-datadir-backup", async (home) => {
+      await seedKeychainConfig(home, "fw_test_codex_key_12345");
+      const defaultConfigPath = codexConfigPath(home);
+      const defaultDataDir = codexDataDir(home);
+      const customDataDir = path.join(home, "custom-codex-data");
+      const hooksPath = codexHooksPathFor(defaultConfigPath);
+      await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+      await writeFile(defaultConfigPath, 'model = "gpt-5"\n');
+      await writeFile(hooksPath, "{}\n");
+
+      // Initial opt-in stored the preexisting '{}' snapshot in customDataDir.
+      await enableCodexFireworks({
+        configPath: defaultConfigPath,
+        dataDir: customDataDir,
+        home,
+        apiKey: "fw_test_codex_key_12345",
+        modelId: "auto",
+        rateHook: true,
+      });
+      await recordHarnessCustomPath(
+        home,
+        HARNESS.CODEX,
+        { configPath: path.resolve(defaultConfigPath), dataDir: path.resolve(customDataDir) },
+        true,
+      );
+      // Seed an extra managed-only backup in the default data dir to verify cleanup of extraOkBackupPaths.
+      const defaultBackupPath = codexHooksBackupPath(defaultDataDir, defaultConfigPath);
+      await mkdir(defaultDataDir, { recursive: true });
+      await writeFile(defaultBackupPath, JSON.stringify({
+        configPath: path.resolve(defaultConfigPath),
+        hooksPath,
+        snapshot: null,
+        managed: true,
+      }));
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(hooksPath, "utf8"))), true);
+
+      // Opt-out via CLI without --data-dir must consult customDataDir's snapshot and restore '{}', not unlink.
+      const optOut = await runCli(["codex", "on", "--no-experimental-rate"], { home });
+      assert.equal(optOut.code, 0, optOut.stderr);
+      assert.equal(existsSync(hooksPath), true, "preexisting '{}' hooks.json must be restored, not unlinked");
+      assert.equal(await readFile(hooksPath, "utf8"), "{}\n");
+      assert.equal(existsSync(codexHooksBackupPath(customDataDir, defaultConfigPath)), false);
+      assert.equal(existsSync(defaultBackupPath), false, "extra OK backup cleaned up");
+    });
+  });
+
+  it("removes Nexus /rate hooks across default and recorded custom profiles on opt-out from either profile", async () => {
+    await withTempHomeEnv("codex-rate-multiprofile-optout", async (home) => {
+      await seedKeychainConfig(home, "fw_test_codex_key_12345");
+      const defaultConfigPath = codexConfigPath(home);
+      const customAPath = path.join(home, "work-a", "config.toml");
+      const customBPath = path.join(home, "work-b", "config.toml");
+      const defaultHooksPath = codexHooksPathFor(defaultConfigPath);
+      const customAHooksPath = codexHooksPathFor(customAPath);
+      const customBHooksPath = codexHooksPathFor(customBPath);
+      await mkdir(path.dirname(customAPath), { recursive: true });
+      await mkdir(path.dirname(customBPath), { recursive: true });
+      await writeFile(customAHooksPath, "{}\n");
+
+      // Opt in on default and both custom profiles.
+      assert.equal((await runCli(["codex", "on", "--experimental-rate"], { home })).code, 0);
+      assert.equal((await runCli(["codex", "on", "--config-path", customAPath, "--experimental-rate"], { home })).code, 0);
+      assert.equal((await runCli(["codex", "on", "--config-path", customBPath, "--experimental-rate"], { home })).code, 0);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(defaultHooksPath, "utf8"))), true);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customAHooksPath, "utf8"))), true);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customBHooksPath, "utf8"))), true);
+
+      // 1. Opt-out from default profile removes hooks from default and both custom profiles (restoring '{}' on customA).
+      const optOutDefault = await runCli(["codex", "on", "--no-experimental-rate"], { home });
+      assert.equal(optOutDefault.code, 0, optOutDefault.stderr);
+      assert.equal(existsSync(defaultHooksPath), false);
+      assert.equal(existsSync(customAHooksPath), true);
+      assert.equal(await readFile(customAHooksPath, "utf8"), "{}\n");
+      assert.equal(existsSync(customBHooksPath), false);
+
+      // 2. Re-enable all three profiles, then opt out from customA: default, customA, and customB are all cleared.
+      assert.equal((await runCli(["codex", "on", "--experimental-rate"], { home })).code, 0);
+      assert.equal((await runCli(["codex", "on", "--config-path", customAPath, "--experimental-rate"], { home })).code, 0);
+      assert.equal((await runCli(["codex", "on", "--config-path", customBPath, "--experimental-rate"], { home })).code, 0);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(defaultHooksPath, "utf8"))), true);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customAHooksPath, "utf8"))), true);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customBHooksPath, "utf8"))), true);
+
+      const optOutCustom = await runCli(["codex", "on", "--config-path", customAPath, "--no-experimental-rate"], { home });
+      assert.equal(optOutCustom.code, 0, optOutCustom.stderr);
+      assert.equal(existsSync(defaultHooksPath), false, "default profile hook removed on custom-profile opt-out");
+      assert.equal(existsSync(customAHooksPath), true);
+      assert.equal(await readFile(customAHooksPath, "utf8"), "{}\n");
+      assert.equal(existsSync(customBHooksPath), false, "sibling custom profile hook removed on custom-profile opt-out");
+    });
+  });
+
+  it("ignores Windows UNC targets and UNC dataDirs during hook inspection, backup reads, and custom-hook cleanup without probing", async () => {
+    await withTempHomeEnv("codex-rate-win-unc-cleanup", async (home) => {
+      const dataDir = codexDataDir(home);
+      const victimConfig = path.join(home, "unc-victim", "config.toml");
+      const victimHooks = codexHooksPathFor(victimConfig);
+      const viaUncDataConfig = path.join(home, "via-unc-datadir", "config.toml");
+      const viaUncDataHooks = codexHooksPathFor(viaUncDataConfig);
+      const uncDataDir = path.join(home, "unc-data-dir");
+      const localCustomConfig = path.join(home, "local-custom", "config.toml");
+      const localCustomHooks = codexHooksPathFor(localCustomConfig);
+      await mkdir(path.dirname(victimConfig), { recursive: true });
+      await mkdir(path.dirname(viaUncDataConfig), { recursive: true });
+      await mkdir(path.dirname(localCustomConfig), { recursive: true });
+      await mkdir(dataDir, { recursive: true });
+      await mkdir(uncDataDir, { recursive: true });
+
+      const nexusHookJson = `${JSON.stringify({
+        hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: codexRateHookCommand(), timeout: 5 }] }] },
+      }, null, 2)}\n`;
+      await writeFile(victimHooks, nexusHookJson);
+      await writeFile(viaUncDataHooks, nexusHookJson);
+      await writeFile(localCustomHooks, nexusHookJson);
+
+      // Leading "/" turns POSIX "/tmp/..." into "//tmp/..." (and strips drive letters on Windows)
+      // so the simulated UNC paths always start with "//" on every OS, yet WOULD resolve to the
+      // real file on POSIX if the UNC guard failed before path.resolve/lstat/readdir.
+      const toDoubleSlashPath = (p) => (
+        p.startsWith("/")
+          ? `/${p}`
+          : `//${p.replace(/^(?:[\\/]{2}|[A-Za-z]:[\\/]?)/, "").replaceAll("\\", "/")}`
+      );
+      const posixDoubleSlashVictimConfig = toDoubleSlashPath(victimConfig);
+      const posixDoubleSlashUncDataDir = toDoubleSlashPath(uncDataDir);
+
+      // Backup inside uncDataDir pointing to viaUncDataConfig (must never be discovered via readdir of UNC dataDir).
+      await writeFile(
+        codexHooksBackupPath(uncDataDir, viaUncDataConfig),
+        JSON.stringify({
+          configPath: viaUncDataConfig,
+          hooksPath: viaUncDataHooks,
+          snapshot: { existed: false, raw: "", mode: null },
+        }),
+      );
+      // Poisoned backups inside local dataDir containing UNC targets.
+      const poisonedUncBackup1 = path.join(dataDir, "hooks-backup.1111111111111111.json");
+      const poisonedUncBackup2 = path.join(dataDir, "hooks-backup.2222222222222222.json");
+      await writeFile(poisonedUncBackup1, JSON.stringify({
+        configPath: "\\\\attacker\\share\\config.toml",
+        hooksPath: "\\\\attacker\\share\\hooks.json",
+        snapshot: { existed: false, raw: "", mode: null },
+      }));
+      await writeFile(poisonedUncBackup2, JSON.stringify({
+        configPath: posixDoubleSlashVictimConfig,
+        hooksPath: toDoubleSlashPath(victimHooks),
+        snapshot: { existed: false, raw: "", mode: null },
+      }));
+      await writeFile(
+        codexHooksBackupPath(dataDir, localCustomConfig),
+        JSON.stringify({
+          configPath: localCustomConfig,
+          hooksPath: localCustomHooks,
+          snapshot: { existed: false, raw: "", mode: null },
+        }),
+      );
+
+      // Record both UNC and local entries directly in ~/.nexus/config.json.
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await writeFile(path.join(home, ".nexus", "config.json"), JSON.stringify({
+        harnesses: {
+          codex: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [
+              { configPath: "\\\\attacker\\share\\config.toml", dataDir: "\\\\attacker\\share\\data" },
+              { configPath: "\\\\?\\UNC\\server\\share\\config.toml", dataDir: "\\\\.\\UNC\\server\\share\\data" },
+              { configPath: posixDoubleSlashVictimConfig, dataDir: posixDoubleSlashUncDataDir },
+              { configPath: localCustomConfig },
+            ],
+          },
+        },
+      }));
+
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+           const {
+             inspectCodexHooksFile,
+             isWindowsUncPath,
+             readHooksBackup,
+             removeCustomCodexRateHooks,
+           } = await import(${JSON.stringify(CODEX_RATE_HOOK_URL)});
+           const uncSamples = [
+             "\\\\\\\\attacker\\\\share\\\\config.toml",
+             "//attacker/share/config.toml",
+             "\\\\\\\\?\\\\UNC\\\\server\\\\share\\\\config.toml",
+             "//?/UNC/server/share/config.toml",
+             "\\\\\\\\.\\\\UNC\\\\server\\\\share\\\\config.toml",
+             "\\\\/attacker/share/config.toml",
+             "/\\\\attacker\\\\share\\\\config.toml",
+             " \\\\\\\\attacker\\\\share\\\\config.toml",
+           ];
+           const localSamples = [
+             "C:\\\\Users\\\\example\\\\.codex\\\\config.toml",
+             "\\\\\\\\?\\\\C:\\\\Users\\\\example\\\\.codex\\\\config.toml",
+             "\\\\\\\\.\\\\C:\\\\Users\\\\example\\\\.codex\\\\config.toml",
+             "//?/C:/Users/example/.codex/config.toml",
+           ];
+           const uncFlags = uncSamples.map((p) => isWindowsUncPath(p));
+           const localFlags = localSamples.map((p) => isWindowsUncPath(p));
+           const inspectedUnc = await inspectCodexHooksFile(${JSON.stringify(posixDoubleSlashVictimConfig)});
+           const backupUncPath = await readHooksBackup(${JSON.stringify(toDoubleSlashPath(poisonedUncBackup1))}, "");
+           const backupUncTarget = await readHooksBackup(${JSON.stringify(poisonedUncBackup1)}, "");
+           const removed = await removeCustomCodexRateHooks(${JSON.stringify(home)}, {
+             defaultConfigPath: ${JSON.stringify(codexConfigPath(home))},
+             dataDir: ${JSON.stringify(dataDir)},
+           });
+           process.stdout.write(JSON.stringify({
+             uncFlags,
+             localFlags,
+             inspectedUnc,
+             backupUncPath,
+             backupUncTarget,
+             removed,
+           }));`,
+        ],
+        { env: { ...process.env, ...isolatedProfileEnv(home), NEXUS_TEST: "1" }, encoding: "utf8" },
+      );
+      const parsed = JSON.parse(out);
+      assert.equal(parsed.uncFlags.every(Boolean), true, "every UNC pattern rejected on win32");
+      assert.equal(parsed.localFlags.every((flag) => flag === false), true, "local Windows drive paths allowed on win32");
+      assert.deepEqual(parsed.inspectedUnc, { status: "unsafe-dir", dir: "", target: "" });
+      assert.deepEqual(parsed.backupUncPath, { status: "unsafe", reason: "unc-path" });
+      assert.deepEqual(parsed.backupUncTarget, { status: "unsafe", reason: "unc-path" });
+      assert.equal(parsed.removed, true, "local custom profile still cleaned");
+      assert.equal(existsSync(localCustomHooks), false, "local custom hook removed");
+      assert.equal(await readFile(victimHooks, "utf8"), nexusHookJson, "UNC target hook never probed or modified");
+      assert.equal(await readFile(viaUncDataHooks, "utf8"), nexusHookJson, "UNC dataDir never scanned via readdir");
+    });
+  });
+
+  it("restores a shared preexisting empty hooks.json when opting out via an alternate config in the same directory", async () => {
+    await withTempHomeEnv("codex-rate-shared-hooks-restore", async (home) => {
+      await seedKeychainConfig(home, "fw_test_codex_key_12345");
+      const defaultConfigPath = codexConfigPath(home);
+      const altConfigPath = path.join(path.dirname(defaultConfigPath), "alt-config.toml");
+      const sharedHooksPath = codexHooksPathFor(defaultConfigPath);
+      const defaultDataDir = codexDataDir(home);
+      const customDataDir = path.join(home, "custom-shared-data");
+      await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+      await writeFile(defaultConfigPath, 'model = "gpt-5"\n');
+      await writeFile(altConfigPath, 'model = "gpt-5"\n');
+      await writeFile(sharedHooksPath, "{}\n");
+
+      // 1. Default profile opts in first (recording the preexisting '{}' snapshot), then alternate config in the same dir opts in.
+      assert.equal((await runCli(["codex", "on", "--experimental-rate"], { home })).code, 0);
+      assert.equal((await runCli(["codex", "on", "--config-path", altConfigPath, "--experimental-rate"], { home })).code, 0);
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(sharedHooksPath, "utf8"))), true);
+
+      // Opting out via the alternate config must match the shared hooksPath snapshot and restore '{}', not unlink hooks.json.
+      const optOutAlt = await runCli(["codex", "on", "--config-path", altConfigPath, "--no-experimental-rate"], { home });
+      assert.equal(optOutAlt.code, 0, optOutAlt.stderr);
+      assert.equal(existsSync(sharedHooksPath), true, "shared preexisting '{}' hooks.json must be restored, not unlinked");
+      assert.equal(await readFile(sharedHooksPath, "utf8"), "{}\n");
+      assert.equal(existsSync(codexHooksBackupPath(defaultDataDir, defaultConfigPath)), false);
+      assert.equal(existsSync(codexHooksBackupPath(defaultDataDir, altConfigPath)), false);
+
+      // 2. Same guarantee in reverse across candidate dataDirs: alternate config opts in first with a custom --data-dir,
+      //    and default config opts out without --data-dir.
+      assert.equal(
+        (await runCli(["codex", "on", "--config-path", altConfigPath, "--data-dir", customDataDir, "--experimental-rate"], { home })).code,
+        0,
+      );
+      assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(sharedHooksPath, "utf8"))), true);
+      const optOutDefaultCrossDir = await runCli(["codex", "on", "--no-experimental-rate"], { home });
+      assert.equal(optOutDefaultCrossDir.code, 0, optOutDefaultCrossDir.stderr);
+      assert.equal(existsSync(sharedHooksPath), true, "shared preexisting '{}' hooks.json restored across candidate dataDirs");
+      assert.equal(await readFile(sharedHooksPath, "utf8"), "{}\n");
+      assert.equal(existsSync(codexHooksBackupPath(customDataDir, altConfigPath)), false);
+
+      // 3. Direct removeCodexRateHook on altConfigPath also matches defaultConfigPath's shared hooksPath snapshot in dataDir.
+      assert.equal(await installCodexRateHook(defaultConfigPath, { dataDir: defaultDataDir }), true);
+      assert.equal(await removeCodexRateHook(altConfigPath, { dataDir: defaultDataDir }), true);
+      assert.equal(existsSync(sharedHooksPath), true, "direct removeCodexRateHook restores shared preexisting '{}' hooks.json");
+      assert.equal(await readFile(sharedHooksPath, "utf8"), "{}\n");
+      assert.equal(existsSync(codexHooksBackupPath(defaultDataDir, defaultConfigPath)), false);
+    });
+  });
+
+  it("includes --config-path in the installed hook command whenever --home differs from ambient process.env.HOME", async () => {
+    await withTempHomeEnv("codex-rate-ambient-home", async (ambientHome) => {
+      await withTempHome("codex-rate-override-home", async (overrideHome) => {
+        await seedKeychainConfig(ambientHome, "fw_ambient_key_12345");
+        await seedKeychainConfig(overrideHome, "fw_override_key_67890");
+        const overrideConfigPath = codexConfigPath(overrideHome);
+        const overrideHooksPath = codexHooksPathFor(overrideConfigPath);
+
+        // Run CLI with HOME=ambientHome and --home overrideHome: installed command must pass --config-path.
+        const cliOn = await runCli(["codex", "on", "--home", overrideHome, "--experimental-rate"], {
+          home: ambientHome,
+        });
+        assert.equal(cliOn.code, 0, cliOn.stderr);
+        const hooksDoc = JSON.parse(await readFile(overrideHooksPath, "utf8"));
+        const installedCmd = hooksDoc.hooks.UserPromptSubmit[0].hooks[0].command;
+        assert.equal(installedCmd, codexRateHookCommand({ configPath: overrideConfigPath }));
+        assert.match(installedCmd, /--config-path/);
+
+        // Direct enableCodexFireworks with home !== process.env.HOME also passes --config-path.
+        await unlink(overrideHooksPath);
+        await enableCodexFireworks({
+          configPath: overrideConfigPath,
+          dataDir: codexDataDir(overrideHome),
+          home: overrideHome,
+          apiKey: "fw_override_key_67890",
+          modelId: "auto",
+          rateHook: true,
+        });
+        const directDoc = JSON.parse(await readFile(overrideHooksPath, "utf8"));
+        assert.equal(
+          directDoc.hooks.UserPromptSubmit[0].hooks[0].command,
+          codexRateHookCommand({ configPath: overrideConfigPath }),
+        );
+
+        // Upgrade path migrations targeting overrideHome while process.env.HOME === ambientHome must also keep --config-path.
+        await writeFile(overrideHooksPath, `${JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [
+              { hooks: [{ type: "command", command: "node /old/.fireconnect/bin/codex-rate-hook.mjs", timeout: 5 }] },
+            ],
+          },
+        }, null, 2)}\n`);
+        assert.equal(await migrateCodexRateHookPathOnUpgrade(overrideHome), true);
+        const repointedDoc = JSON.parse(await readFile(overrideHooksPath, "utf8"));
+        assert.equal(
+          repointedDoc.hooks.UserPromptSubmit[0].hooks[0].command,
+          codexRateHookCommand({ configPath: overrideConfigPath }),
+        );
+
+        // Opt-in upgrade migration targeting overrideHome while env.HOME === ambientHome must pass --config-path.
+        await unlink(overrideHooksPath);
+        const migrated = await migrateCodexRateHookOptInOnUpgrade(overrideHome, {
+          env: { HOME: ambientHome },
+        });
+        assert.equal(migrated?.action, "installed");
+        const migratedDoc = JSON.parse(await readFile(overrideHooksPath, "utf8"));
+        assert.equal(
+          migratedDoc.hooks.UserPromptSubmit[0].hooks[0].command,
+          codexRateHookCommand({ configPath: overrideConfigPath }),
+        );
+      });
+    });
+  });
+
+  it("never crosses home boundaries on opt-out when --home differs from HOME or home is omitted", async () => {
+    await withTempHomeEnv("codex-rate-optout-ambient", async (ambientHome) => {
+      await withTempHome("codex-rate-optout-target", async (targetHome) => {
+        await seedKeychainConfig(ambientHome, "fw_ambient_key_12345");
+        await seedKeychainConfig(targetHome, "fw_target_key_67890");
+        const ambientConfigPath = codexConfigPath(ambientHome);
+        const ambientHooksPath = codexHooksPathFor(ambientConfigPath);
+        const ambientDataDir = codexDataDir(ambientHome);
+        const targetConfigPath = codexConfigPath(targetHome);
+        const targetCustomPath = path.join(targetHome, "custom-codex", "config.toml");
+        const targetHooksPath = codexHooksPathFor(targetConfigPath);
+        const targetCustomHooksPath = codexHooksPathFor(targetCustomPath);
+
+        // Enable approved hook in ambientHome and in targetHome (default + custom).
+        assert.equal((await runCli(["codex", "on", "--experimental-rate"], { home: ambientHome })).code, 0);
+        assert.equal((await runCli(["codex", "on", "--home", targetHome, "--experimental-rate"], { home: ambientHome })).code, 0);
+        assert.equal(
+          (await runCli(["codex", "on", "--home", targetHome, "--config-path", targetCustomPath, "--experimental-rate"], { home: ambientHome })).code,
+          0,
+        );
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(ambientHooksPath, "utf8"))), true);
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(targetHooksPath, "utf8"))), true);
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(targetCustomHooksPath, "utf8"))), true);
+
+        // 1. CLI opt-out with --home targetHome clears targetHome's profiles and leaves ambientHome untouched.
+        const cliOptOut = await runCli(["codex", "on", "--home", targetHome, "--no-experimental-rate"], {
+          home: ambientHome,
+        });
+        assert.equal(cliOptOut.code, 0, cliOptOut.stderr);
+        assert.equal(existsSync(targetHooksPath), false, "target default hook removed");
+        assert.equal(existsSync(targetCustomHooksPath), false, "target custom hook removed");
+        assert.equal(existsSync(ambientHooksPath), true, "ambient HOME hook preserved");
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(ambientHooksPath, "utf8"))), true);
+
+        // 2. Direct enableCodexFireworks with home omitted, configPath outside HOME, and dataDir inside HOME
+        //    must remove only configPath's hook without touching ambient HOME's approved hook.
+        await installCodexRateHook(targetConfigPath, { passConfigPathArg: true, dataDir: ambientDataDir });
+        assert.equal(existsSync(targetHooksPath), true);
+        await enableCodexFireworks({
+          configPath: targetConfigPath,
+          dataDir: ambientDataDir,
+          apiKey: "fw_target_key_67890",
+          modelId: "auto",
+          rateHook: false,
+        });
+        assert.equal(existsSync(targetHooksPath), false, "explicit target hook removed");
+        assert.equal(existsSync(ambientHooksPath), true, "ambient HOME hook not removed across home boundary");
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(ambientHooksPath, "utf8"))), true);
+      });
+    });
+  });
+
+  it("continues cleaning healthy sibling profiles in removeCustomCodexRateHooks before rethrowing the first error", async () => {
+    await withTempHomeEnv("codex-rate-custom-sibling-cleanup", async (home) => {
+      const dataDir = codexDataDir(home);
+      const customBadConfig = path.join(home, "custom-bad", "config.toml");
+      const customGoodConfig = path.join(home, "custom-good", "config.toml");
+      const badHooksPath = codexHooksPathFor(customBadConfig);
+      const goodHooksPath = codexHooksPathFor(customGoodConfig);
+      await mkdir(path.dirname(customBadConfig), { recursive: true });
+      await mkdir(path.dirname(customGoodConfig), { recursive: true });
+      await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customBadConfig }, true);
+      await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customGoodConfig }, true);
+
+      await installCodexRateHook(customBadConfig, { passConfigPathArg: true, dataDir });
+      await installCodexRateHook(customGoodConfig, { passConfigPathArg: true, dataDir });
+      await writeFile(codexHooksBackupPath(dataDir, customBadConfig), "{ corrupt json");
+
+      await assert.rejects(
+        () => removeCustomCodexRateHooks(home, { defaultConfigPath: codexConfigPath(home), dataDir }),
+        /corrupt/,
+      );
+      assert.equal(existsSync(badHooksPath), true, "profile with corrupt backup left intact");
+      assert.equal(existsSync(goodHooksPath), false, "healthy sibling custom profile still cleaned");
     });
   });
 });

@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { NODE_CODE_LOADING_ENV } from "../../lib/system/node-finder.mjs";
 
 import {
+  HELPER_KEY_MS,
+  HELPER_TIMEOUT_MS,
+  HELPER_BLANK_ENV,
+  HELPER_MAX_NODES,
+  helperNodeCandidates,
+  keyFromNexusHelper,
   MAX_RESPONSE_CHARS,
   MOCK_API_KEY,
   fetchBoostStatus,
@@ -305,5 +312,101 @@ describe("reading the status", () => {
     assert.equal(sanitizeReason("Hi\u001b[31m there\nnow\u202e!"), "Hi [31m there now !");
     assert.equal(sanitizeReason(42), "");
     assert.equal(sanitizeReason("x".repeat(500)).length, 200);
+  });
+});
+
+describe("the key from Nexus's apiKeyHelper", () => {
+  const ARGV = ["/usr/bin/node", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"];
+  const KEY = "fw_example_helper_key";
+  const runner = (result) => {
+    const calls = [];
+    const run = async (argv, init) => {
+      calls.push({ argv, init });
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    return { run, calls };
+  };
+
+  test("runs the export as the argv given, with no shell, with a deadline, and reads the key it prints", async () => {
+    const { run, calls } = runner({ exitCode: 0, stdout: `${KEY}\n` });
+    const got = await keyFromNexusHelper({ run, argv: ARGV, now: 1_000 });
+    assert.equal(got.key, KEY);
+    assert.equal(got.outcome, "");
+    assert.deepEqual(calls, [{ argv: ARGV, init: { timeoutMs: HELPER_TIMEOUT_MS, env: { ...HELPER_BLANK_ENV } } }],
+      "code-loading variables blank, so a project's settings can't load code into it");
+    assert.deepEqual(Object.keys(HELPER_BLANK_ENV), [...NODE_CODE_LOADING_ENV], "the same list as the node finder clears");
+    assert.ok(Object.values(HELPER_BLANK_ENV).every((value) => value === ""));
+  });
+
+  test("falls back only to Nodes in places the user owns, never PATH", () => {
+    const home = "/home/example";
+    const candidates = helperNodeCandidates(ARGV, { nvmVersions: ["v20.11.0", "v22.3.0", "v24.22.0", "v24.9.1", "system", "../../evil"] });
+    assert.deepEqual(candidates, [
+      "/usr/bin/node",
+      `${home}/.nvm/versions/node/v24.22.0/bin/node`,
+      `${home}/.nvm/versions/node/v24.9.1/bin/node`,
+      `${home}/.nvm/versions/node/v22.3.0/bin/node`,
+      `${home}/.local/share/fnm/aliases/default/bin/node`,
+      `${home}/Library/Application Support/fnm/aliases/default/bin/node`,
+      "/opt/homebrew/bin/node",
+      "/usr/local/bin/node",
+    ], "recorded first; Node 22+ only; no relative names");
+    assert.deepEqual(helperNodeCandidates(["C:\\Program Files\\nodejs\\node.exe", "C:\\n\\nexus-key-export.mjs"]), ["C:\\Program Files\\nodejs\\node.exe"]);
+    assert.deepEqual(helperNodeCandidates(["/usr/local/bin/node", "/opt/x/nexus-key-export.mjs", "key", "export", "--stored-only"]), [
+      "/usr/local/bin/node", "/opt/homebrew/bin/node", "/usr/bin/node",
+    ], "no --home: no per-user places");
+  });
+
+  test("reuses a key for five minutes, only for the same argv", async () => {
+    const first = runner({ exitCode: 0, stdout: KEY });
+    const { cache } = await keyFromNexusHelper({ run: first.run, argv: ARGV, now: 1_000 });
+    const again = runner({ exitCode: 0, stdout: "fw_other" });
+    assert.equal((await keyFromNexusHelper({ run: again.run, argv: ARGV, now: 1_000 + HELPER_KEY_MS - 1, cache })).key, KEY);
+    assert.equal(again.calls.length, 0, "served from the cache");
+    const moved = ["/usr/local/bin/node", ...ARGV.slice(1)];
+    assert.equal((await keyFromNexusHelper({ run: again.run, argv: moved, now: 1_001, cache })).key, "fw_other", "another argv runs");
+    assert.equal((await keyFromNexusHelper({ run: again.run, argv: ARGV, now: 1_000 + HELPER_KEY_MS, cache })).key, "fw_other", "an expired key runs again");
+  });
+
+  test("tries the next existing Node when one can't run the export, and looks them up only when it runs", async () => {
+    const calls = [];
+    const run = async (argv) => {
+      calls.push(argv[0]);
+      if (argv[0] === "/opt/homebrew/bin/node") return { exitCode: 1, stdout: "" };
+      return { exitCode: 0, stdout: KEY };
+    };
+    let lookups = 0;
+    const nodes = async () => {
+      lookups += 1;
+      return ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+    };
+    const got = await keyFromNexusHelper({ run, argv: ARGV, nodes, now: 1_000 });
+    assert.equal(got.key, KEY);
+    assert.deepEqual(calls, ["/opt/homebrew/bin/node", "/usr/local/bin/node"], "an old Node first, then a working one");
+    assert.deepEqual(got.cache.argv, ARGV, "cached under the helper's own argv");
+    await keyFromNexusHelper({ run, argv: ARGV, nodes, now: 1_001, cache: got.cache });
+    assert.equal(lookups, 1, "a cached key needs no lookup");
+
+    const none = await keyFromNexusHelper({ run, argv: ARGV, nodes: [], now: 1 });
+    assert.deepEqual([none.key, none.outcome], ["", "no Node.js found to run Nexus's key helper"]);
+    const capped = [];
+    await keyFromNexusHelper({
+      run: async (argv) => (capped.push(argv[0]), { exitCode: 1, stdout: "" }),
+      argv: ARGV,
+      nodes: ["/a/node", "/b/node", "/c/node", "/d/node", "/e/node", "/f/node"],
+      now: 1,
+    });
+    assert.equal(capped.length, HELPER_MAX_NODES, "a bounded number of tries per check");
+  });
+
+  test("a failed run gives no key and says why, without the output", async () => {
+    const exited = await keyFromNexusHelper({ run: runner({ exitCode: 1, stdout: KEY }).run, argv: ARGV, now: 1 });
+    assert.deepEqual([exited.key, exited.outcome], ["", "Nexus's key helper exited 1"]);
+    const junk = await keyFromNexusHelper({ run: runner({ exitCode: 0, stdout: "No Fireworks API key found." }).run, argv: ARGV, now: 1 });
+    assert.deepEqual([junk.key, junk.outcome], ["", "Nexus's key helper printed no Fireworks key"]);
+    const threw = await keyFromNexusHelper({ run: runner(new Error("aborted: still running after 15000ms")).run, argv: ARGV, now: 1 });
+    assert.deepEqual([threw.key, threw.outcome], ["", "Nexus's key helper didn't finish"]);
+    assert.equal(threw.cache.outcome, threw.outcome, "the cached miss keeps its reason");
   });
 });
