@@ -211,6 +211,11 @@ export function parseDemoArgs(rest, ctx, { deprecated = false } = {}) {
     throw new Error("--providers/--reset apply only to `nexus auto`. Run: nexus auto --help");
   }
 
+  if (ctx.experimentalRate !== undefined) {
+    const flag = ctx.experimentalRate ? "--experimental-rate" : "--no-experimental-rate";
+    throw new Error(`${flag} applies only to \`nexus codex on\`. Run: nexus help`);
+  }
+
   if (ctx.clean) {
     return { kind: "demo", ctx, deprecated };
   }

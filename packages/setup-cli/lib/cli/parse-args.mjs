@@ -58,6 +58,7 @@ const KNOWN_FLAGS = [
   "--account", "--account-type", "--anthropic", "--openai", "--paste", "--browser", "--no-open", "--signup", "--select-account", "--revoke", "--with-token",
   "--paste-code",
   "--interactive", "--non-interactive", "--client-id", "--client-secret",
+  "--experimental-rate", "--no-experimental-rate",
 ];
 
 function helpHint(harnessId = "") {
@@ -136,6 +137,7 @@ export function createBaseContext() {
     selectAccount: "",
     account: "",
     onboardingMode: "auto",
+    experimentalRate: undefined,
     providers: "",
     providersFromFlag: false,
     autoReset: false,
@@ -238,6 +240,18 @@ export function applyGlobalFlag(ctx, arg, next) {
         throw new Error("--interactive and --non-interactive cannot be used together");
       }
       ctx.onboardingMode = "skip";
+      return false;
+    case "--experimental-rate":
+      if (ctx.experimentalRate === false) {
+        throw new Error("--experimental-rate and --no-experimental-rate cannot be used together");
+      }
+      ctx.experimentalRate = true;
+      return false;
+    case "--no-experimental-rate":
+      if (ctx.experimentalRate === true) {
+        throw new Error("--experimental-rate and --no-experimental-rate cannot be used together");
+      }
+      ctx.experimentalRate = false;
       return false;
     case "--providers": ctx.providers = requireValue(arg, next); ctx.providersFromFlag = true; return true;
     case "--reset": ctx.autoReset = true; return false;
@@ -470,6 +484,10 @@ export function parseCli(argv) {
       const flag = ctx.onboardingMode === "prompt" ? "--interactive" : "--non-interactive";
       throw new Error(`${flag} applies only to \`nexus claude on\`. Run: nexus help`);
     }
+    if (ctx.experimentalRate !== undefined) {
+      const flag = ctx.experimentalRate ? "--experimental-rate" : "--no-experimental-rate";
+      throw new Error(`${flag} applies only to \`nexus codex on\`. Run: nexus help`);
+    }
     return { kind: "global", command: "launcher", ctx };
   }
 
@@ -478,6 +496,11 @@ export function parseCli(argv) {
 
   if (first === "help") {
     return { kind: "global", command: "help", ctx, helpTopic: rest[0] ?? "" };
+  }
+
+  if (ctx.experimentalRate !== undefined && !HARNESSES.includes(first)) {
+    const flag = ctx.experimentalRate ? "--experimental-rate" : "--no-experimental-rate";
+    throw new Error(`${flag} applies only to \`nexus codex on\`. Run: nexus help`);
   }
 
   if (first === "model") {

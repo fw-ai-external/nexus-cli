@@ -43,6 +43,7 @@ import { HARNESSES } from "./id.mjs";
  * @property {string} [vscodePath]      // vscode: explicit chatLanguageModels.json path
  * @property {NodeJS.Platform} [platform] // VS Code restore scope; defaults to process.platform
  * @property {boolean} [restoreAllVscodeProfiles] // Windows uninstall: include standard profiles even with vscodePath
+ * @property {boolean} [experimentalRate] // codex on: opt in (--experimental-rate) or out (--no-experimental-rate) of the rating hook
  */
 
 /**

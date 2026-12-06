@@ -9,8 +9,8 @@ import {
   COLORS,
   MAX_ROWS,
 } from './frames.mjs'
-import { fetchBoostStatus, fireworksKeyFromEnv, keyFingerprint, mockOrigin } from './rewards.mjs'
-import type { BoostStatus } from './rewards.mjs'
+import { fetchBoostStatus, fireworksKeyFromEnv, helperNodeCandidates, keyFingerprint, keyFromNexusHelper, mockOrigin, nexusKeyHelperArgv } from './rewards.mjs'
+import type { BoostStatus, HelperKeyCache } from './rewards.mjs'
 import { abandonPlay, afterBoostCheck, confirmAutoModel, conversationSeen, frameDrawn, loadMarker, newSession, nextCheck, saveFailed, modelStatsLine, sessionEnded, sessionModel, startPlay, stopForModel, takeSave } from './session.mjs'
 import type { SessionState } from './session.mjs'
 
@@ -81,6 +81,9 @@ const local: {
   session: SessionState
   // The last status a check fetched, reused until the next one is due.
   lastStatus: { status: BoostStatus, fetchedAt: number, keyPrint: string } | null
+  // The key Nexus's apiKeyHelper last printed, in memory only, with the
+  // command that printed it, when, and why it printed none.
+  helperKey: HelperKeyCache | null
 } = {
   timer: null,
   guard: null,
@@ -96,6 +99,7 @@ const local: {
   poll: null,
   session: newSession(),
   lastStatus: null,
+  helperKey: null,
 }
 
 // Saves a play the render hook counted: $.state refuses writes while a
@@ -222,12 +226,12 @@ async function checkBoost($: EngineInterface): Promise<void> {
     const mockUrl = await $.env.get('NEXUS_ULTRAFAST_MOCK_URL')
     const interval = mockOrigin(mockUrl) ? MOCK_CHECK_MS : local.checkInterval
     const now = await $.clock.now()
-    // The key `nexus claude on` wrote into the user's own settings: never a
-    // project's, so a repository can't swap in a key of its own. Read on
-    // every check (a local read), so a cached status is only reused for the
-    // key that fetched it.
+    // The key `nexus claude on` wrote into the user's own settings, or the
+    // one Nexus's apiKeyHelper there prints: never a project's, so a
+    // repository can't swap in a key of its own. Read on every check, so a
+    // cached status is only reused for the key that fetched it.
     const user = await $.settings.read({ source: 'user' })
-    const key = fireworksKeyFromEnv(user?.env)
+    const { key, helperOutcome } = await userKey($, user, now)
     const keyPrint = keyFingerprint(key, mockUrl)
     // Another key, or none: the last account's boost is never replayed.
     if (local.lastStatus && local.lastStatus.keyPrint !== keyPrint) local.lastStatus = null
@@ -251,7 +255,9 @@ async function checkBoost($: EngineInterface): Promise<void> {
       after: (ms, fn) => $.clock.after(ms, fn),
     })
     local.checkInterval = outcome.status === 404 ? ROUTE_MISSING_CHECK_MS : BOOST_CHECK_MS
-    local.lastCheck = `${new Date(now).toISOString()}: ${outcome.text ?? 'no answer'}`
+    // A helper that broke reads differently from no key at all.
+    const checkText = !key && helperOutcome ? helperOutcome : outcome.text
+    local.lastCheck = `${new Date(now).toISOString()}: ${checkText ?? 'no answer'}`
     if (!status) return
     local.lastStatus = { status, fetchedAt: now, keyPrint }
     await decideAndPlay($, status, model, now, now, true)
@@ -260,6 +266,51 @@ async function checkBoost($: EngineInterface): Promise<void> {
   } finally {
     local.checking = false
   }
+}
+
+// The Fireworks key for a check: the one in the user's settings env, else
+// what Nexus's export prints, run from the user's apiKeyHelper with no shell
+// (keyFromNexusHelper, reused for five minutes). "" when there is neither,
+// with why the helper gave none for `/ultrafast-demo stats`.
+async function userKey($: EngineInterface, user: { env?: unknown, apiKeyHelper?: unknown } | null | undefined, now: number): Promise<{ key: string, helperOutcome: string }> {
+  const inSettings = fireworksKeyFromEnv(user?.env)
+  if (inSettings) return { key: inSettings, helperOutcome: '' }
+  const helperArgv = nexusKeyHelperArgv(user)
+  if (!helperArgv) return { key: '', helperOutcome: '' }
+  const { key, outcome, cache } = await keyFromNexusHelper({
+    run: (args, init) => $.process.run(args, init),
+    argv: helperArgv,
+    // Looked up only when the cached key is stale and the helper runs.
+    nodes: () => existingNodes($, helperArgv),
+    now,
+    cache: local.helperKey,
+  })
+  local.helperKey = cache
+  return { key, helperOutcome: outcome }
+}
+
+// The helper's own Node, then the other Nodes in places only the user writes
+// (helperNodeCandidates), that exist, in that order; keyFromNexusHelper tries
+// them in turn. Empty when none is there.
+async function existingNodes($: EngineInterface, helperArgv: string[]): Promise<string[]> {
+  const homeAt = helperArgv.indexOf('--home')
+  const home = homeAt > 0 ? helperArgv[homeAt + 1] ?? '' : ''
+  let nvmVersions: string[] = []
+  if (home) {
+    try {
+      const entries: unknown = await $.fs.list(`${home}/.nvm/versions/node`)
+      nvmVersions = (Array.isArray(entries) ? entries : [])
+        .map((entry) => (typeof entry === 'string' ? entry : String((entry as { name?: unknown })?.name ?? '')))
+        .filter(Boolean)
+    } catch {}
+  }
+  const found: string[] = []
+  for (const candidate of helperNodeCandidates(helperArgv, { nvmVersions })) {
+    try {
+      if (await $.fs.exists(candidate)) found.push(candidate)
+    } catch {}
+  }
+  return found
 }
 
 // After a check: write the record the status line badge reads (only for a

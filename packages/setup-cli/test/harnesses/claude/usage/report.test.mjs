@@ -1322,6 +1322,7 @@ describe("claude usage", () => {
           null,
           { apiKeyHelper: "/usr/local/bin/custom-vault-helper" },
           { apiKeyHelper: "nexus key export" },
+          { apiKeyHelper: "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only" },
         ]) {
           if (settings) await writeFile(settingsPath, JSON.stringify(settings));
           const run = await runFireconnect(["claude", "usage", "--session", "7c86", "--json"], runEnv);

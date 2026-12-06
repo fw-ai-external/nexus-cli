@@ -42,7 +42,7 @@ import { DEFAULT_AZURE_MODEL } from "../../fireworks/azure-core.mjs";
 import { isFireworksKey } from "../../keys/key-type.mjs";
 import { finishEnvHarnessOn } from "../../harness/env-hook.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
-import { readProviderSettings } from "../../config/global-config.mjs";
+import { readGlobalConfig, readProviderSettings } from "../../config/global-config.mjs";
 import { ANTHROPIC_BYOK_HEADER, byokEnvFromHeaders } from "../../firerouter/core.mjs";
 import { resolveAutoProviderKeyHeaders } from "../../firerouter/flag.mjs";
 import {
@@ -54,7 +54,11 @@ import {
   isCodexOpenaiModelSlug,
 } from "./catalog.mjs";
 import { ensureChatGptStopped, ensureCodexSessionsClosed, isCodexSessionRunning } from "./ide-running.mjs";
-import { removeCustomCodexRateHooks } from "./rate-hook.mjs";
+import {
+  CODEX_RATE_HOOK_ENABLED_NOTE,
+  removeCustomCodexRateHooks,
+  resolveCodexRateHookOptIn,
+} from "./rate-hook.mjs";
 import { refreshCodexStockModels } from "./stock-models.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
 import { planCodexKeyExport } from "./key-export-plan.mjs";
@@ -244,9 +248,16 @@ export default defineHarnessProfile({
       keyless: wasKeyless,
       defaultConfig: path.resolve(paths.configPath) === path.resolve(codexConfigPath(ctx.home)),
     });
+    const globalConfig = ctx.home ? await readGlobalConfig(ctx.home).catch(() => null) : null;
+    const rateHook = resolveCodexRateHookOptIn({
+      flag: ctx.experimentalRate,
+      env: process.env,
+      config: globalConfig,
+    });
     const result = await enableCodexFireworks({
       configPath: paths.configPath,
       dataDir: paths.dataDir,
+      home: ctx.home,
       apiKey: apiKeyRef,
       effectiveApiKey: effectiveKey,
       modelId,
@@ -258,6 +269,7 @@ export default defineHarnessProfile({
       anthropicKey,
       ultrafast: await codexUltrafastInstall({ home: ctx.home }),
       keyExport,
+      rateHook,
     });
     const keyInConfigNote = keyExport
       ? ""
@@ -276,6 +288,9 @@ export default defineHarnessProfile({
     }
     if (result.keyInConfigNote) {
       printNote(result.keyInConfigNote);
+    }
+    if (result.rateHook && result.rateHookInstalled) {
+      printNote(CODEX_RATE_HOOK_ENABLED_NOTE);
     }
     if (isCodexOpenaiModelSlug(result.model)) {
       printNote(

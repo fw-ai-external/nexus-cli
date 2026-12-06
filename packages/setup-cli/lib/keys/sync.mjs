@@ -2,6 +2,7 @@ import { lstat, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { userSettingsPath } from "../harnesses/claude/core.mjs";
 import { refreshFirerouterClaudeKey, removeClaudeSavedProviderKeys } from "../harnesses/claude/firerouter.mjs";
+import { claudeSettingsUseNexusKeyHelper } from "../harnesses/claude/key-helper.mjs";
 import { codexConfigPath, codexConfigUsesKeyExport, codexDataDir, refreshCodexGatewayKey, removeCodexSavedProviderKeys } from "../harnesses/codex/core.mjs";
 import { refreshCodexUltrafastPet } from "../harnesses/codex/ultrafast.mjs";
 import {
@@ -168,6 +169,10 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       hint: "nexus claude",
       file: claudePathsFor(ctx).settingsPath,
       refresh: () => refreshFirerouterClaudeKey({ settingsPath: claudePathsFor(ctx).settingsPath, fireworksKey }),
+      // Nexus's apiKeyHelper fetches the stored key itself: nothing to re-point.
+      readsStoredKey: () => claudeSettingsUseNexusKeyHelper({ ...claudePathsFor(ctx), home: ctx.home }),
+      // That check reads the files `overrides` name, so it holds for a custom copy too.
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.CODEX,
@@ -186,6 +191,7 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       },
       // Codex fetches the stored key itself through `nexus key export`.
       readsStoredKey: () => codexConfigUsesKeyExport(codexPathsFor(ctx).configPath),
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.PI,
@@ -417,7 +423,7 @@ async function syncCustomPathCopies(home, fireworksKey, harnesses, notes, unconf
       try {
         if (await target.refresh()) {
           notes.push(`Updated ${label}'s Fireworks settings in ${file} with this key — restart ${label} to pick it up.`);
-        } else {
+        } else if (!(target.readsStoredKeyAtPath && await target.readsStoredKey?.().catch(() => false))) {
           unconfirmed.push({ label, hint });
         }
       } catch {

@@ -1092,6 +1092,7 @@ describe("uninstall after an interrupted on", () => {
           dataDir,
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
+          rateHook: true,
         });
         await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customConfigPath }, true);
         assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customHooksPath, "utf8"))), true);
@@ -1126,6 +1127,7 @@ describe("uninstall after an interrupted on", () => {
           dataDir: customDataDir,
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
+          rateHook: true,
         });
         await recordHarnessCustomPath(
           home,
@@ -1177,12 +1179,14 @@ describe("uninstall after an interrupted on", () => {
           dataDir,
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
+          rateHook: true,
         });
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir,
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
+          rateHook: true,
         });
         await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customConfigPath }, true);
         const defaultHooks = JSON.parse(await readFile(defaultHooksPath, "utf8"));
@@ -1272,6 +1276,7 @@ describe("uninstall after an interrupted on", () => {
           dataDir,
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
+          rateHook: true,
         });
         const defaultHooks = JSON.parse(await readFile(defaultHooksPath, "utf8"));
         assert.equal(hasNexusCodexRateHook(defaultHooks), true);

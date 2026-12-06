@@ -13,6 +13,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { inspectClaudeUpgradeState } from "../../lib/system/upgrade.mjs";
+import { keyExportArgv } from "../../lib/cli/path.mjs";
+import { claudeKeyHelperCommand } from "../../lib/harnesses/claude/key-helper.mjs";
 import { GIT_BASH_SKIP, IS_WINDOWS, gitBashDir } from "../platform.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -54,11 +56,21 @@ const HEADERS = [
   "x-custom: 1",
   "x-custom: 1\n",
 ];
+// The helpers an opted-in `nexus claude on` writes today, built by the same
+// code, so a change to their shape reaches both sides of this test.
+const GENERATED_HELPERS = [
+  claudeKeyHelperCommand("/home/u", { argv: (h, o) => keyExportArgv(h, { ...o, execPath: "/usr/bin/node" }), platform: "linux" }),
+  claudeKeyHelperCommand("/home/u", { argv: (h, o) => keyExportArgv(h, { ...o, execPath: "/usr/bin/node" }), platform: "win32" }),
+];
+
 const HELPERS = [
+  ...GENERATED_HELPERS,
   undefined,
   "/home/u/.local/bin/fireconnect key export",
   "/home/u/.local/bin/nexus key export",
   "nexus.cmd key export",
+  "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+  "/home/u/bin/user-helper /opt/nexus/bin/nexus-key-export.mjs key export",
   "/usr/bin/pass show synthetic",
   "/opt/managed-helper",
 ];
@@ -70,6 +82,39 @@ const STATES = [undefined, {}, { authMode: "apiKeyHelper" }, { managedApiKeyHelp
 // Shortest witnesses of disagreements the two sides once had, with the verdict
 // both must now give. Add a row (and fix one side) when a new one turns up.
 const WITNESSES = [
+  ...GENERATED_HELPERS.map((helper, index) => ({
+    id: `generated-helper-${index}`,
+    verdict: "enabled",
+    why: "A helper today's `nexus claude on` writes is Nexus's own, with no provider state.",
+    config: { baseUrl: "https://api.fireworks.ai/inference/v1", helper },
+  })),
+  {
+    id: "lean-export-helper",
+    verdict: "enabled",
+    why: "The lean `nexus-key-export.mjs` apiKeyHelper an opted-in `nexus claude on` writes is Nexus's own, with no provider state.",
+    config: {
+      baseUrl: "https://api.fireworks.ai/inference/v1",
+      helper: "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+    },
+  },
+  {
+    id: "lean-export-as-argument",
+    verdict: "disabled",
+    why: "A user's own helper that only passes nexus-key-export.mjs as an argument is the user's: Node must run the exporter.",
+    config: {
+      baseUrl: "https://api.fireworks.ai/inference/v1",
+      helper: "/home/u/bin/user-helper /opt/nexus/bin/nexus-key-export.mjs key export",
+    },
+  },
+  {
+    id: "lean-export-finder-helper",
+    verdict: "enabled",
+    why: "The same helper through the node finder (`/bin/sh -c <script> <node> …`).",
+    config: {
+      baseUrl: "https://api.fireworks.ai/inference/v1",
+      helper: "/bin/sh -c '# nexus: run with this Node\nexec \"$0\" \"$@\"' /usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+    },
+  },
   {
     id: "nexus-helper",
     verdict: "enabled",

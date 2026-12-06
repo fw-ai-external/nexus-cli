@@ -1,10 +1,12 @@
 /**
  * Stateless Codex `UserPromptSubmit` `/rate` hook management and execution.
  *
- * Installs a Nexus-managed entry into `~/.codex/hooks.json` (beside `config.toml`)
+ * Opt-in (`--experimental-rate`, `NEXUS_CODEX_RATE_HOOK=1`, or
+ * `harnesses.codex.rateHook: true` in `~/.nexus/config.json`): when enabled,
+ * installs a Nexus-managed entry into `~/.codex/hooks.json` (beside `config.toml`)
  * on `nexus codex on`, preserves all sibling user hooks, skips when an external
- * rate hook is configured, and cleanly strips (unlinking if empty) on `off`.
- * Covers both Codex CLI and Codex Desktop (shared `~/.codex/hooks.json`).
+ * rate hook is configured, and cleanly strips (unlinking if empty) on `off` or
+ * when opted out. Covers both Codex CLI and Codex Desktop (`~/.codex/hooks.json`).
  */
 
 import { Buffer } from "node:buffer";
@@ -52,14 +54,47 @@ import { parseToml } from "./toml.mjs";
 
 export const CODEX_RATE_HOOK_MARKER = "bin/codex-rate-hook.mjs";
 export const CODEX_RATE_HOOK_TIMEOUT_SECONDS = 5;
+export const CODEX_RATE_HOOK_ENV = "NEXUS_CODEX_RATE_HOOK";
+export const CODEX_RATE_HOOK_ENABLED_NOTE =
+  "Experimental Codex rating hook is enabled (~/.codex/hooks.json): approve it once when "
+  + "Codex prompts to review hooks, then rate with `$rate good [reason]` or `$rate bad [reason]` "
+  + "in Codex CLI (or `$rate` / `/rate good|bad [reason]` in the ChatGPT app).";
+
+/**
+ * Resolve whether Codex `on` / upgrade installs the experimental `/rate` hook.
+ * Precedence: CLI flag (`--experimental-rate` / `--no-experimental-rate`),
+ * then `NEXUS_CODEX_RATE_HOOK` (`1` / `0`), then `harnesses.codex.rateHook` in
+ * `~/.nexus/config.json`. Defaults to `false`.
+ * @param {{ flag?: boolean, env?: NodeJS.ProcessEnv, config?: { harnesses?: Record<string, { rateHook?: boolean }> } | null }} [options]
+ */
+export function resolveCodexRateHookOptIn({ flag = undefined, env = process.env, config = null } = {}) {
+  if (typeof flag === "boolean") {
+    return flag;
+  }
+  const rawEnv = env?.[CODEX_RATE_HOOK_ENV]?.trim();
+  if (rawEnv === "1") {
+    return true;
+  }
+  if (rawEnv === "0") {
+    return false;
+  }
+  return config?.harnesses?.[HARNESS.CODEX]?.rateHook === true;
+}
 
 const NEXUS_KEY_EXPORT_SCRIPT = fileURLToPath(new URL("../../../bin/nexus-key-export.mjs", import.meta.url));
 const WINDOWS_LOCAL_DEVICE_DRIVE_RE = /^[\\/]{2}[.?][\\/][A-Za-z]:(?:[\\/]|$)/;
 
+export function isWindowsUncPath(value, platform = process.platform) {
+  if (platform !== "win32" || typeof value !== "string") return false;
+  const trimmed = value.trimStart();
+  if (!/^[\\/]{2}/.test(trimmed)) return false;
+  return !WINDOWS_LOCAL_DEVICE_DRIVE_RE.test(trimmed);
+}
+
 const CODEX_HOOKS_MAX_BYTES = 512 * 1024;
 const CODEX_HOOKS_REMOVE_MAX_BYTES = 4 * 1024 * 1024;
 const CODEX_HOOKS_BACKUP_MAX_BYTES = 2 * 1024 * 1024;
-const CODEX_CONFIG_MAX_BYTES = 512 * 1024;
+export const CODEX_CONFIG_MAX_BYTES = 512 * 1024;
 const EXTERNAL_CODEX_RATE_HOOK_RE = /(?:^|[/\\'"\s])(?:codex-)?rate(?:-reason)?-hook\.m?js(?=$|['"\s])/i;
 const NEXUS_CODEX_RATE_HOOK_PATH_RE = /(?:^|[/'"\s])(?:(?:\.nexus|\.fireconnect)(?:\/[^\s'"]*)?|(?:node_modules\/)?@(?:nexus|fireconnect)\/cli)\/bin\/codex-rate-hook\.mjs(?=$|['"\s])/i;
 
@@ -315,6 +350,9 @@ function resolveRestoreMode(backupMode, liveMode) {
 
 export async function readHooksBackup(backupPath, expectedHooksPath) {
   if (!backupPath) return { status: "missing" };
+  if (isWindowsUncPath(backupPath)) {
+    return { status: "unsafe", reason: "unc-path" };
+  }
   const file = await readSmallRegularTextNoFollow(
     backupPath,
     CODEX_HOOKS_BACKUP_MAX_BYTES,
@@ -339,7 +377,17 @@ export async function readHooksBackup(backupPath, expectedHooksPath) {
     ) {
       return { status: "corrupt" };
     }
-    if (backup.hooksPath && expectedHooksPath && path.resolve(backup.hooksPath) !== path.resolve(expectedHooksPath)) {
+    if (
+      (typeof backup.hooksPath === "string" && isWindowsUncPath(backup.hooksPath))
+      || (typeof backup.configPath === "string" && isWindowsUncPath(backup.configPath))
+    ) {
+      return { status: "unsafe", reason: "unc-path" };
+    }
+    if (
+      backup.hooksPath
+      && expectedHooksPath
+      && normalizeComparablePath(path.resolve(backup.hooksPath)) !== normalizeComparablePath(path.resolve(expectedHooksPath))
+    ) {
       return { status: "corrupt" };
     }
     return { status: "ok", backup };
@@ -352,9 +400,14 @@ export async function hasManagedCodexRateHookEvidence(
   configPath,
   { dataDir = "", fallbackDataDir = "", inspected = null } = {},
 ) {
-  if (!configPath) return false;
+  if (!configPath || isWindowsUncPath(configPath)) return false;
   const hooksPath = inspected?.target || codexHooksPathFor(configPath);
-  const dirs = new Set([dataDir, fallbackDataDir].filter((dir) => typeof dir === "string" && dir.trim()).map((dir) => path.resolve(dir)));
+  const dirs = new Set(
+    [dataDir, fallbackDataDir]
+      .filter((dir) => typeof dir === "string" && dir.trim() && !isWindowsUncPath(dir))
+      .map((dir) => path.resolve(dir))
+      .filter((dir) => !isWindowsUncPath(dir)),
+  );
   for (const dir of dirs) {
     const backupState = await readHooksBackup(codexHooksBackupPath(dir, configPath), hooksPath);
     if (backupState.status !== "missing") {
@@ -384,6 +437,7 @@ async function removeHooksBackupQuietly(backupPath) {
 
 export function codexRateHookInstallWarning(hooksPath, reasonOrError) {
   const target = hooksPath || "hooks.json";
+  const isConfigReason = typeof reasonOrError === "string" && reasonOrError.startsWith("config-");
   const detail = reasonOrError instanceof Error
     ? reasonOrError.message
     : reasonOrError === "invalid-json"
@@ -398,13 +452,28 @@ export function codexRateHookInstallWarning(hooksPath, reasonOrError) {
               ? `exceeds ${CODEX_HOOKS_MAX_BYTES} bytes`
               : reasonOrError === "unsafe-file" || reasonOrError === "unsafe-dir"
                 ? "path is a symlink or non-regular file"
-                : String(reasonOrError || "could not update hooks.json");
-  return `Warning: could not install Codex /rate hook in ${target} (${detail}). Fix hooks.json and re-run \`nexus codex on\`.`;
+                : reasonOrError === "config-unreadable"
+                  ? "could not read config.toml"
+                  : reasonOrError === "config-too-large"
+                    ? `config.toml exceeds ${CODEX_CONFIG_MAX_BYTES} bytes`
+                    : reasonOrError === "config-unsafe"
+                      ? "config.toml is a symlink or non-regular file"
+                      : reasonOrError === "config-invalid-toml"
+                        ? "config.toml has malformed TOML"
+                        : String(reasonOrError || "could not update hooks.json");
+  const fixTarget = isConfigReason ? "config.toml" : "hooks.json";
+  return `Warning: could not install Codex /rate hook in ${target} (${detail}). Fix ${fixTarget} and re-run \`nexus codex on\`.`;
 }
 
 export async function inspectCodexHooksFile(configPath, { maxBytes = CODEX_HOOKS_MAX_BYTES } = {}) {
+  if (!configPath || isWindowsUncPath(configPath)) {
+    return { status: "unsafe-dir", dir: "", target: "" };
+  }
   const dir = path.dirname(path.resolve(configPath));
   const target = path.join(dir, "hooks.json");
+  if (isWindowsUncPath(dir) || isWindowsUncPath(target)) {
+    return { status: "unsafe-dir", dir, target };
+  }
   try {
     const dirInfo = await lstat(dir);
     if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
@@ -456,17 +525,18 @@ export async function installCodexRateHookWithStatus(
   configPath,
   { passConfigPathArg = false, dataDir = "" } = {},
 ) {
-  if (!configPath) return { changed: false, status: "unchanged", hooksPath: "" };
+  if (!configPath) return { changed: false, status: "unchanged", installed: false, hooksPath: "" };
   const inspected = await inspectCodexHooksFile(configPath);
   if (inspected.status !== "missing-dir" && inspected.status !== "missing-file" && inspected.status !== "ok") {
-    return { changed: false, status: "skipped", reason: inspected.status, hooksPath: inspected.target };
+    return { changed: false, status: "skipped", reason: inspected.status, installed: false, hooksPath: inspected.target };
   }
   const currentDoc = inspected.doc ?? {};
   const command = codexRateHookCommand({ configPath: passConfigPathArg ? configPath : "" });
   const nextDoc = withCodexRateHook(currentDoc, { command });
+  const managedPresent = hasNexusCodexRateHook(nextDoc);
   const backupPath = codexHooksBackupPath(dataDir, configPath);
   if (nextDoc === currentDoc && inspected.status === "ok") {
-    if (backupPath && hasNexusCodexRateHook(currentDoc)) {
+    if (backupPath && managedPresent) {
       const backupState = await readHooksBackup(backupPath, inspected.target);
       if (backupState.status === "missing") {
         ensurePrivateParent(backupPath);
@@ -478,15 +548,23 @@ export async function installCodexRateHookWithStatus(
         }, { mode: 0o600 }).catch(() => {});
       }
     }
-    return { changed: false, status: "unchanged", hooksPath: inspected.target };
+    const externalHook = !managedPresent
+      && Array.isArray(currentDoc?.hooks?.UserPromptSubmit)
+      && hasExternalCodexRateHook(currentDoc.hooks.UserPromptSubmit);
+    return {
+      changed: false,
+      status: externalHook ? "external" : "unchanged",
+      installed: managedPresent,
+      hooksPath: inspected.target,
+    };
   }
-  if (!hasNexusCodexRateHook(nextDoc)) {
+  if (!managedPresent) {
     if (nextDoc === currentDoc || inspected.status !== "ok") {
-      return { changed: false, status: "unchanged", hooksPath: inspected.target };
+      return { changed: false, status: "unchanged", installed: false, hooksPath: inspected.target };
     }
     const fileInfo = await lstat(inspected.target).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
     if (!fileInfo || fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
-      return { changed: false, status: "skipped", reason: "unsafe-file", hooksPath: inspected.target };
+      return { changed: false, status: "skipped", reason: "unsafe-file", installed: false, hooksPath: inspected.target };
     }
     const backupState = await readHooksBackup(backupPath, inspected.target);
     if (Object.keys(nextDoc).length === 0) {
@@ -508,12 +586,12 @@ export async function installCodexRateHookWithStatus(
           if (error?.code !== "ENOENT") throw error;
         }
       } else {
-        return { changed: false, status: "skipped", reason: backupState.status, hooksPath: inspected.target };
+        return { changed: false, status: "skipped", reason: backupState.status, installed: false, hooksPath: inspected.target };
       }
       if (backupState.status === "ok") {
         await removeHooksBackupQuietly(backupPath);
       }
-      return { changed: true, status: "stripped", hooksPath: inspected.target };
+      return { changed: true, status: "stripped", installed: false, hooksPath: inspected.target };
     }
     await writeFileAtomic(
       inspected.target,
@@ -523,11 +601,11 @@ export async function installCodexRateHookWithStatus(
     if (backupState.status === "ok") {
       await removeHooksBackupQuietly(backupPath);
     }
-    return { changed: true, status: "stripped", hooksPath: inspected.target };
+    return { changed: true, status: "stripped", installed: false, hooksPath: inspected.target };
   }
   const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
   if (Buffer.byteLength(serialized, "utf8") > CODEX_HOOKS_MAX_BYTES) {
-    return { changed: false, status: "skipped", reason: "too-large", hooksPath: inspected.target };
+    return { changed: false, status: "skipped", reason: "too-large", installed: false, hooksPath: inspected.target };
   }
   if (backupPath) {
     const backupState = await readHooksBackup(backupPath, inspected.target);
@@ -536,7 +614,7 @@ export async function installCodexRateHookWithStatus(
       || backupState.status === "corrupt"
       || backupState.status === "unsafe"
     ) {
-      return { changed: false, status: "skipped", reason: backupState.status, hooksPath: inspected.target };
+      return { changed: false, status: "skipped", reason: backupState.status, installed: false, hooksPath: inspected.target };
     }
     if (
       backupState.status === "missing"
@@ -569,7 +647,7 @@ export async function installCodexRateHookWithStatus(
   }
   const writeMode = inspected.status === "ok" && inspected.mode !== undefined ? inspected.mode : 0o600;
   await writeFileAtomic(inspected.target, serialized, { mode: writeMode });
-  return { changed: true, status: "installed", hooksPath: inspected.target };
+  return { changed: true, status: "installed", installed: true, hooksPath: inspected.target };
 }
 
 /**
@@ -593,11 +671,36 @@ export async function installCodexRateHook(
  */
 export async function removeCodexRateHook(
   configPath,
-  { dataDir = "", maxBytes = CODEX_HOOKS_REMOVE_MAX_BYTES } = {},
+  { dataDir = "", backupPath: explicitBackupPath = undefined, maxBytes = CODEX_HOOKS_REMOVE_MAX_BYTES } = {},
 ) {
-  if (!configPath) return false;
+  if (!configPath || isWindowsUncPath(configPath)) return false;
   const inspected = await inspectCodexHooksFile(configPath, { maxBytes });
-  const backupPath = codexHooksBackupPath(dataDir, configPath);
+  let backupPath = "";
+  let extraOkBackupPaths = [];
+  if (explicitBackupPath !== undefined) {
+    backupPath = explicitBackupPath;
+  } else if (dataDir && !isWindowsUncPath(dataDir)) {
+    const resolvedDataDir = path.resolve(dataDir);
+    if (!isWindowsUncPath(resolvedDataDir)) {
+      const best = await selectBestCodexHooksBackupDir(
+        configPath,
+        new Set([resolvedDataDir]),
+        resolvedDataDir,
+      );
+      backupPath = best.chosenBackupPath;
+      extraOkBackupPaths = best.extraOkBackupPaths;
+    } else {
+      backupPath = codexHooksBackupPath(dataDir, configPath);
+    }
+  } else {
+    backupPath = codexHooksBackupPath(dataDir, configPath);
+  }
+  const cleanupBackups = async () => {
+    await removeHooksBackupQuietly(backupPath);
+    for (const extraPath of extraOkBackupPaths) {
+      await removeHooksBackupQuietly(extraPath);
+    }
+  };
   const backupState = await readHooksBackup(backupPath, inspected.target);
   const hasManagedRawEvidence = inspected.status === "invalid-json"
     && typeof inspected.raw === "string"
@@ -606,7 +709,7 @@ export async function removeCodexRateHook(
 
   if (inspected.status === "missing-dir" || inspected.status === "missing-file") {
     if (backupState.status === "ok") {
-      await removeHooksBackupQuietly(backupPath);
+      await cleanupBackups();
     }
     return false;
   }
@@ -644,7 +747,7 @@ export async function removeCodexRateHook(
   const { hooksDoc, changed, isEmpty } = stripCodexRateHook(inspected.doc);
   if (!changed) {
     if (backupState.status === "ok") {
-      await removeHooksBackupQuietly(backupPath);
+      await cleanupBackups();
     }
     return false;
   }
@@ -686,20 +789,20 @@ export async function removeCodexRateHook(
         mode !== undefined ? { mode } : {},
       );
     }
-    await removeHooksBackupQuietly(backupPath);
+    await cleanupBackups();
     return true;
   }
   if (isEmpty) {
     try {
       await unlink(inspected.target);
       if (backup) {
-        await removeHooksBackupQuietly(backupPath);
+        await cleanupBackups();
       }
       return true;
     } catch (error) {
       if (error?.code === "ENOENT") {
         if (backup) {
-          await removeHooksBackupQuietly(backupPath);
+          await cleanupBackups();
         }
         return false;
       }
@@ -712,40 +815,185 @@ export async function removeCodexRateHook(
     inspected.mode !== undefined ? { mode: inspected.mode } : {},
   );
   if (backup) {
-    await removeHooksBackupQuietly(backupPath);
+    await cleanupBackups();
   }
   return true;
 }
 
 async function selectBestCodexHooksBackupDir(configPath, candidateDirs, fallbackDir) {
   const expectedHooksPath = codexHooksPathFor(configPath);
-  let snapshotDir = "";
-  let errorDir = "";
-  let managedDir = "";
-  const extraOkBackupPaths = [];
-  const inspectedDirs = [];
+  const comparableExpectedHooksPath = expectedHooksPath
+    ? normalizeComparablePath(path.resolve(expectedHooksPath))
+    : "";
+  let directExisted = null;
+  let sharedExisted = null;
+  let directAbsent = null;
+  let directError = null;
+  let sharedAbsent = null;
+  let directManaged = null;
+  let sharedManaged = null;
+  const okBackupPaths = [];
+  const seenBackupPaths = new Set();
+
   for (const dir of candidateDirs) {
-    if (!dir) continue;
-    const backupPath = codexHooksBackupPath(dir, configPath);
-    const state = await readHooksBackup(backupPath, expectedHooksPath);
-    inspectedDirs.push({ dir, backupPath, state });
-    if (state.status === "ok") {
-      if (typeof state.backup?.snapshot?.existed === "boolean") {
-        if (!snapshotDir) snapshotDir = dir;
-      } else if (!managedDir) {
-        managedDir = dir;
+    if (!dir || isWindowsUncPath(dir)) continue;
+    const resolvedDir = path.resolve(dir);
+    if (isWindowsUncPath(resolvedDir)) continue;
+
+    const directBackupPath = codexHooksBackupPath(resolvedDir, configPath);
+    seenBackupPaths.add(normalizeComparablePath(directBackupPath));
+    const directState = await readHooksBackup(directBackupPath, expectedHooksPath);
+    if (directState.status === "ok") {
+      okBackupPaths.push(directBackupPath);
+      if (directState.backup?.snapshot?.existed === true) {
+        if (!directExisted) directExisted = { dir: resolvedDir, backupPath: directBackupPath };
+      } else if (directState.backup?.snapshot?.existed === false) {
+        if (!directAbsent) directAbsent = { dir: resolvedDir, backupPath: directBackupPath };
+      } else if (!directManaged) {
+        directManaged = { dir: resolvedDir, backupPath: directBackupPath };
       }
-    } else if (state.status !== "missing" && !errorDir) {
-      errorDir = dir;
+    } else if (directState.status !== "missing" && !directError) {
+      directError = { dir: resolvedDir, backupPath: directBackupPath };
+    }
+
+    if (!comparableExpectedHooksPath) continue;
+    const names = await readdir(resolvedDir).catch(() => []);
+    for (const name of names) {
+      if (!/^hooks-backup\.[0-9a-f]{16}\.json$/.test(name)) continue;
+      const siblingPath = path.join(resolvedDir, name);
+      const comparableSiblingPath = normalizeComparablePath(siblingPath);
+      if (seenBackupPaths.has(comparableSiblingPath)) continue;
+      seenBackupPaths.add(comparableSiblingPath);
+      const siblingState = await readHooksBackup(siblingPath, "");
+      if (siblingState.status !== "ok") continue;
+      const recordedHooksPath = siblingState.backup?.hooksPath;
+      if (
+        typeof recordedHooksPath !== "string"
+        || !recordedHooksPath.trim()
+        || isWindowsUncPath(recordedHooksPath)
+        || !path.isAbsolute(recordedHooksPath)
+      ) {
+        continue;
+      }
+      const resolvedRecordedHooksPath = path.resolve(recordedHooksPath);
+      if (
+        isWindowsUncPath(resolvedRecordedHooksPath)
+        || normalizeComparablePath(resolvedRecordedHooksPath) !== comparableExpectedHooksPath
+      ) {
+        continue;
+      }
+      okBackupPaths.push(siblingPath);
+      if (siblingState.backup?.snapshot?.existed === true) {
+        if (!sharedExisted) sharedExisted = { dir: resolvedDir, backupPath: siblingPath };
+      } else if (siblingState.backup?.snapshot?.existed === false) {
+        if (!sharedAbsent) sharedAbsent = { dir: resolvedDir, backupPath: siblingPath };
+      } else if (!sharedManaged) {
+        sharedManaged = { dir: resolvedDir, backupPath: siblingPath };
+      }
     }
   }
-  const chosenDir = snapshotDir || errorDir || managedDir || [...candidateDirs][0] || fallbackDir;
-  for (const item of inspectedDirs) {
-    if (item.dir !== chosenDir && item.state.status === "ok") {
-      extraOkBackupPaths.push(item.backupPath);
+
+  const firstSafeCandidate = [...candidateDirs].find((dir) => dir && !isWindowsUncPath(dir)) || "";
+  const safeFallback = fallbackDir && !isWindowsUncPath(fallbackDir) ? fallbackDir : "";
+  const chosen = directExisted
+    || sharedExisted
+    || directAbsent
+    || directError
+    || sharedAbsent
+    || directManaged
+    || sharedManaged;
+  const chosenDir = chosen?.dir || firstSafeCandidate || safeFallback;
+  const chosenBackupPath = chosen?.backupPath
+    || (chosenDir ? codexHooksBackupPath(chosenDir, configPath) : "");
+  const comparableChosenBackup = chosenBackupPath ? normalizeComparablePath(chosenBackupPath) : "";
+  const extraOkBackupPaths = okBackupPaths.filter(
+    (backupPath) => normalizeComparablePath(backupPath) !== comparableChosenBackup,
+  );
+  return { chosenDir, chosenBackupPath, extraOkBackupPaths };
+}
+
+async function collectCodexHooksBackupDirs(
+  configPath,
+  { home = "", dataDir = "", extraDataDirs = [], globalConfig = null } = {},
+) {
+  const resolvedConfig = path.resolve(configPath);
+  const expectedHooksPath = codexHooksPathFor(resolvedConfig);
+  const comparableExpectedHooksPath = expectedHooksPath
+    ? normalizeComparablePath(path.resolve(expectedHooksPath))
+    : "";
+  /** @type {Set<string>} */
+  const candidateDirs = new Set();
+  const addSafeDir = (dir) => {
+    if (typeof dir !== "string" || !dir.trim() || isWindowsUncPath(dir)) return;
+    const resolved = path.resolve(dir);
+    if (!isWindowsUncPath(resolved)) {
+      candidateDirs.add(resolved);
+    }
+  };
+  addSafeDir(dataDir);
+  for (const extra of extraDataDirs) {
+    addSafeDir(extra);
+  }
+  const config = globalConfig ?? (home && !isWindowsUncPath(home) ? await readGlobalConfig(home).catch(() => null) : null);
+  const customPaths = config?.harnesses?.[HARNESS.CODEX]?.customPaths ?? [];
+  for (const overrides of customPaths) {
+    if (
+      typeof overrides?.configPath === "string"
+      && overrides.configPath.trim()
+      && !isWindowsUncPath(overrides.configPath)
+    ) {
+      const resolvedOverride = path.resolve(overrides.configPath);
+      if (
+        !isWindowsUncPath(resolvedOverride)
+        && (
+          resolvedOverride === resolvedConfig
+          || (comparableExpectedHooksPath
+            && normalizeComparablePath(path.resolve(codexHooksPathFor(resolvedOverride))) === comparableExpectedHooksPath)
+        )
+      ) {
+        addSafeDir(overrides.dataDir);
+      }
     }
   }
-  return { chosenDir, extraOkBackupPaths };
+  if (home && !isWindowsUncPath(home)) {
+    addSafeDir(path.join(home, ".nexus", "codex"));
+  }
+  for (const overrides of customPaths) {
+    addSafeDir(overrides?.dataDir);
+  }
+  return candidateDirs;
+}
+
+export async function removeCodexRateHookWithBestBackup(
+  configPath,
+  { home = "", dataDir = "", extraDataDirs = [], globalConfig = null, maxBytes = CODEX_HOOKS_REMOVE_MAX_BYTES } = {},
+) {
+  if (!configPath || isWindowsUncPath(configPath)) return false;
+  const resolvedConfig = path.resolve(configPath);
+  if (isWindowsUncPath(resolvedConfig)) return false;
+  const fallbackDir = (dataDir && !isWindowsUncPath(dataDir))
+    ? path.resolve(dataDir)
+    : (home && !isWindowsUncPath(home) ? path.resolve(path.join(home, ".nexus", "codex")) : "");
+  const candidateDirs = await collectCodexHooksBackupDirs(resolvedConfig, {
+    home,
+    dataDir,
+    extraDataDirs,
+    globalConfig,
+  });
+  const { chosenDir, chosenBackupPath, extraOkBackupPaths } = await selectBestCodexHooksBackupDir(
+    resolvedConfig,
+    candidateDirs,
+    fallbackDir,
+  );
+  const removed = await removeCodexRateHook(resolvedConfig, {
+    dataDir: chosenDir,
+    backupPath: chosenBackupPath,
+    maxBytes,
+  });
+  for (const extraPath of extraOkBackupPaths) {
+    await removeHooksBackupQuietly(extraPath);
+  }
+  return removed;
 }
 
 /**
@@ -756,67 +1004,107 @@ async function selectBestCodexHooksBackupDir(configPath, candidateDirs, fallback
  */
 export async function removeCustomCodexRateHooks(
   home,
-  { defaultConfigPath = "", dataDir = "" } = {},
+  {
+    defaultConfigPath = "",
+    dataDir = "",
+    extraDataDirs = [],
+    excludeConfigPaths = [],
+    onError = null,
+  } = {},
 ) {
-  if (!home) return false;
-  const resolvedDefault = defaultConfigPath
-    ? path.resolve(defaultConfigPath)
-    : path.resolve(path.join(home, ".codex", "config.toml"));
-  const resolvedDataDir = path.resolve(dataDir || path.join(home, ".nexus", "codex"));
+  if (!home || isWindowsUncPath(home)) return false;
+  const rawDefault = defaultConfigPath || path.join(home, ".codex", "config.toml");
+  const resolvedDefault = isWindowsUncPath(rawDefault) ? "" : path.resolve(rawDefault);
+  const rawDataDir = dataDir || path.join(home, ".nexus", "codex");
+  const resolvedDataDir = !isWindowsUncPath(rawDataDir) ? path.resolve(rawDataDir) : "";
+  const safeDefaultDataDir = resolvedDataDir && !isWindowsUncPath(resolvedDataDir) ? resolvedDataDir : "";
+  const excluded = new Set();
+  if (resolvedDefault && !isWindowsUncPath(resolvedDefault)) {
+    excluded.add(resolvedDefault);
+  }
+  for (const cfg of excludeConfigPaths) {
+    if (typeof cfg === "string" && cfg.trim() && !isWindowsUncPath(cfg)) {
+      const resolved = path.resolve(cfg);
+      if (!isWindowsUncPath(resolved)) excluded.add(resolved);
+    }
+  }
   const entry = (await readGlobalConfig(home).catch(() => null))?.harnesses?.[HARNESS.CODEX];
   /** @type {Map<string, Set<string>>} */
   const customTargets = new Map();
   const addTarget = (configPath, candidateDir) => {
+    if (excluded.has(configPath)) return;
     let dirs = customTargets.get(configPath);
     if (!dirs) {
       dirs = new Set();
       customTargets.set(configPath, dirs);
     }
-    if (candidateDir) dirs.add(candidateDir);
-    dirs.add(resolvedDataDir);
+    if (candidateDir && !isWindowsUncPath(candidateDir)) dirs.add(candidateDir);
+    if (safeDefaultDataDir) dirs.add(safeDefaultDataDir);
   };
-  const scanDataDirs = new Set([resolvedDataDir]);
+  const scanDataDirs = new Set();
+  const addScanDir = (dir) => {
+    if (typeof dir !== "string" || !dir.trim() || isWindowsUncPath(dir)) return "";
+    const resolved = path.resolve(dir);
+    if (isWindowsUncPath(resolved)) return "";
+    scanDataDirs.add(resolved);
+    return resolved;
+  };
+  addScanDir(safeDefaultDataDir);
+  for (const extra of extraDataDirs) {
+    addScanDir(extra);
+  }
   for (const overrides of entry?.customPaths ?? []) {
-    const recordedDataDir = typeof overrides?.dataDir === "string" && overrides.dataDir.trim()
-      ? path.resolve(overrides.dataDir)
-      : "";
-    if (recordedDataDir) {
-      scanDataDirs.add(recordedDataDir);
-    }
-    if (typeof overrides?.configPath === "string" && overrides.configPath.trim()) {
+    const recordedDataDir = addScanDir(overrides?.dataDir);
+    if (typeof overrides?.configPath === "string" && overrides.configPath.trim() && !isWindowsUncPath(overrides.configPath)) {
       const resolved = path.resolve(overrides.configPath);
-      if (resolved !== resolvedDefault) {
-        addTarget(resolved, recordedDataDir || resolvedDataDir);
+      if (!isWindowsUncPath(resolved) && !excluded.has(resolved)) {
+        addTarget(resolved, recordedDataDir || safeDefaultDataDir);
       }
     }
   }
   for (const scanDir of scanDataDirs) {
+    if (isWindowsUncPath(scanDir)) continue;
     const names = await readdir(scanDir).catch(() => []);
     for (const name of names) {
       if (!/^hooks-backup\.[0-9a-f]{16}\.json$/.test(name)) continue;
       const backupState = await readHooksBackup(path.join(scanDir, name), "");
       const cfg = backupState.status === "ok" ? backupState.backup?.configPath : "";
-      if (typeof cfg === "string" && path.isAbsolute(cfg)) {
+      if (typeof cfg === "string" && cfg.trim() && !isWindowsUncPath(cfg) && path.isAbsolute(cfg)) {
         const resolved = path.resolve(cfg);
-        if (resolved !== resolvedDefault) {
+        if (!isWindowsUncPath(resolved) && !excluded.has(resolved)) {
           addTarget(resolved, scanDir);
         }
       }
     }
   }
   let removedAny = false;
+  let hasError = false;
+  let firstError;
   for (const [customConfigPath, candidateDirs] of customTargets) {
-    const { chosenDir, extraOkBackupPaths } = await selectBestCodexHooksBackupDir(
-      customConfigPath,
-      candidateDirs,
-      resolvedDataDir,
-    );
-    if (await removeCodexRateHook(customConfigPath, { dataDir: chosenDir })) {
-      removedAny = true;
+    try {
+      const mergedDirs = new Set([...candidateDirs, ...scanDataDirs]);
+      const { chosenDir, chosenBackupPath, extraOkBackupPaths } = await selectBestCodexHooksBackupDir(
+        customConfigPath,
+        mergedDirs,
+        safeDefaultDataDir,
+      );
+      if (await removeCodexRateHook(customConfigPath, { dataDir: chosenDir, backupPath: chosenBackupPath })) {
+        removedAny = true;
+      }
+      for (const extraPath of extraOkBackupPaths) {
+        await removeHooksBackupQuietly(extraPath);
+      }
+    } catch (error) {
+      if (typeof onError === "function") {
+        onError(customConfigPath, error);
+      } else if (!hasError) {
+        hasError = true;
+        firstError = error;
+      }
     }
-    for (const extraPath of extraOkBackupPaths) {
-      await removeHooksBackupQuietly(extraPath);
-    }
+  }
+  if (hasError) {
+    throw firstError;
   }
   return removedAny;
 }
@@ -885,13 +1173,6 @@ async function readCodexConfigFile(home, configPath = "") {
   } catch {
     return { ok: false, doc: null };
   }
-}
-
-function isWindowsUncPath(value, platform = process.platform) {
-  if (platform !== "win32" || typeof value !== "string") return false;
-  const trimmed = value.trimStart();
-  if (!/^[\\/]{2}/.test(trimmed)) return false;
-  return !WINDOWS_LOCAL_DEVICE_DRIVE_RE.test(trimmed);
 }
 
 function normalizeComparablePath(filePath, platform = process.platform) {

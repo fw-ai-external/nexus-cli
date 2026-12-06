@@ -43,6 +43,14 @@ describe("finalizeInstallOrUpgrade", () => {
           calls.push(["codexSignIn", h]);
           return ["Switched Codex to its own sign-in."];
         },
+        claudeKeyHelper: async (h) => {
+          calls.push(["claudeKeyHelper", h]);
+          return ["Removed your Fireworks key from Claude Code's settings.json."];
+        },
+        providerKeys: async (h) => {
+          calls.push(["providerKeys", h]);
+          return [];
+        },
         refreshCatalog: async (h) => {
           calls.push(["refreshCatalog", h]);
         },
@@ -58,13 +66,16 @@ describe("finalizeInstallOrUpgrade", () => {
         "Enabled MCP tool search for Claude Code (ENABLE_TOOL_SEARCH) — restart Claude Code to pick it up.",
         "Rebaked Claude Code API key — restart Claude Code to pick it up.",
         "Switched Codex to its own sign-in.",
+        "Removed your Fireworks key from Claude Code's settings.json.",
       ]);
       // The rename runs before any network work: open harness sessions call
       // the paths it repoints. Codex's re-on runs after the rebake, so it
       // reuses a literal key.
       assert.deepEqual(
         calls.filter(([name]) => name !== "log").map(([name]) => name),
-        ["rename", "reprobe", "refreshCatalog", "migrate", "reconcile", "codexSignIn"],
+        // Claude's key-helper re-on runs before the provider-keys re-on,
+        // which would otherwise move the key without saying so.
+        ["rename", "reprobe", "refreshCatalog", "migrate", "reconcile", "codexSignIn", "claudeKeyHelper", "providerKeys"],
       );
       assert.ok(calls.some(([name, msg]) => name === "log" && /Moved Fireworks API key/.test(String(msg))));
       assert.ok(calls.some(([name, msg]) => name === "log" && /ENABLE_TOOL_SEARCH/.test(String(msg))));

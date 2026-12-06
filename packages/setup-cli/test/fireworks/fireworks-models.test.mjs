@@ -507,6 +507,26 @@ describe("fireworks-models serverless catalog", () => {
     });
   });
 
+  test("warmServerlessPricingCache reads a lazy key only when it must fetch", async () => {
+    let fetches = 0;
+    let reads = 0;
+    const lazyKey = async () => {
+      reads += 1;
+      return "fw_test_key";
+    };
+    await withSeededCatalogCache(async () => {
+      fetches += 1;
+      return { ok: true, json: async () => ({ object: "list", data: mockServerlessModelRows() }) };
+    }, async () => {
+      await warmServerlessPricingCache(lazyKey, { reuseFreshCache: true });
+      assert.deepEqual([reads, fetches], [0, 0], "a fresh cache needs no key (no keychain read)");
+      await warmServerlessPricingCache(lazyKey);
+      assert.deepEqual([reads, fetches], [1, 1]);
+      await warmServerlessPricingCache(async () => "sk-ant-not-fireworks");
+      assert.equal(fetches, 1, "a lazy key that isn't a Fireworks key is never sent");
+    });
+  });
+
   test("warmServerlessPricingCache reuseFreshCache refetches once the cache is past its TTL", async () => {
     let fetches = 0;
     const fetchImpl = async () => {

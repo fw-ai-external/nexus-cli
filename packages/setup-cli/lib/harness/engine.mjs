@@ -181,7 +181,10 @@ export async function engineOn(profile, ctx) {
     throw error;
   }
 
-  await setHarnessEnabled(ctx.home, profile.id, true, "fireworks", residencyState);
+  await setHarnessEnabled(ctx.home, profile.id, true, "fireworks", {
+    ...residencyState,
+    ...(typeof result.rateHook === "boolean" ? { rateHook: result.rateHook } : {}),
+  });
   if (profile.envHookOn) {
     await profile.envHookOn(ctx, effectiveKey);
   }

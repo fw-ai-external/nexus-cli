@@ -62,6 +62,8 @@ import {
   codexRateHookInstallWarning,
   installCodexRateHookWithStatus,
   removeCodexRateHook,
+  removeCodexRateHookWithBestBackup,
+  removeCustomCodexRateHooks,
 } from "./rate-hook.mjs";
 import { applyCachedBoostToPet, codexUltrafastCacheWarning } from "./ultrafast.mjs";
 import { hasCodexUltrafast } from "./ultrafast-patch.mjs";
@@ -596,9 +598,18 @@ export function codexGatewayBaseUrl() {
   return fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, activeAccountResidency("codex"));
 }
 
+function isPathWithin(base, target) {
+  if (!base || !target) return false;
+  const resolvedBase = path.resolve(base);
+  if (resolvedBase === path.parse(resolvedBase).root) return false;
+  const rel = path.relative(resolvedBase, path.resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 export async function enableCodexFireworks({
   configPath,
   dataDir,
+  home = "",
   apiKey,
   effectiveApiKey = "",
   apiKeyFromFlag = false,
@@ -611,6 +622,7 @@ export async function enableCodexFireworks({
   anthropicKey = "",
   ultrafast = null,
   keyExport = null,
+  rateHook = false,
 }) {
   const resolvedEffective = effectiveApiKey
     || (apiKey === CODEX_API_KEY_ENV_REF ? "" : apiKey);
@@ -800,19 +812,83 @@ export async function enableCodexFireworks({
       .catch((error) => console.log(codexUltrafastCacheWarning(routing.ultrafast.cacheFile, error)));
   }
   // Stateless `/rate` hook in ~/.codex/hooks.json, installed after config.toml
-  // so it exists only while Nexus routes Codex (best effort: never fails `on`).
-  const isDefaultCodexConfig = Boolean(process.env.HOME)
-    && path.resolve(configPath) === path.resolve(codexConfigPath(process.env.HOME));
-  try {
-    const hookResult = await installCodexRateHookWithStatus(configPath, {
-      passConfigPathArg: !isDefaultCodexConfig,
-      dataDir,
-    });
-    if (hookResult.status === "skipped") {
-      console.log(codexRateHookInstallWarning(hookResult.hooksPath, hookResult.reason));
+  // only when opted in (`--experimental-rate`, `NEXUS_CODEX_RATE_HOOK=1`, or
+  // `harnesses.codex.rateHook: true`) so default Codex users do not hit Codex's
+  // hook trust prompt (best effort: never fails `on`).
+  const ambientHome = process.env.HOME?.trim()
+    || (process.platform === "win32" ? process.env.USERPROFILE?.trim() || "" : "");
+  const isDefaultCodexConfig = Boolean(ambientHome)
+    && path.resolve(configPath) === path.resolve(codexConfigPath(ambientHome));
+  let rateHookStatus = "unchanged";
+  let rateHookInstalled = false;
+  if (rateHook) {
+    try {
+      const hookResult = await installCodexRateHookWithStatus(configPath, {
+        passConfigPathArg: !isDefaultCodexConfig,
+        dataDir,
+      });
+      rateHookStatus = hookResult.status;
+      rateHookInstalled = hookResult.installed === true;
+      if (hookResult.status === "skipped") {
+        console.log(codexRateHookInstallWarning(hookResult.hooksPath, hookResult.reason));
+      }
+    } catch (error) {
+      rateHookStatus = "skipped";
+      rateHookInstalled = false;
+      console.log(codexRateHookInstallWarning(codexHooksPathFor(configPath), error));
     }
-  } catch (error) {
-    console.log(codexRateHookInstallWarning(codexHooksPathFor(configPath), error));
+  } else {
+    const explicitHome = home?.trim() || "";
+    const optOutHome = explicitHome
+      || (ambientHome
+        && isPathWithin(ambientHome, configPath)
+        && (!dataDir || isPathWithin(ambientHome, dataDir))
+        ? ambientHome
+        : "");
+    let removedAny = false;
+    const warnRemove = (targetConfigPath, error) => {
+      console.log(`Warning: could not remove Codex /rate hook in ${codexHooksPathFor(targetConfigPath)} (${error?.message || error}).`);
+    };
+    try {
+      if (await removeCodexRateHookWithBestBackup(configPath, { home: optOutHome, dataDir })) {
+        removedAny = true;
+      }
+    } catch (error) {
+      warnRemove(configPath, error);
+    }
+    if (optOutHome) {
+      const defaultConfigPath = codexConfigPath(optOutHome);
+      const defaultDataDir = codexDataDir(optOutHome);
+      if (path.resolve(configPath) !== path.resolve(defaultConfigPath)) {
+        try {
+          if (await removeCodexRateHookWithBestBackup(defaultConfigPath, {
+            home: optOutHome,
+            dataDir: defaultDataDir,
+            extraDataDirs: [dataDir],
+          })) {
+            removedAny = true;
+          }
+        } catch (error) {
+          warnRemove(defaultConfigPath, error);
+        }
+      }
+      try {
+        if (await removeCustomCodexRateHooks(optOutHome, {
+          defaultConfigPath,
+          dataDir: defaultDataDir,
+          extraDataDirs: [dataDir],
+          excludeConfigPaths: [configPath],
+          onError: warnRemove,
+        })) {
+          removedAny = true;
+        }
+      } catch (error) {
+        warnRemove(defaultConfigPath, error);
+      }
+    }
+    if (removedAny) {
+      rateHookStatus = "removed";
+    }
   }
 
   return {
@@ -823,6 +899,9 @@ export async function enableCodexFireworks({
     apiKeyMode: keyExport ? "keychain" : "literal",
     catalogWritten,
     removedProviderKeys,
+    rateHook: Boolean(rateHook),
+    rateHookStatus,
+    rateHookInstalled,
   };
 }
 
