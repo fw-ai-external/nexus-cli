@@ -7,6 +7,7 @@ import {
   writeGlobalConfig,
 } from "../config/global-config.mjs";
 import {
+  canonicalSecretBackendId,
   deleteSecret,
   detectSecretBackend,
   getLastKeyStoreUndecryptableError,
@@ -642,6 +643,9 @@ export async function keyStatusSummary(home) {
     keychainPresent,
     envPresent: Boolean(process.env.FIREWORKS_API_KEY?.trim()),
     backend: backend.backend,
+    // Canonical, probed id — one of SECRET_BACKEND_IDS. `nexus status` reports
+    // this, never the static platform guess in system/environment.mjs.
+    backendId: canonicalSecretBackendId(backend),
     backendLabel: backend.label,
     location: backend.location ?? null,
     backendError: backend.error ?? null,

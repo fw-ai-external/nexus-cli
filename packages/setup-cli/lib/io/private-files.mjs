@@ -2,22 +2,35 @@ import { constants, closeSync, fchmodSync, fstatSync, mkdirSync, openSync } from
 import { lstat, mkdir, open, readdir, readlink, realpath, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { applyOwnerOnlyAcl } from "../keys/win-acl.mjs";
 import { writeFileAtomic } from "./atomic-write.mjs";
 
 export async function writePrivateFileAtomic(filePath, data, { root, ...options } = {}) {
   ensurePrivateParent(filePath, { root });
   await writeFileAtomic(filePath, data, { mode: 0o600, ...options });
+  // On Windows, mode bits are not the real ACL: tighten the file itself.
+  // applyOwnerOnlyAcl never throws; a failed ACL stays for the caller to record.
+  if (process.platform === "win32") applyOwnerOnlyAcl(path.resolve(filePath));
 }
 
 export function ensurePrivateParent(filePath, { create = true, chmod = true, root, platform = process.platform, uid = process.getuid?.() } = {}) {
   const parent = path.dirname(path.resolve(filePath));
-  if (platform === "win32") {
-    if (create) mkdirSync(parent, { recursive: true, mode: 0o700 });
-    return;
-  }
   const boundary = root ? path.resolve(root) : parent;
   const relative = path.relative(boundary, parent);
+  // The boundary check runs before the win32 shortcut so an explicit root
+  // protects Windows callers too (M2.R19 / M2.A14).
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Invalid private directory boundary");
+  if (platform === "win32") {
+    if (create) {
+      // Create the directory but leave its ACL alone. Stripping inheritance
+      // here would also empty the DACLs of the children that already exist,
+      // making them unreadable. M4.R9 requires the secret FILE to be
+      // owner-only; directory ACLs are not required (writePrivateFileAtomic
+      // and copyTreeEntry harden the files they create).
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+    }
+    return;
+  }
   if (create) mkdirSync(path.dirname(boundary), { recursive: true, mode: 0o700 });
   const dirs = [boundary];
   for (const part of path.relative(boundary, parent).split(path.sep).filter(Boolean)) {
@@ -64,6 +77,7 @@ async function copyTreeEntry(source, destination, allowSymlink, modes, relative)
   if (info.isDirectory()) {
     modes.push([relative, info.mode & 0o7777]);
     await mkdir(destination, { mode: 0o700 });
+    if (process.platform === "win32") applyOwnerOnlyAcl(destination);
     for (const name of await readdir(source)) {
       await copyTreeEntry(path.join(source, name), path.join(destination, name), true, modes, path.join(relative, name));
     }
@@ -83,6 +97,7 @@ async function copyTreeEntry(source, destination, allowSymlink, modes, relative)
     await output?.close();
     await input?.close();
   }
+  if (process.platform === "win32") applyOwnerOnlyAcl(destination);
 }
 
 export async function restoreTreeModes(directory, modes) {

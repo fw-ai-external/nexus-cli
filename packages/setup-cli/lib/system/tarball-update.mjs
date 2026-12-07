@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -239,9 +240,22 @@ export async function fetchLatestVersion({
   }
 }
 
+// Printed once per download when the release publishes no checksum.
+export const LEGACY_RELEASE_WARNING =
+  "Warning: the release publishes no SHA-256 hash (legacy release); the download was not verified.";
+
+function isSha256Hex(value) {
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+}
+
 /**
  * Download the CLI tarball over HTTPS and extract it into `staging`.
  * Throws on network/HTTP/extract failure; the caller cleans up staging.
+ *
+ * `expectedSha256` is the release's published hex SHA-256 digest. It is
+ * checked against the downloaded bytes before extraction; a mismatch throws
+ * and removes staging, leaving the install unchanged. A release that
+ * publishes no hash still updates, after one "legacy release" warning.
  *
  * @param {string} staging Absolute path; must not already exist.
  * @returns {Promise<void>}
@@ -255,6 +269,7 @@ export async function downloadCliTarball(
     extract = extractCliTarball,
     maxDownloadBytes = MAX_DOWNLOAD_BYTES,
     expectedSha,
+    expectedSha256,
   } = {},
 ) {
   warnInsecureUrlOverride(url, "NEXUS_TARBALL_URL");
@@ -264,8 +279,19 @@ export async function downloadCliTarball(
     throw new Error(`HTTP ${res.status} downloading the tarball.`);
   }
   const bytes = await boundedResponse(res, maxDownloadBytes);
+  if (expectedSha256 !== undefined && !isSha256Hex(expectedSha256)) {
+    throw new Error("Invalid expected SHA-256 hash.");
+  }
+  const actualSha256 = createHash("sha256").update(bytes).digest("hex");
   await mkdir(staging, { mode: 0o700 });
   try {
+    if (expectedSha256 !== undefined) {
+      if (actualSha256 !== expectedSha256.toLowerCase()) {
+        throw new Error(`SHA-256 mismatch: expected ${expectedSha256.toLowerCase()}, got ${actualSha256}.`);
+      }
+    } else {
+      console.warn(LEGACY_RELEASE_WARNING);
+    }
     await extract(bytes, staging, { expectedSha });
   } catch (error) {
     await rm(staging, { recursive: true, force: true });

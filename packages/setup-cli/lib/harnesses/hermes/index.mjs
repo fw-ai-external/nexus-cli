@@ -1,4 +1,4 @@
-import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
+import { printHarnessInstallMissing, printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { printHermesRestartHint } from "../../cli/messages.mjs";
 import { defaultMainModel } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
@@ -111,6 +111,11 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.HERMES);
+    // M10.R27: report an absent Hermes instead of erroring. The gateway pid
+    // check and `$HERMES_HOME`/`%LOCALAPPDATA%\hermes` resolution stay as they are.
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.HERMES, ctx.home)) {
+      return;
+    }
     const paths = hermesPathsFor(ctx);
     const { configPath } = paths;
     const { config } = await readHermesConfigIfExists(configPath);

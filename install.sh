@@ -752,10 +752,12 @@ const OWNED = [
   "update-check.json", "update-check.lock", "release-notes.json", "minted-key.json",
   "demo.json", ".api-key", ".secret-memory",
   "cli", "claude-desktop", "statusline-refresh", "ultrafast-boost.json", "set-aside.json", "rename-merging",
+  "windows-install.json",
 ];
 const STRONG = [
   "key-storage.json", "secret-backend.json", "rename-complete", "rename-announced",
   "minted-key.json", ".secret-memory", "rename-merging",
+  "windows-install.json",
 ];
 let entries = [];
 try { entries = fs.readdirSync(dir); } catch { process.exit(0); }
@@ -780,7 +782,18 @@ NODE
 # Stop before changing anything if another program owns a name Nexus needs.
 check_names_are_ours() {
   local file
-  for file in "${HOME}/.local/bin/nexus" "${HOME}/.local/bin/nexus.cmd"; do
+  local launchers=("${HOME}/.local/bin/nexus")
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      # Windows launchers live in %LOCALAPPDATA%\nexus\bin, not in ~/.local/bin.
+      local win_appdata="${LOCALAPPDATA:-${HOME}/AppData/Local}"
+      if command -v cygpath >/dev/null 2>&1; then
+        win_appdata="$(cygpath -u "${win_appdata}" 2>/dev/null || printf '%s' "${win_appdata}")"
+      fi
+      launchers+=("${win_appdata}/nexus/bin/nexus.cmd" "${win_appdata}/nexus/bin/nexus.ps1")
+      ;;
+  esac
+  for file in "${launchers[@]}"; do
     if foreign_launcher "${file}"; then
       echo "${file} belongs to another program. Rename or remove it, then rerun the installer." >&2
       return 1
@@ -793,10 +806,13 @@ check_names_are_ours() {
 }
 
 # On Windows (Git Bash / MSYS / Cygwin) the bash launcher above only works from
-# a POSIX shell. Also drop a `nexus.cmd` shim so native cmd.exe/PowerShell
-# can run `nexus`. Best-effort and Windows-only: it needs `cygpath` to
-# translate the Unix node/CLI paths to Windows paths, and silently no-ops
-# otherwise so it can never break a macOS/Linux install.
+# a POSIX shell. The CLI is the single writer of `nexus.cmd` and `nexus.ps1`, so
+# ask the installed CLI to write them instead of hand-rolling a shim here. The
+# CLI writes them to its default launcher directory (%LOCALAPPDATA%\nexus\bin),
+# which is the directory `resolveCliPath` searches, so pass no --launcher-dir.
+# Best-effort and Windows-only: it needs `cygpath` to translate the Unix home
+# path to a Windows path, and silently no-ops otherwise so it can never break a
+# macOS/Linux install.
 install_windows_cmd_shim() {
   local node_bin="$1"
   case "$(uname -s)" in
@@ -805,36 +821,17 @@ install_windows_cmd_shim() {
   esac
   command -v cygpath >/dev/null 2>&1 || return 0
 
-  local bin_dir="${HOME}/.local/bin"
-  local cmd_path="${bin_dir}/nexus.cmd"
-  local node_src node_win cli_win node_flags node_major_for_shim
+  local node_src home_win
   node_src="${node_bin:-$(command -v node 2>/dev/null || true)}"
   [[ -n "${node_src}" ]] || return 0
-  node_win="$(cygpath -w "${node_src}" 2>/dev/null || true)"
-  cli_win="$(cygpath -w "${CLI}" 2>/dev/null || true)"
-  [[ -n "${node_win}" && -n "${cli_win}" ]] || return 0
+  home_win="$(cygpath -w "${HOME}" 2>/dev/null || true)"
+  [[ -n "${home_win}" ]] || return 0
 
-  if node_major_for_shim="$("${node_src}" -p "process.versions.node.split('.')[0]" 2>/dev/null)" \
-    && [[ "${node_major_for_shim}" =~ ^[0-9]+$ ]] && (( node_major_for_shim >= 22 )); then
-    node_flags="--disable-warning=ExperimentalWarning"
+  if "${node_src}" "${CLI}" internal install-launchers --home "${home_win}"; then
+    install_note "Installed Windows launchers (default launcher directory)."
   else
-    node_flags=""
+    install_note "Windows launchers were not installed; rerun: nexus internal install-launchers" >&2
   fi
-
-  mkdir -p "${bin_dir}"
-  rm -f "${cmd_path}"
-  if [[ -n "${node_flags}" ]]; then
-    cat > "${cmd_path}" <<EOF
-@echo off
-"${node_win}" ${node_flags} "${cli_win}" %*
-EOF
-  else
-    cat > "${cmd_path}" <<EOF
-@echo off
-"${node_win}" "${cli_win}" %*
-EOF
-  fi
-  install_note "Wrote a Windows launcher shim at ${cmd_path}."
 }
 
 # Move FireConnect's ~/.fireconnect to ~/.nexus and leave ~/.fireconnect as a

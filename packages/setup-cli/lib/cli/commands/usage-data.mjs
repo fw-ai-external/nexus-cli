@@ -35,7 +35,7 @@ export async function runUsageDataCommand(ctx) {
  * @returns {Promise<import("../../fireworks/user-settings.mjs").ShareNexusAnalyticsResult | { ok: false, code: string, message: string }>}
  */
 async function usageDataResult(ctx) {
-  const home = ctx.home || (process.env.HOME ?? "");
+  const home = ctx.home || "";
   const { key, source } = await resolveFireworksKeyWithSource({ apiKey: ctx.apiKey, home });
   if (!key) {
     return {

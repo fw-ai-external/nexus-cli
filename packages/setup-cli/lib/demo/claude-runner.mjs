@@ -14,6 +14,7 @@ import { CLAUDE_FIREROUTER_ENV_KEYS } from "../firerouter/core.mjs";
 import { computeClaudeUsageCost } from "../harnesses/claude/usage/pricing.mjs";
 import { isFirerouterModelPattern } from "../fireworks/model-specs.mjs";
 import { lookupFireworksPricing } from "../fireworks/pricing.mjs";
+import { resolveCommandForSpawn } from "../harness/spawn-command.mjs";
 import { stripClaudeCodeContextSuffix } from "../harnesses/claude/code-context.mjs";
 
 // Only stripped when racing in an isolated CLAUDE_CONFIG_DIR (legacy path).
@@ -501,7 +502,12 @@ export async function runClaude({
   // tools mid-demo.
   args.push("--tools", tools);
   args.push("--strict-mcp-config");
-  const child = spawn("claude", args, {
+  // Windows: npm installs claude as claude.cmd, which CreateProcess cannot
+  // start without a shell, so the resolver returns a node + JS entry or a
+  // cmd.exe /d /v:off /s /c wrapper. POSIX stays a plain spawn.
+  const target = resolveCommandForSpawn("claude", [], { cwd, env: childEnv });
+  const child = spawn(target.command, [...target.args, ...args], {
+    ...target.options,
     cwd,
     stdio: ["ignore", "pipe", "pipe"],
     env: childEnv,

@@ -5,7 +5,6 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { claudeDesktopDataDir } from "../../lib/harnesses/claude-desktop/core.mjs";
-import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/lineup.mjs";
 import { copilotDataDbPath } from "../../lib/harnesses/copilot-app/sqlite.mjs";
 import { cursorPathsFor } from "../../lib/harness/context.mjs";
 import { ensureCursorTable } from "../../lib/harnesses/cursor/sqlite.mjs";
@@ -20,6 +19,7 @@ import { resetSecretStoreForTests, setSecret } from "../../lib/keys/secret-store
 import {
   FIREWORKS_INFERENCE_URL,
   HAS_SQLITE,
+  childDesktopDataDir,
   runCli,
   runCliJson,
   withTempHome,
@@ -212,7 +212,9 @@ describe("nexus status --json perHarness[].keyCurrent", () => {
       await run(["login", "--api-key", KEY], home, env);
       await writeGlobalConfig(home, { harnesses: { "claude-desktop": { enabled: true, provider: "fireworks" } } });
       const port = 8799;
-      const profilePath = path.join(thirdPartyDir(home), "configLibrary", "profile-under-test.json");
+      // The child CLI resolves this directory from its own env (`isolatedProfileEnv`),
+      // so write the fixture where the child will read it.
+      const profilePath = path.join(childDesktopDataDir(home, "Claude-3p"), "configLibrary", "profile-under-test.json");
       const writeProfile = async (apiKey) => {
         await mkdir(path.dirname(profilePath), { recursive: true });
         await writeFile(profilePath, JSON.stringify({

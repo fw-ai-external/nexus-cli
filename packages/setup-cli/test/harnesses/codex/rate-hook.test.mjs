@@ -2443,23 +2443,31 @@ describe("codex stateless /rate hook", () => {
 
       // End-to-end: seed separate encrypted stores in caller HOME and exportHome; hook must use exportHome's key.
       const masterKey = "b".repeat(64);
+      // Seed through the library's own write path (setSecret), not a raw
+      // builtinSetPassword with the plain service name: on win32, a target
+      // home that differs from the process home is an isolated session, and
+      // `nexus` stores its key under <home>\.nexus\keyring with an
+      // isolation-hashed service name (M4-I2). The hook resolves the key with
+      // the same scoping, so seeding the same way keeps the write and the
+      // read symmetric on every platform.
       const seedProfile = (targetHome, apiKey) => {
         const seedEnv = {
           ...process.env,
-          ...isolatedProfileEnv(targetHome),
-          HOME: targetHome,
-          USERPROFILE: targetHome,
+          ...isolatedProfileEnv(home),
+          HOME: home,
+          USERPROFILE: home,
           NEXUS_KEY_STORAGE: "file",
           KEYRING_FILE_MASTER_KEY: masterKey,
         };
         delete seedEnv.NEXUS_SECRET_STORE;
+        delete seedEnv.FIREWORKS_API_KEY;
         execFileSync(
           process.execPath,
           [
             "--input-type=module",
             "-e",
-            `const { builtinSetPassword } = await import(${JSON.stringify(BUILTIN_FILE_STORE_URL)});
-             await builtinSetPassword("FireworksAI", "fireworks-api-key", ${JSON.stringify(apiKey)});`,
+            `const { setSecret } = await import(${JSON.stringify(SECRET_STORE_URL)});
+             await setSecret(${JSON.stringify(apiKey)}, ${JSON.stringify(targetHome)});`,
           ],
           { env: seedEnv, encoding: "utf8" },
         );

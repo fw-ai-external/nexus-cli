@@ -1,7 +1,13 @@
-export const ENCRYPTED_FILE_BACKEND_LABEL = "Encrypted file (AES-256-GCM, 0600)";
+import process from "node:process";
+
+export const ENCRYPTED_FILE_BACKEND_LABEL = process.platform === "win32"
+  ? "Encrypted file (AES-256-GCM)"
+  : "Encrypted file (AES-256-GCM, 0600)";
 
 const DEFAULT_FILE_UNAVAILABLE_ERROR =
-  "HOME is not set and XDG_DATA_HOME is unset. Set HOME (or XDG_DATA_HOME) to a writable path so the encrypted-file store can be created.";
+  process.platform === "win32"
+    ? "HOME is not set. Set HOME to a writable path so the encrypted-file store can be created, or enable Windows Credential Manager (the Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring)."
+    : "HOME is not set and XDG_DATA_HOME is unset. Set HOME (or XDG_DATA_HOME) to a writable path so the encrypted-file store can be created.";
 
 /**
  * @param {string | null} fileLocation

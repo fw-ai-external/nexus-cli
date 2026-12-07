@@ -4,6 +4,7 @@ import process from "node:process";
 import { harnessCommandEnv, resolveHarnessCommand } from "../../harness/detect.mjs";
 
 import { ensureIdeStopped, isIdeRunning, quitInstruction } from "../../io/ide-running.mjs";
+import { findProcesses } from "../../system/process-inspect.mjs";
 
 /* -------------------------------------------------------------------------- */
 /* Running-ChatGPT guard — the ChatGPT app shares ~/.codex/config.toml and the  */
@@ -115,8 +116,52 @@ function ownProcessLines(psOutput, uid) {
 }
 
 /**
+ * Windows has no `ps`, so ask CIM for the same facts. Whole-token match on
+ * `app-server`: a path that merely contains the word is not an app-server.
+ * @param {string} commandLine
+ * @returns {string|null} the command line from the `app-server` token on, or
+ *   null when the token is absent (the shape the `CODEX_APP_SERVER` regexes
+ *   expect, which are anchored on that token).
+ */
+function appServerTail(commandLine) {
+  const match = String(commandLine ?? "").match(/(^|\s)app-server(\s|$)/);
+  return match ? String(commandLine).slice(match.index + match[1].length) : null;
+}
+
+/**
+ * The Windows counterpart of {@link classifyCodexProcesses}: `codex.exe` run as
+ * `app-server` is either the shared daemon or an editor's private stdio backend,
+ * and the bare `codex.exe` is a session. Inspection failures (no WMI, locked
+ * down host) degrade to "nothing found" rather than failing the write.
+ * @returns {{ sessions: number[], daemons: number[] }}
+ */
+function listWindowsCodexProcesses() {
+  const sessions = [];
+  const daemons = [];
+  try {
+    for (const proc of findProcesses((found) => {
+      return String(found?.name ?? "").trim().toLowerCase() === "codex.exe";
+    })) {
+      const pid = Number(proc?.pid);
+      const tail = appServerTail(proc?.commandLine);
+      if (!pid || tail === null) {
+        continue;
+      }
+      if (CODEX_MANAGED_DAEMON.test(tail)) {
+        daemons.push(pid);
+      } else if (pid !== process.pid) {
+        sessions.push(pid);
+      }
+    }
+  } catch {
+    return { sessions: [], daemons: [] };
+  }
+  return { sessions, daemons };
+}
+
+/**
  * @returns {{ sessions: number[], daemons: number[] }} running Codex processes,
- *   empty on Windows or when `ps` is unavailable.
+ *   empty when the platform offers no way to list them.
  */
 function listCodexProcesses() {
   // Never read (and so never signal) the developer's real Codex under test:
@@ -125,7 +170,7 @@ function listCodexProcesses() {
     return classifyCodexProcesses(process.env.NEXUS_TEST_CODEX_PS ?? "");
   }
   if (os.platform() === "win32") {
-    return { sessions: [], daemons: [] };
+    return listWindowsCodexProcesses();
   }
   try {
     // -ww: never truncate args, or `--managed-daemon` can fall off the end.

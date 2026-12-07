@@ -17,6 +17,8 @@ export async function readJsonIfExists(filePath) {
 }
 
 export function writeJson(filePath, value, { mode } = {}) {
+  // writeFileAtomic refuses a relative `.nexus` destination; this wrapper keeps
+  // the same guard for every JSON write (M2.R12).
   return writeFileAtomic(
     filePath,
     `${JSON.stringify(value, null, 2)}\n`,

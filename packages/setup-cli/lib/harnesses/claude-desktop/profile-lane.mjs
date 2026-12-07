@@ -37,8 +37,10 @@ import { copyPrivateTree, ensurePrivateParent, restoreTreeModes, writePrivateFil
 import { printBody, printNote } from "../../cli/messages.mjs";
 import { claudeDesktopDataDir } from "./core.mjs";
 import {
-  SHIM_AGENT_LABEL, SUPPORTED_PLATFORMS, buildShimServiceFile, launchAgentPlistPath,
-  retireLegacyShimAgent, shimServiceFilePath, shimTrustOptions, startShimService, stopShimService,
+  assertDesktopPlatformSupported, SHIM_AGENT_LABEL, buildShimServiceFile, defaultWin32StartupDir,
+  installShimServiceWin32, launchAgentPlistPath, removeScheduledTask, retireLegacyShimAgent,
+  shimServiceFilePath, shimTrustOptions, startShimService, startShimServiceWin32,
+  stopShimService, stopShimServiceWin32, win32TaskXmlPath,
 } from "./platform.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 import { ensureShimSecret, probeShimIdentity, readShimSecret } from "./shim-auth.mjs";
@@ -973,9 +975,13 @@ export function shimNotReadyMessage({ port, newErrors, platform = process.platfo
     const tail = newErrors.split("\n").slice(-8).join("\n");
     return `${head} It reported:\n${tail}\nFull log: ~/.nexus/claude-desktop/shim.err.log`;
   }
-  const status = platform === "linux"
-    ? `systemctl --user status ${SHIM_LABEL}`
-    : `launchctl print gui/$(id -u)/${SHIM_LABEL}`;
+  // Windows has no launchctl/systemctl analogue to point at: the shim is a
+  // scheduled task there, and `status` is the command that reports it.
+  const status = platform === "win32"
+    ? "nexus claude-desktop status"
+    : platform === "linux"
+      ? `systemctl --user status ${SHIM_LABEL}`
+      : `launchctl print gui/$(id -u)/${SHIM_LABEL}`;
   return `${head} It exited without an error; check the service with \`${status}\`.`;
 }
 
@@ -1141,14 +1147,55 @@ async function backupConfigLibrary(home, log, { shimUrl } = {}) {
 }
 
 /**
- * Write the shim's service file for this install and (re)start it, then wait
- * until the listener proves it is our shim. A service this call created is
- * removed again on failure; one that already existed is left for `off`.
+ * Write the shim's service definition for this install and (re)start it, then
+ * wait until the listener proves it is our shim. A service this call created
+ * is removed again on failure; one that already existed is left for `off`.
+ * Windows registers a scheduled task (or the Startup-folder fallback) instead
+ * of a launchd/systemd file; no launchd file is written or stat'ed there and
+ * process.getuid is never reached.
  * @param {string} home
- * @param {{ port: number, secret: string, allowSystemChanges: boolean, start?: typeof startShimService, wait?: typeof waitForShim }} options
+ * @param {{ port: number, secret: string, allowSystemChanges: boolean,
+ *   platform?: string, start?: typeof startShimService, wait?: typeof waitForShim,
+ *   run?: Function, startupDir?: string, taskXmlPath?: string }} options
  */
-async function installShimService(home, { port, secret, allowSystemChanges, start = startShimService, wait = waitForShim }) {
+async function installShimService(home, {
+  port, secret, allowSystemChanges,
+  platform = process.platform,
+  start = startShimService, wait = waitForShim,
+  run, startupDir, taskXmlPath,
+}) {
   const dataDir = claudeDesktopDataDir(home);
+  if (platform === "win32") {
+    const entry = preferDataDirPath(fileURLToPath(new URL("shim.mjs", import.meta.url)));
+    const xmlPath = taskXmlPath ?? win32TaskXmlPath(home);
+    const taskOptions = {
+      allowSystemChanges,
+      run,
+      startupDir: startupDir ?? defaultWin32StartupDir(),
+      xmlPath,
+      executable: process.execPath,
+      arguments: [...shimTrustOptions().nodeArgs, entry, "--home", home],
+    };
+    const errorPath = path.join(dataDir, "shim.err.log");
+    const errorOffset = await fileSize(errorPath);
+    // First install = no task definition from an earlier `on` yet.
+    const firstInstall = !(await stat(xmlPath).then(() => true, () => false));
+    try {
+      await installShimServiceWin32(taskOptions);
+      await startShimServiceWin32(taskOptions);
+      await wait(port, { secret, errorPath, errorOffset });
+    } catch (error) {
+      // A first install has no profile state yet, so `off` would not know to
+      // remove the task; undo it here. A pre-existing task is left for `off`.
+      if (firstInstall) {
+        await stopShimServiceWin32(taskOptions).catch(() => {});
+        await removeScheduledTask(taskOptions).catch(() => {});
+        await rm(xmlPath, { force: true });
+      }
+      throw error;
+    }
+    return;
+  }
   const entry = preferDataDirPath(fileURLToPath(new URL("shim.mjs", import.meta.url)));
   const servicePath = shimServicePath(home);
   const firstInstall = await stat(servicePath).then(() => false, () => true);
@@ -1186,10 +1233,12 @@ async function installShimService(home, { port, secret, allowSystemChanges, star
  * and restart it. The fix for a shim that is down after a reboot, an
  * upgrade, or a crash; safe while Claude Desktop is running.
  * @param {string} home
- * @param {{ allowSystemChanges?: boolean, start?: typeof startShimService, wait?: typeof waitForShim }} [options]
+ * @param {{ allowSystemChanges?: boolean, start?: typeof startShimService, wait?: typeof waitForShim,
+ *   platform?: string, run?: Function, startupDir?: string, taskXmlPath?: string }} [options]
  */
 export async function restartShim(home, {
   allowSystemChanges = process.env.NEXUS_TEST !== "1", start, wait,
+  platform = process.platform, run, startupDir, taskXmlPath,
 } = {}) {
   const state = await readProfileState(home);
   if (!state?.port || !(await stat(shimStatePath(home)).then(() => true, () => false))) {
@@ -1197,7 +1246,10 @@ export async function restartShim(home, {
   }
   if (!allowSystemChanges) return;
   const secret = await ensureShimSecret(claudeDesktopDataDir(home));
-  await installShimService(home, { port: state.port, secret, allowSystemChanges, start, wait });
+  await installShimService(home, {
+    port: state.port, secret, allowSystemChanges, start, wait,
+    platform, run, startupDir, taskXmlPath,
+  });
 }
 
 /**
@@ -1234,9 +1286,7 @@ async function enableProfileLaneSteps(home, {
   log = (line) => console.log(line),
   progress = { shimRestarted: false },
 } = {}) {
-  if (!SUPPORTED_PLATFORMS.includes(process.platform)) {
-    throw new Error("Claude Desktop support requires macOS or Linux.");
-  }
+  assertDesktopPlatformSupported();
   const key = await resolveFireworksKeyWithSource({ home });
   if (!key.key) {
     throw keyStoreUnreadableError()
@@ -1395,6 +1445,8 @@ export async function disableProfileLane(home, {
   allowSystemChanges = true,
   log = (line) => console.log(line),
   readdirFn = readdir,
+  platform = process.platform,
+  run,
 } = {}) {
   const state = await readProfileState(home);
   if (!state) {
@@ -1441,14 +1493,25 @@ export async function disableProfileLane(home, {
 
   await removeDesktopCredential(claudeDesktopDataDir(home));
   if (process.env.NEXUS_TEST !== "1" && allowSystemChanges) {
-    await stopShimService({ allowSystemChanges, label: SHIM_LABEL, unitPath: shimServicePath(home) });
+    if (platform === "win32") {
+      // End the running instance (or remove the Startup fallback), then drop
+      // the registration: `off` must leave no scheduled task behind.
+      await stopShimServiceWin32({ allowSystemChanges, run });
+      await removeScheduledTask({ allowSystemChanges, run });
+    } else {
+      await stopShimService({ allowSystemChanges, label: SHIM_LABEL, unitPath: shimServicePath(home) });
+    }
     await retireLegacyShimAgent(home, { allowSystemChanges }).catch(() => {});
   }
   // Only now that profiles are restored and the shim is stopped: uninstall
   // discovery reads this flag, so clearing it earlier would let a failed off
   // drop Claude Desktop (and its profile backup) from a later uninstall.
   await markHarnessEnabled(home, false);
-  await rm(shimServicePath(home), { force: true });
+  if (platform === "win32") {
+    await rm(win32TaskXmlPath(home), { force: true });
+  } else {
+    await rm(shimServicePath(home), { force: true });
+  }
   await rm(shimStatePath(home), { force: true });
   await rm(profileStatePath(home), { force: true });
   // Sessions are NOT migrated: each deployment keeps its own conversation

@@ -235,10 +235,20 @@ describe("claude status line", () => {
     // Claude Code spawns through a shell whose PATH need not contain our Node.
     assert.match(command, /bin[/\\]claude-statusline\.mjs/);
     assert.ok(
-      path.isAbsolute(command.split(" ").at(-1).replace(/^'|'$/g, "")),
+      path.isAbsolute(command.split(" ").at(-1).replace(/^['"]|['"]$/g, "")),
       command,
     );
     assert.deepEqual(Object.keys(claudeStatusLineSettings()).sort(), ["command", "type"]);
+  });
+
+  it("quotes the command for the host shell", () => {
+    const command = claudeStatusLineCommand();
+    if (process.platform === "win32") {
+      // cmd.exe: every value is double-quoted; a single quote is not a
+      // delimiter, so no single-quoted Windows path may appear.
+      assert.match(command, /^"[^"]+" "[^"]+"$/);
+      assert.doesNotMatch(command, /'/);
+    }
   });
 
   it("claims only its own status line", () => {

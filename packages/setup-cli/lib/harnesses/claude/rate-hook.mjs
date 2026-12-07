@@ -3,7 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { shellQuote } from "../../cli/path.mjs";
+import { quoteCommandForPlatform } from "../../cli/path.mjs";
 import { FIREWORKS_GATEWAY_URL } from "../../fireworks/models.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { readJsonIfExists } from "../../io/json.mjs";
@@ -65,8 +65,11 @@ function rateHookScript() {
 }
 
 export function claudeRateHookCommand({ settingsPath = "" } = {}) {
-  const base = `${shellQuote(stableNodeExec(process.execPath))} ${shellQuote(rateHookScript())}`;
-  return settingsPath ? `${base} --settings-path ${shellQuote(path.resolve(settingsPath))}` : base;
+  const values = [stableNodeExec(process.execPath), rateHookScript()];
+  if (settingsPath) {
+    values.push("--settings-path", path.resolve(settingsPath));
+  }
+  return quoteCommandForPlatform(values);
 }
 
 export function isNexusRateHookCommand(hook) {

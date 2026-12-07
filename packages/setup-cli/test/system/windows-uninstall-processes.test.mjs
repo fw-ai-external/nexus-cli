@@ -22,7 +22,22 @@ const processRow = (pid, values = {}) => ({
   ...values,
 });
 const listing = (rows) => async () => ({ stdout: JSON.stringify(rows) });
-const options = (rows) => ({ platform: "win32", ...own, run: listing(rows) });
+// `list` has to hand back the same rows in process-inspect shape. Without it
+// the real listing leaks in: every node.exe on the host counts as a managed
+// image, so the assertions below never see the rows they are about.
+const listedRows = (rows) => rows.map((row) => ({
+  pid: row.ProcessId,
+  parentPid: row.ParentProcessId,
+  name: row.Name,
+  executablePath: row.ExecutablePath,
+  commandLine: row.CommandLine,
+  ...(row.TestTasklistOnly ? { moduleInspection: false } : {}),
+}));
+const options = (rows) => ({
+  platform: "win32", ...own,
+  list: async () => listedRows(rows),
+  run: listing(rows),
+});
 
 function powershellListing(t, tempHome, rows, expectedCandidates, expectedModules = expectedCandidates) {
   const query = { executed: false };
@@ -250,6 +265,9 @@ describe("Windows uninstall process preflight", () => {
 
   it("uses a fixed, hidden, bounded system PowerShell query, not a shell or interpolated paths", async () => {
     await assertWindowsUninstallSafe(home, { platform: "win32", env: { SystemRoot: "C:\\Windows" },
+      // This test is about the query we send, so the listing it starts from is
+      // empty: nothing else may leak in and turn it into a blocker check.
+      list: async () => [],
       run: async (executable, args, settings) => {
         assert.equal(executable, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
         assert.deepEqual(args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
@@ -270,14 +288,22 @@ describe("Windows uninstall process preflight", () => {
     });
   });
 
+  // M8 moved the process listing behind `list`, so a broken query surfaces at
+  // that seam now. The raw shapes below are what each tool hands back when it
+  // cannot answer; every one of them has to fail closed and stay private.
+  const listingFailure = (failure) => {
+    if (failure === "spawn") return Object.assign(new Error("spawn private-query-details ENOENT"), { code: "ENOENT" });
+    if (failure === "timeout") return Object.assign(new Error("private-query-details timed out"), { code: "INSPECT_TIMEOUT" });
+    if (failure === "buffer") return new Error("maxBuffer exceeded: private-query-details");
+    return new Error(`private-query-details (${failure})`);
+  };
   for (const failure of ["spawn", "timeout", "buffer", "invalid JSON", "empty", "invalid rows", "object"]) {
     it(`fails closed on ${failure} without exposing raw query output`, async () => {
-      const run = async () => {
-        if (["spawn", "timeout", "buffer"].includes(failure)) throw new Error("private-query-details");
-        return { stdout: failure === "empty" ? "" : failure === "invalid rows" ? '[{"Name":"private-query-details"}]'
-          : failure === "object" ? "{}" : "private-query-details" };
-      };
-      await assert.rejects(assertWindowsUninstallSafe(home, { ...options([]), run }), (error) => {
+      await assert.rejects(assertWindowsUninstallSafe(home, {
+        ...options([]),
+        list: async () => { throw listingFailure(failure); },
+        run: async () => assert.fail("must not probe loaded modules"),
+      }), (error) => {
         assert.match(error.message, /process inspection failed or timed out/);
         assert.match(error.message, /Quit Nexus Desktop/);
         assert.doesNotMatch(error.message, /private-query-details/);
@@ -326,12 +352,27 @@ describe("Windows uninstall process preflight", () => {
         CommandLine: 'node "C:\\Apps\\Nexus\\node\\signin-helper.mjs"', ModulePaths: [dll],
       }), processRow(300, { Name: "nexus-desktop.exe", ExecutablePath: "C:\\Apps\\nexus-desktop.exe", CommandLine: null })];
       const entry = new URL("../../bin/nexus.mjs", import.meta.url).href;
+      // The child feeds the split contract: process-inspect rows (raw PS
+      // JSON, parsed by listProcesses) and moduleQuery module rows.
+      const listed = rows.map(({ ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine }) => ({
+        ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine,
+      }));
+      const modules = rows.map((row) => ({
+        ProcessId: row.ProcessId, ModulePaths: row.ModulePaths, ModuleInspectionFailed: row.ModuleInspectionFailed,
+      }));
       const script = `
         import cp from 'node:child_process';
         import { syncBuiltinESMExports } from 'node:module';
         import { promisify } from 'node:util';
+        const listed = ${JSON.stringify(listed)};
+        const modules = ${JSON.stringify(modules)};
+        const realSpawnSync = cp.spawnSync;
+        cp.spawnSync = (exe, args, opts) => (/pwsh|powershell/i.test(String(exe))
+          ? { status: 0, stdout: Buffer.from(JSON.stringify(listed)), stderr: Buffer.alloc(0) }
+          : realSpawnSync(exe, args, opts));
+        syncBuiltinESMExports();
         cp.execFile = Object.assign(() => { throw new Error('unexpected callback query'); }, {
-          [promisify.custom]: async () => ({ stdout: ${JSON.stringify(JSON.stringify(rows))} })
+          [promisify.custom]: async () => ({ stdout: JSON.stringify(modules) })
         });
         syncBuiltinESMExports();
         Object.defineProperty(process, 'platform', { value: 'win32' });
@@ -383,4 +424,190 @@ describe("Windows uninstall process preflight", () => {
       }
     });
   });
+
+  // A tasklist row: managed image names were checked, loaded modules were not.
+  const tasklistRow = (pid, values = {}) => ({
+    pid, parentPid: -1, name: "example.exe", executablePath: null, commandLine: null,
+    moduleInspection: false, ...values,
+  });
+  const tasklistScan = (rows) => ({
+    ...options([]), list: async () => rows, run: async () => assert.fail("must not inspect loaded modules"),
+  });
+  // cleanupPaths is handed { failures, deferred }; recording it must keep that
+  // shape or the cleanup step reads undefined.
+  const recordCleanup = (seen) => async (_home, paths) => {
+    seen.push(paths);
+    return { failures: [], deferred: [] };
+  };
+  it("names every inspection tool that failed when none of them ran", async () => {
+    await withTempHome("uninstall-no-tool-", async (tempHome) => {
+      const cleaned = [];
+      const failClosed = (error) => {
+        assert.match(error.message, /Windows process inspection is unavailable/);
+        assert.match(error.message, /Quit Nexus Desktop and any other Nexus CLI processes, then rerun `nexus uninstall`\./);
+        assert.match(error.message, /Uninstall stopped before file cleanup\./);
+        return true;
+      };
+      await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+        checkProcesses: async () => {
+          throw Object.assign(new Error("No process inspection tool succeeded"), {
+            code: "INSPECT_UNAVAILABLE",
+            failures: [
+              { tool: "pwsh", reason: "executable not found" },
+              { tool: "powershell", reason: "executable not found" },
+              { tool: "tasklist", reason: "exit code 1" },
+            ],
+          });
+        },
+        cleanupPaths: recordCleanup(cleaned),
+      }), (error) => {
+        assert.match(error.message, /Failed tools: pwsh: executable not found; powershell: executable not found; tasklist: exit code 1/);
+        return failClosed(error);
+      });
+      // One tool that failed on its own still has to be named.
+      await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+        checkProcesses: async () => {
+          throw Object.assign(new Error("tasklist could not read the process list"), {
+            code: "INSPECT_UNAVAILABLE", tool: "tasklist",
+          });
+        },
+        cleanupPaths: () => assert.fail("must not schedule cleanup"),
+      }), (error) => {
+        assert.match(error.message, /Failed tools: tasklist: tasklist could not read the process list/);
+        return failClosed(error);
+      });
+      assert.deepEqual(cleaned, []);
+    });
+  });
+
+  it("refuses a tasklist-only scan, and says which check was skipped when nothing is proven", async () => {
+    await withTempHome("uninstall-tasklist-only-", async (tempHome) => {
+      // A running Desktop is a proven blocker even from a tasklist row, so the
+      // refusal names it rather than the missing module check.
+      await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+        checkProcesses: (base) => assertWindowsUninstallSafe(base, tasklistScan([
+          tasklistRow(300, { name: "nexus-desktop.exe", executablePath: "C:\\Apps\\nexus-desktop.exe" }),
+        ])),
+        cleanupPaths: () => assert.fail("must not schedule cleanup"),
+      }), (error) => {
+        assert.match(error.message, /nexus-desktop\.exe \(PID 300; Nexus Desktop\)/);
+        assert.match(error.message, /(?:Quit Nexus Desktop and any other listed processes|Stop the listed processes), then rerun `nexus uninstall`\./);
+        return true;
+      });
+      // With no blocker, the only thing left to report is the check that could
+      // not run, plus the two ways to opt out of it.
+      await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+        checkProcesses: (base) => assertWindowsUninstallSafe(base, tasklistScan([tasklistRow(400)])),
+        cleanupPaths: () => assert.fail("must not schedule cleanup"),
+      }), (error) => {
+        assert.match(error.message, /loaded-module inspection is unavailable \(only tasklist succeeded\)/);
+        assert.match(error.message, /--force-cleanup/);
+        assert.match(error.message, /NEXUS_FORCE_UNINSTALL=1/);
+        return true;
+      });
+      // A candidate whose modules could not be read is the same gap, reached
+      // through the PowerShell path instead of the tasklist fallback.
+      await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+        checkProcesses: async () => {
+          throw Object.assign(new Error("Cannot safely uninstall Nexus CLI: Windows could not inspect a candidate process's loaded modules. Quit Nexus Desktop and other Nexus CLI processes, then rerun `nexus uninstall`."),
+            { code: "MODULE_INSPECTION_UNAVAILABLE" });
+        },
+        cleanupPaths: () => assert.fail("must not schedule cleanup"),
+      }), /Loaded-module inspection is unavailable\. Pass --force-cleanup \(or set NEXUS_FORCE_UNINSTALL=1\) to skip this check\./);
+    });
+  });
+
+  it("--force-cleanup finishes without a blocker and names the check it skipped", async (t) => {
+    await withTempHome("uninstall-force-cleanup-", async (tempHome) => {
+      const warnings = [];
+      t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
+      for (const [checkProcesses, skipped] of [
+        [(base) => assertWindowsUninstallSafe(base, tasklistScan([tasklistRow(400)])), "(tasklist-only scan)"],
+      ]) {
+        const cleaned = [];
+        warnings.length = 0;
+        await runUninstallCommand({ home: tempHome, force: true, forceCleanup: true }, {
+          checkProcesses, cleanupPaths: recordCleanup(cleaned),
+        });
+        assert.equal(cleaned.length, 1, "cleanup runs once");
+        assert.deepEqual(warnings, [`Warning: --force-cleanup set; skipping the loaded-module check ${skipped}.`]);
+      }
+      // A candidate whose modules could not be read is the same opt-out.
+      warnings.length = 0;
+      await runUninstallCommand({ home: tempHome, force: true, forceCleanup: true }, {
+        checkProcesses: async () => {
+          throw Object.assign(new Error("Cannot safely uninstall Nexus CLI: Windows could not inspect a candidate process's loaded modules. Quit Nexus Desktop and other Nexus CLI processes, then rerun `nexus uninstall`."),
+            { code: "MODULE_INSPECTION_UNAVAILABLE" });
+        },
+        cleanupPaths: recordCleanup([]),
+      });
+      assert.deepEqual(warnings, ["Warning: --force-cleanup set; skipping the loaded-module check (module inspection failed)."]);
+    });
+  });
+
+  it("treats NEXUS_FORCE_UNINSTALL=1 like --force-cleanup and nothing else", async (t) => {
+    await withTempHome("uninstall-force-env-", async (tempHome) => {
+      const warnings = [];
+      t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
+      const before = process.env.NEXUS_FORCE_UNINSTALL;
+      const checkProcesses = (base) => assertWindowsUninstallSafe(base, tasklistScan([tasklistRow(400)]));
+      try {
+        process.env.NEXUS_FORCE_UNINSTALL = "1";
+        const cleaned = [];
+        await runUninstallCommand({ home: tempHome, force: true }, {
+          checkProcesses, cleanupPaths: recordCleanup(cleaned),
+        });
+        assert.equal(cleaned.length, 1, "the environment variable is an opt-out, not a no-op");
+        assert.deepEqual(warnings, ["Warning: --force-cleanup set; skipping the loaded-module check (tasklist-only scan)."]);
+
+        // Any other value is not an opt-out: fail closed as before.
+        warnings.length = 0;
+        process.env.NEXUS_FORCE_UNINSTALL = "0";
+        await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+          checkProcesses, cleanupPaths: () => assert.fail("must not schedule cleanup"),
+        }), /loaded-module inspection is unavailable \(only tasklist succeeded\)/);
+        assert.deepEqual(warnings, []);
+
+        delete process.env.NEXUS_FORCE_UNINSTALL;
+        await assert.rejects(runUninstallCommand({ home: tempHome, force: true }, {
+          checkProcesses, cleanupPaths: () => assert.fail("must not schedule cleanup"),
+        }), /loaded-module inspection is unavailable \(only tasklist succeeded\)/);
+      } finally {
+        if (before === undefined) delete process.env.NEXUS_FORCE_UNINSTALL;
+        else process.env.NEXUS_FORCE_UNINSTALL = before;
+      }
+    });
+  });
+
+  for (const forceCleanup of [false, true]) {
+    it(`still refuses a proven blocker with --force and --force-cleanup=${forceCleanup}`, async () => {
+      await withTempHome("uninstall-proven-blocker-", async (tempHome) => {
+        const files = [".nexus/cli/example.node", ".nexus/config.json", ".local/bin/nexus.cmd"];
+        for (const file of files) {
+          await mkdir(path.dirname(path.join(tempHome, file)), { recursive: true });
+          await writeFile(path.join(tempHome, file), "example original contents");
+        }
+        const rows = [
+          processRow(200, {
+            ParentProcessId: 300,
+            CommandLine: 'node "C:\\Apps\\signin-helper.mjs"',
+            ModulePaths: [path.join(tempHome, ".nexus", "cli", "example.node")],
+          }),
+          processRow(300, { Name: "nexus-desktop.exe", ExecutablePath: "C:\\Apps\\nexus-desktop.exe", CommandLine: null }),
+        ];
+        await assert.rejects(runUninstallCommand({ home: tempHome, force: true, forceCleanup }, {
+          checkProcesses: (base) => assertWindowsUninstallSafe(base, options(rows)),
+          cleanupPaths: () => assert.fail("must not schedule cleanup"),
+        }), (error) => {
+          assert.match(error.message, /node\.exe \(PID 200; Nexus Desktop\)/);
+          assert.match(error.message, /Quit Nexus Desktop and any other listed processes, then rerun `nexus uninstall`\./);
+          assert.doesNotMatch(error.message, /force-cleanup|Loaded-module/);
+          return true;
+        });
+        for (const file of files) {
+          assert.equal(await readFile(path.join(tempHome, file), "utf8"), "example original contents", file);
+        }
+      });
+    });
+  }
 });

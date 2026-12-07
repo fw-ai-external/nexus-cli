@@ -52,7 +52,7 @@ export {
 export { runInteractiveSignIn, signInSucceeded } from "../../auth/login/flows.mjs";
 
 function requireHome(ctx) {
-  const home = ctx.home || (process.env.HOME ?? "");
+  const home = ctx.home || "";
   if (!home) {
     throw new Error("HOME is not set; pass --home or set HOME");
   }
@@ -224,7 +224,7 @@ async function runBrowserLogin(home, ctx) {
  * @returns {Promise<string>} "" when the JSON result was already written.
  */
 async function requireHomeOrJsonResult(ctx) {
-  if (!ctx.json || ctx.home || process.env.HOME) {
+  if (!ctx.json || ctx.home) {
     return requireHome(ctx);
   }
   await runJsonCommand(async () => ({

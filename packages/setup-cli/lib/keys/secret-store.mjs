@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { mkdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -13,6 +14,7 @@ import {
   storeBuiltinFileSecretVerified,
 } from "./builtin-file-secret-store.mjs";
 import { ensureCliDependencies } from "../system/ensure-cli-deps.mjs";
+import { normalizeHomePath, resolveHomeDir, resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import {
   deletePlaintextSecret,
   hasPlaintextSecret,
@@ -106,20 +108,39 @@ let keychainModule = null;
 /**
  * Resolve the HOME to use for the memory store. Tests pass an explicit home
  * (the temp dir) so the memory file is written to the test sandbox, not the
- * real user home. Production calls omit the param and fall back to process.env.HOME.
+ * real user home. Production calls resolve through home-dir.mjs.
  * @param {string} [home]
  * @returns {string}
  */
 function resolveHome(home) {
-  if (home) {
-    return home;
+  const explicit = typeof home === "string" ? home.trim() : "";
+  if (explicit) {
+    try {
+      return resolveHomeDir(process.env, { home: explicit }, process.platform);
+    } catch {
+      return explicit;
+    }
   }
-  return process.env.HOME?.trim() ?? "";
+  return resolveHomeDirOrEmpty(process.env, process.platform);
 }
 
 /**
- * True when an explicit `--home` (or caller home arg) differs from process HOME.
- * Secure backends otherwise read/write via process.env.HOME / XDG, which would
+ * The home this process considers its own: HOME when set, otherwise USERPROFILE on
+ * win32. Normalized for comparison.
+ */
+function processHome() {
+  if (process.env.HOME?.trim()) {
+    return normalizeHomePath(process.env.HOME, process.platform);
+  }
+  if (process.platform === "win32" && process.env.USERPROFILE?.trim()) {
+    return normalizeHomePath(process.env.USERPROFILE, process.platform);
+  }
+  return "";
+}
+
+/**
+ * True when an explicit `--home` (or caller home arg) differs from the process home.
+ * Secure backends otherwise read/write via the process home / XDG, which would
  * cross-contaminate sandboxed `--home` trees with the real user profile.
  * @param {string} resolvedHome
  */
@@ -128,7 +149,88 @@ function isHomeOverride(resolvedHome) {
   if (!resolved) {
     return false;
   }
-  return resolved !== (process.env.HOME?.trim() ?? "");
+  return normalizeHomePath(resolved, process.platform) !== processHome();
+}
+
+/**
+ * The explicit home to isolate on win32, or "" when no isolation applies.
+ * Isolation applies only when an explicit `--home` differs from the process
+ * home; darwin/linux keep the shared default locations (M4-I2).
+ * @param {string} [resolvedHome]
+ * @returns {string}
+ */
+function win32IsolatedKeyringHome(resolvedHome) {
+  if (process.platform !== "win32") {
+    return "";
+  }
+  return isHomeOverride(resolvedHome) ? (resolvedHome ?? "").trim() : "";
+}
+
+/**
+ * File-backend root for an isolated win32 home: `<home>\.nexus\keyring`.
+ * Mirrors NEXUS_KEYRING_ROOT set by runHomeScopedEnv. "" when no isolation.
+ * @param {string} [resolvedHome]
+ * @returns {string}
+ */
+function isolatedKeyringRoot(resolvedHome) {
+  const home = win32IsolatedKeyringHome(resolvedHome);
+  return home ? path.win32.join(home, ".nexus", "keyring") : "";
+}
+
+/**
+ * Credential Manager target / file-store service name for a resolved home.
+ * On win32 with an explicit `--home`, a stable hash of the home is appended
+ * so a sandboxed tree never shares or overwrites the default profile's
+ * entries (M4-I2). Otherwise SECRET_SERVICE, unchanged on every platform.
+ * @param {string} [resolvedHome]
+ * @returns {string}
+ */
+function secretServiceFor(resolvedHome) {
+  if (win32IsolatedKeyringHome(resolvedHome)) {
+    const hash = createHash("sha256")
+      .update(normalizeHomePath(resolvedHome ?? "", process.platform))
+      .digest("hex")
+      .slice(0, 12);
+    return `${SECRET_SERVICE}-${hash}`;
+  }
+  return SECRET_SERVICE;
+}
+
+/**
+ * Isolation state for a resolved home: keychain service name and whether
+ * win32 `--home` isolation applies. Capture before a scope mutates
+ * process.env.HOME.
+ * @param {string} resolvedHome
+ * @returns {{ service: string, isolated: boolean }}
+ */
+function keychainIsolationFor(resolvedHome) {
+  return {
+    service: secretServiceFor(resolvedHome),
+    isolated: Boolean(win32IsolatedKeyringHome(resolvedHome)),
+  };
+}
+
+/**
+ * True when cross-keychain would use its file backend: forced `file`, or an
+ * automatic choice with no native backend. cross-keychain's win32 file root
+ * is %LOCALAPPDATA%\Keyring (the real profile), so an isolated `--home`
+ * session must not let it write there.
+ * @param {any} keychain
+ * @returns {Promise<boolean>}
+ */
+async function crossKeychainFileBackendSelected(keychain) {
+  const forced = effectiveKeyStorageOverride();
+  if (forced === FILE_BACKEND_ID) {
+    return true;
+  }
+  if (forced === "keychain" || forced === NULL_BACKEND_ID) {
+    return false;
+  }
+  try {
+    return !pickNativeBackendId(await keychain.listBackends());
+  } catch {
+    return true;
+  }
 }
 
 const homeScopedContext = new AsyncLocalStorage();
@@ -142,6 +244,9 @@ const homeScopedQueue = { tail: Promise.resolve() };
  * @returns {Promise<T>}
  */
 export function withHomeScopedEnv(resolvedHome, fn) {
+  if (!isHomeOverride(resolvedHome)) {
+    return fn();
+  }
   const parent = homeScopedContext.getStore();
   const queue = parent?.active ? parent : homeScopedQueue;
   const operation = queue.tail.then(() => {
@@ -170,13 +275,30 @@ async function runHomeScopedEnv(resolvedHome, fn) {
   }
 
   const resolved = resolvedHome.trim();
+  // Windows has no XDG directories. Never touch XDG_DATA_HOME / XDG_CONFIG_HOME /
+  // XDG_STATE_HOME there, not even for the duration of one call: a transient XDG
+  // override would leak into any child process or native addon that reads it.
+  const useXdg = process.platform !== "win32";
+  // Compute isolation state BEFORE process.env.HOME is mutated: processHome()
+  // reads the live env, so isHomeOverride(resolvedHome) is only true while the
+  // process home is still the pre-scope value.
+  const isolatedWin32 = !useXdg && Boolean(win32IsolatedKeyringHome(resolvedHome));
+  const isolatedRootValue = isolatedWin32 ? isolatedKeyringRoot(resolvedHome) : "";
   const savedHome = process.env.HOME;
-  const savedXdgData = process.env.XDG_DATA_HOME;
-  const savedXdgConfig = process.env.XDG_CONFIG_HOME;
+  const savedKeyringRoot = isolatedWin32 ? process.env.NEXUS_KEYRING_ROOT : undefined;
+  const savedXdgData = useXdg ? process.env.XDG_DATA_HOME : undefined;
+  const savedXdgConfig = useXdg ? process.env.XDG_CONFIG_HOME : undefined;
 
   process.env.HOME = resolved;
-  process.env.XDG_DATA_HOME = path.join(resolved, ".local", "share");
-  process.env.XDG_CONFIG_HOME = path.join(resolved, ".config");
+  if (isolatedWin32) {
+    // M4-I2: keep the encrypted-file store (and its key file) inside the
+    // explicit --home tree; the default root stays %LOCALAPPDATA%\Keyring.
+    process.env.NEXUS_KEYRING_ROOT = isolatedRootValue;
+  }
+  if (useXdg) {
+    process.env.XDG_DATA_HOME = path.join(resolved, ".local", "share");
+    process.env.XDG_CONFIG_HOME = path.join(resolved, ".config");
+  }
 
   keychainModule = null;
   keychainModulePromise = null;
@@ -194,13 +316,24 @@ async function runHomeScopedEnv(resolvedHome, fn) {
     } else {
       process.env.HOME = savedHome;
     }
+    if (isolatedWin32) {
+      if (savedKeyringRoot === undefined) {
+        delete process.env.NEXUS_KEYRING_ROOT;
+      } else {
+        process.env.NEXUS_KEYRING_ROOT = savedKeyringRoot;
+      }
+    }
     if (savedXdgData === undefined) {
-      delete process.env.XDG_DATA_HOME;
+      if (useXdg) {
+        delete process.env.XDG_DATA_HOME;
+      }
     } else {
       process.env.XDG_DATA_HOME = savedXdgData;
     }
     if (savedXdgConfig === undefined) {
-      delete process.env.XDG_CONFIG_HOME;
+      if (useXdg) {
+        delete process.env.XDG_CONFIG_HOME;
+      }
     } else {
       process.env.XDG_CONFIG_HOME = savedXdgConfig;
     }
@@ -470,9 +603,18 @@ async function prefersFileBackend({ readOnly = false } = {}) {
  * (locked, unavailable).
  * @param {any} keychain
  * @param {string} [account]
+ * @param {{ service: string, isolated: boolean } | null} [isolation] caller's
+ * pre-scope isolation state; null means the default profile (no isolation)
  */
-async function deleteKeychainCopy(keychain, account = SECRET_ACCOUNT) {
+async function deleteKeychainCopy(keychain, account = SECRET_ACCOUNT, isolation = null) {
   const forced = effectiveKeyStorageOverride();
+  const iso = isolation ?? { service: SECRET_SERVICE, isolated: false };
+  if (iso.isolated && await crossKeychainFileBackendSelected(keychain)) {
+    // An isolated win32 session keeps the key in the built-in file store
+    // under <home>\.nexus\keyring; there is no keychain copy to delete.
+    return true;
+  }
+  const service = iso.service;
   try {
     if (!forced && process.platform === "linux") {
       const nativeId = pickNativeBackendId(await keychain.listBackends());
@@ -488,7 +630,7 @@ async function deleteKeychainCopy(keychain, account = SECRET_ACCOUNT) {
       applyCrossKeychainBackend(nativeId);
       keychain.setKeyring?.(null);
       try {
-        await withKeyringTimeout(keychain.deletePassword(SECRET_SERVICE, account), "deletePassword");
+        await withKeyringTimeout(keychain.deletePassword(service, account), "deletePassword");
       } finally {
         if (previous) applyCrossKeychainBackend(previous);
         keychain.setKeyring?.(null);
@@ -501,11 +643,11 @@ async function deleteKeychainCopy(keychain, account = SECRET_ACCOUNT) {
       await ensureBackendEnv(keychain);
     }
     if (await usesMacSecurity(keychain)) {
-      await deleteMacSecret(SECRET_SERVICE, account);
+      await deleteMacSecret(service, account);
       return true;
     }
     await withKeyringTimeout(
-      keychain.deletePassword(SECRET_SERVICE, account),
+      keychain.deletePassword(service, account),
       "deletePassword",
     );
     return true;
@@ -527,11 +669,24 @@ async function usesMacSecurity(keychain) {
 async function storeSecretInSecureBackend(value, home, account = SECRET_ACCOUNT) {
   const trimmed = value?.trim() ?? "";
   const resolvedHome = resolveHome(home);
+  // Capture isolation state before the scope mutates process.env.HOME.
+  const service = secretServiceFor(resolvedHome);
+  const isolated = Boolean(win32IsolatedKeyringHome(resolvedHome));
   await withHomeScopedEnv(resolvedHome, async () => {
-    const keychain = await loadKeychainModule();
+    let keychain = await loadKeychainModule();
+    let builtinOnly = false;
+    if (keychain && isolated
+        && await crossKeychainFileBackendSelected(keychain)) {
+      // cross-keychain's win32 file backend writes to %LOCALAPPDATA%\Keyring,
+      // the real profile. Keep an explicit --home in its own tree: the
+      // built-in encrypted-file store (same layout) serves it under
+      // <home>\.nexus\keyring instead.
+      keychain = null;
+      builtinOnly = true;
+    }
     if (!keychain) {
-      if (useBuiltinFileFallback()) {
-        await storeBuiltinFileSecretVerified(SECRET_SERVICE, account, trimmed);
+      if (builtinOnly || useBuiltinFileFallback()) {
+        await storeBuiltinFileSecretVerified(service, account, trimmed);
         lastReadError = null;
         lastUndecryptableError = null;
         secureReadCache.set(secureCacheKey(resolvedHome, account), trimmed);
@@ -546,10 +701,10 @@ async function storeSecretInSecureBackend(value, home, account = SECRET_ACCOUNT)
     try {
       await ensureBackendEnv(keychain);
       if (await usesMacSecurity(keychain)) {
-        await writeMacSecret(SECRET_SERVICE, account, trimmed);
+        await writeMacSecret(service, account, trimmed);
       } else {
         await withKeyringTimeout(
-          keychain.setPassword(SECRET_SERVICE, account, trimmed),
+          keychain.setPassword(service, account, trimmed),
           "setPassword",
         );
       }
@@ -567,7 +722,7 @@ async function storeSecretInSecureBackend(value, home, account = SECRET_ACCOUNT)
       let readback = null;
       try {
         readback = await withKeyringTimeout(
-          keychain.getPassword(SECRET_SERVICE, account),
+          keychain.getPassword(service, account),
           "getPassword",
         );
       } catch (error) {
@@ -610,6 +765,9 @@ async function readSecretFromSecureBackend(
   { migrateMacItems = true, allowDepInstall = true, readOnly = false } = {},
 ) {
   const resolvedHome = resolveHome(home);
+  // Capture isolation state before the scope mutates process.env.HOME.
+  const service = secretServiceFor(resolvedHome);
+  const isolated = Boolean(win32IsolatedKeyringHome(resolvedHome));
   const cacheKey = secureCacheKey(resolvedHome, account);
   // Serve repeated reads in the same command from cache so we prompt the OS
   // keychain at most once per (home, account). Only successful reads are cached
@@ -623,7 +781,7 @@ async function readSecretFromSecureBackend(
       if (builtinFileStoreAvailable()) {
         lastReadError = null;
         try {
-          const value = await builtinGetPassword(SECRET_SERVICE, account, { readOnly });
+          const value = await builtinGetPassword(service, account, { readOnly });
           lastUndecryptableError = null;
           secureReadCache.set(cacheKey, value ?? null);
           return value;
@@ -636,9 +794,16 @@ async function readSecretFromSecureBackend(
       lastReadError = new Error("cross-keychain module unavailable");
       return null;
     };
-    const keychain = await fileFallbackCommitted(resolvedHome)
+    let keychain = await fileFallbackCommitted(resolvedHome)
       ? null
       : await loadKeychainModule({ allowDepInstall });
+    if (keychain && isolated
+        && await crossKeychainFileBackendSelected(keychain)) {
+      // The isolated session's file backend is the built-in store under
+      // <home>\.nexus\keyring; cross-keychain's win32 file root is the real
+      // profile (%LOCALAPPDATA%\Keyring) and must stay untouched.
+      keychain = null;
+    }
     if (!keychain) {
       return readBuiltinFile();
     }
@@ -659,9 +824,9 @@ async function readSecretFromSecureBackend(
       await ensureBackendEnv(keychain, { readOnly });
       const macSecurity = await usesMacSecurity(keychain);
       const value = macSecurity
-        ? await readMacSecret(SECRET_SERVICE, account, { migrate: migrateMacItems })
+        ? await readMacSecret(service, account, { migrate: migrateMacItems })
         : await withKeyringTimeout(
-          keychain.getPassword(SECRET_SERVICE, account),
+          keychain.getPassword(service, account),
           "getPassword",
         );
       lastReadError = null;
@@ -687,6 +852,7 @@ async function readSecretFromSecureBackend(
  * @returns {Promise<boolean | null>}
  */
 async function probeMacKeychainItem(resolvedHome, account) {
+  const service = secretServiceFor(resolvedHome);
   return withHomeScopedEnv(resolvedHome, async () => {
     if (await fileFallbackCommitted(resolvedHome)) {
       return null;
@@ -711,7 +877,7 @@ async function probeMacKeychainItem(resolvedHome, account) {
     if (!MACOS_BACKEND_IDS.includes(backendId ?? "")) {
       return null;
     }
-    return macKeychainItemExists(SECRET_SERVICE, account);
+    return macKeychainItemExists(service, account);
   });
 }
 
@@ -738,6 +904,8 @@ async function hasSecretInSecureBackend(home, account = SECRET_ACCOUNT) {
  */
 async function deleteSecretFromSecureBackend(home, account = SECRET_ACCOUNT) {
   const resolvedHome = resolveHome(home);
+  // Capture isolation state before the scope mutates process.env.HOME.
+  const isolation = keychainIsolationFor(resolvedHome);
   secureReadCache.delete(secureCacheKey(resolvedHome, account));
   return withHomeScopedEnv(resolvedHome, async () => {
     // Delete from both stores unconditionally: a write that fell back to the
@@ -747,7 +915,7 @@ async function deleteSecretFromSecureBackend(home, account = SECRET_ACCOUNT) {
     let fileCleared = true;
     if (builtinFileStoreAvailable()) {
       try {
-        await builtinDeletePassword(SECRET_SERVICE, account);
+        await builtinDeletePassword(isolation.service, account);
       } catch {
         fileCleared = false;
       }
@@ -756,7 +924,7 @@ async function deleteSecretFromSecureBackend(home, account = SECRET_ACCOUNT) {
     if (!keychain) {
       return fileCleared;
     }
-    return (await deleteKeychainCopy(keychain, account)) && fileCleared;
+    return (await deleteKeychainCopy(keychain, account, isolation)) && fileCleared;
   });
 }
 
@@ -825,7 +993,7 @@ function getFallbackHandlers() {
       clearLastReadError: () => {
         lastReadError = null;
       },
-      secretService: SECRET_SERVICE,
+      secretServiceFor,
       secretAccount: SECRET_ACCOUNT,
     });
   }
@@ -881,6 +1049,10 @@ export function getLastKeyStoreUndecryptableError() {
  * @returns {string}
  */
 function keychainFileDataRoot() {
+  const isolated = process.env.NEXUS_KEYRING_ROOT?.trim();
+  if (isolated) {
+    return isolated;
+  }
   if (process.env.XDG_DATA_HOME) {
     return path.join(process.env.XDG_DATA_HOME, "keyring");
   }
@@ -916,6 +1088,54 @@ function pickNativeBackendId(backends) {
   }
   native.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
   return native[0].id;
+}
+
+/**
+ * Stable, machine-readable secret-backend ids used by `nexus status`.
+ * @type {readonly ["windows-credential-manager", "macos-keychain", "libsecret", "encrypted-file", "plaintext-file", "unavailable"]}
+ */
+export const SECRET_BACKEND_IDS = Object.freeze([
+  "windows-credential-manager",
+  "macos-keychain",
+  "libsecret",
+  "encrypted-file",
+  "plaintext-file",
+  "unavailable",
+]);
+
+/**
+ * Map a `detectSecretBackend()` result onto one of `SECRET_BACKEND_IDS`.
+ * Never throws; anything unrecognized becomes "unavailable".
+ * @param {{ backend?: string, nativeId?: string | null } | null | undefined} detection
+ * @returns {(typeof SECRET_BACKEND_IDS)[number]}
+ */
+export function canonicalSecretBackendId(detection) {
+  const backend = detection?.backend ?? "";
+  if (backend === "file") {
+    return "encrypted-file";
+  }
+  if (backend === "plaintext") {
+    return "plaintext-file";
+  }
+  if (backend === "keychain") {
+    const native = detection?.nativeId ?? "";
+    if (native === "native-macos" || native === "macos") {
+      return "macos-keychain";
+    }
+    if (native === "native-windows" || native === "windows") {
+      return "windows-credential-manager";
+    }
+    if (native === "native-linux" || native === "secret-service") {
+      return "libsecret";
+    }
+    // Keychain detected but the id is unknown: fall back to the host platform.
+    return process.platform === "darwin"
+      ? "macos-keychain"
+      : process.platform === "win32"
+        ? "windows-credential-manager"
+        : "libsecret";
+  }
+  return "unavailable";
 }
 
 /**
@@ -955,7 +1175,9 @@ async function ensureBackendEnv(keychain, { readOnly = false } = {}) {
     if (!nativeId) {
       throw new Error(
         `${formatKeyStorageOverrideHint("keychain")} but no OS keychain was detected on this system. `
-          + "Unset it to allow the encrypted-file fallback, or install a keychain (gnome-keyring + secret-service on Linux).",
+          + (process.platform === "win32"
+            ? "Unset it to allow the encrypted-file fallback (%LOCALAPPDATA%\\Keyring), or enable Windows Credential Manager."
+            : "Unset it to allow the encrypted-file fallback, or install a keychain (gnome-keyring + secret-service on Linux)."),
       );
     }
     applyCrossKeychainBackend(nativeId);
@@ -1004,7 +1226,9 @@ function friendlySecretError(error, home) {
   if (name === "NoKeyringError" || name === "InitError") {
     return new Error(
       "No OS keychain is available and the encrypted-file fallback could not be initialized. "
-        + "Set HOME and ensure ~/.local/share is writable (or set XDG_DATA_HOME), or install a keychain (gnome-keyring + secret-service on Linux).",
+        + (process.platform === "win32"
+  ? "Set HOME to a writable path or enable Windows Credential Manager; the Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring."
+  : "Set HOME and ensure ~/.local/share is writable (or set XDG_DATA_HOME), or install a keychain (gnome-keyring + secret-service on Linux)."),
     );
   }
   if (name === "PasswordSetError") {
@@ -1056,7 +1280,7 @@ function friendlySecretError(error, home) {
  *   error?: string,
  * }>}
  */
-export async function detectSecretBackend(home = process.env.HOME ?? "") {
+export async function detectSecretBackend(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   if (useMemoryStore()) {
     return {
       backend: "memory",
@@ -1073,16 +1297,21 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
   ) {
     return {
       backend: "plaintext",
-      label: "Plaintext file (0600, last-resort fallback)",
+      label: process.platform === "win32"
+        ? "Plaintext file (last-resort fallback)"
+        : "Plaintext file (0600, last-resort fallback)",
       location: plaintextSecretPath(home) ?? undefined,
       error: "Secure storage failed earlier; using ~/.nexus/.api-key. Run `nexus update` to move the key to the OS keychain.",
     };
   }
 
+  const isolatedRoot = isolatedKeyringRoot(resolveHome(home));
+  const isolatedSecretsFile = isolatedRoot ? path.join(isolatedRoot, "secrets.json") : null;
+
   const keychain = await loadKeychainModule();
   if (!keychain) {
     if (builtinFileStoreAvailable()) {
-      return fileBackendDetectionResult(secretsFilePath(), {
+      return fileBackendDetectionResult(isolatedSecretsFile ?? secretsFilePath(), {
         error: "The cross-keychain secret module could not be loaded; using the built-in encrypted-file fallback. Reinstall Nexus CLI (`nexus update`) to restore full keychain support.",
       });
     }
@@ -1096,18 +1325,22 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
   const forced = effectiveKeyStorageOverride();
   const explicit = readKeyStorageOverride();
   if (!forced && cached === FILE_BACKEND_ID && builtinFileStoreAvailable()) {
-    return fileBackendDetectionResult(secretsFilePath(), {
+    return fileBackendDetectionResult(isolatedSecretsFile ?? secretsFilePath(), {
       error: "The OS keychain could not store the key, so Nexus CLI uses the encrypted file. Run `nexus update` once the keychain works to move the key there.",
     });
   }
   // Prefer cross-keychain's own data root so the reported location matches
   // where its file backend actually writes (it uses os.homedir()/XDG, which can
   // differ from the process.env.HOME fallback in keychainFileDataRoot).
-  let dataRoot = "";
-  try {
-    dataRoot = typeof keychain.dataRoot === "function" ? keychain.dataRoot() : "";
-  } catch {
-    dataRoot = "";
+  // An isolated win32 --home session reports its own root: cross-keychain's
+  // win32 file root (%LOCALAPPDATA%\Keyring) belongs to the real profile.
+  let dataRoot = isolatedRoot;
+  if (!dataRoot) {
+    try {
+      dataRoot = typeof keychain.dataRoot === "function" ? keychain.dataRoot() : "";
+    } catch {
+      dataRoot = "";
+    }
   }
   if (!dataRoot) {
     dataRoot = keychainFileDataRoot();
@@ -1150,6 +1383,7 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
     return {
       backend: "keychain",
       label: nativeBackendLabel(nativeId),
+      nativeId,
       forced: true,
     };
   }
@@ -1162,6 +1396,7 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
     return {
       backend: "keychain",
       label: nativeBackendLabel(nativeId),
+      nativeId,
     };
   }
   if (hasFile) {
@@ -1170,7 +1405,9 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
   if (plaintextSecretStoreAvailable(home) && await hasPlaintextSecret(home)) {
     return {
       backend: "plaintext",
-      label: "Plaintext file (0600, last-resort fallback)",
+      label: process.platform === "win32"
+        ? "Plaintext file (last-resort fallback)"
+        : "Plaintext file (0600, last-resort fallback)",
       location: plaintextSecretPath(home) ?? undefined,
       error: "Secure storage is unavailable; reading from ~/.nexus/.api-key.",
     };
@@ -1178,7 +1415,9 @@ export async function detectSecretBackend(home = process.env.HOME ?? "") {
   return {
     backend: "unavailable",
     label: "Unavailable",
-    error: "No secret storage backend is available. Set HOME / XDG_DATA_HOME to a writable path, or install a keychain (gnome-keyring + secret-service on Linux).",
+    error: process.platform === "win32"
+      ? "No secret storage backend is available. Set HOME to a writable path or enable Windows Credential Manager; the Windows encrypted-file fallback uses %LOCALAPPDATA%\\Keyring."
+      : "No secret storage backend is available. Set HOME / XDG_DATA_HOME to a writable path, or install a keychain (gnome-keyring + secret-service on Linux).",
   };
 }
 
@@ -1302,9 +1541,11 @@ export async function setSecret(value, home) {
       && (await secureBackendKind(home)) === "file") {
       // A Linux desktop that moved to the encrypted file: drop the
       // keychain copy it no longer reads.
+      // Capture isolation state before the scope mutates process.env.HOME.
+      const isolation = keychainIsolationFor(resolvedHome);
       await withHomeScopedEnv(resolvedHome, async () => {
         const keychain = await loadKeychainModule();
-        if (keychain && !(await deleteKeychainCopy(keychain))) {
+        if (keychain && !(await deleteKeychainCopy(keychain, SECRET_ACCOUNT, isolation))) {
           warnStaleSecretCopy(new Error("keychain copy not deleted"));
         }
       });
@@ -1402,12 +1643,14 @@ export async function deleteSecret(home) {
  * @returns {Promise<boolean>} true when the copy was removed
  */
 export async function retireFileFallbackCopy(resolvedHome, key) {
-  await withHomeScopedEnv(resolvedHome, () => builtinDeletePassword(SECRET_SERVICE, SECRET_ACCOUNT)).catch(warnStaleSecretCopy);
+  // Capture the isolation-aware service name before the scope mutates process.env.HOME.
+  const service = secretServiceFor(resolvedHome);
+  await withHomeScopedEnv(resolvedHome, () => builtinDeletePassword(service, SECRET_ACCOUNT)).catch(warnStaleSecretCopy);
   secureReadCache.clear();
   if ((await readSecretFromSecureBackend(resolvedHome))?.trim() === key) {
     return true;
   }
-  await withHomeScopedEnv(resolvedHome, () => storeBuiltinFileSecretVerified(SECRET_SERVICE, SECRET_ACCOUNT, key));
+  await withHomeScopedEnv(resolvedHome, () => storeBuiltinFileSecretVerified(service, SECRET_ACCOUNT, key));
   await persistKeyStorageCache(resolvedHome, FILE_BACKEND_ID, "The OS keychain did not keep the key.", { required: true });
   secureReadCache.clear();
   return false;
@@ -1424,7 +1667,7 @@ export async function retireFileFallbackCopy(resolvedHome, key) {
  * @param {string} [home]
  * @returns {Promise<{ migrated: boolean, movedFrom?: "plaintext" | "file" | null, backend: Awaited<ReturnType<typeof detectSecretBackend>>, keyStoreError?: import("./builtin-file-secret-store.mjs").KeyStoreUndecryptableError }>}
  */
-export async function reprobeKeyStorage(home = process.env.HOME ?? "") {
+export async function reprobeKeyStorage(home = resolveHomeDirOrEmpty(process.env, process.platform)) {
   const resolvedHome = resolveHome(home);
   if (!resolvedHome) {
     return {

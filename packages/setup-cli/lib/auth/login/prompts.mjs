@@ -55,6 +55,10 @@ export async function promptAccountKind({ stdin: in_ = stdin, stdout: out_ = std
  */
 export async function promptYesNo(question, { stdin: in_ = stdin, stdout: out_ = stdout, defaultYes = true } = {}) {
   const rl = createInterface({ input: in_, output: out_ });
+  rl.on("SIGINT", () => {
+    out_.write("^C\n");
+    process.exit(130);
+  });
   try {
     rl.setPrompt(`${question} ${defaultYes ? "[Y/n]" : "[y/N]"}: `);
     rl.prompt();

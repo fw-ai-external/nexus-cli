@@ -84,7 +84,10 @@ export function isNexusModEntry(entry) {
 }
 
 function splitDirs(value, delimiter) {
-  return typeof value === "string" ? value.split(delimiter) : [];
+  // Split on the platform delimiter only (`;` on win32, `:` elsewhere), so a
+  // drive letter never breaks an entry. Empty entries are dropped.
+  if (typeof value !== "string") return [];
+  return value.split(delimiter).filter((entry) => entry.trim() !== "");
 }
 
 /**

@@ -49,7 +49,7 @@ async function exportOpenaiApiKey(home, { storedOnly = false } = {}) {
  * @param {"export"} subcommand
  */
 export async function runKeyCommand(ctx, subcommand) {
-  const home = ctx.home || (process.env.HOME ?? "");
+  const home = ctx.home || "";
   if (!home) {
     throw new Error("HOME is not set; pass --home or set HOME");
   }

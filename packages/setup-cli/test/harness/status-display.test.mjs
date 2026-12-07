@@ -7,6 +7,7 @@ import {
   printStructuredHarnessStatus,
   shortModelId,
 } from "../../lib/harness/status-display.mjs";
+import { SUPPORTED_PLATFORMS } from "../../lib/harnesses/claude-desktop/platform.mjs";
 
 describe("structured harness status output", () => {
   it("formats real provider boundaries", () => {
@@ -165,5 +166,13 @@ describe("structured harness status output", () => {
       console.log = original;
     }
     assert.doesNotMatch(lines.join("\n"), /Routing:/);
+  });
+});
+
+describe("claude-desktop platform gate", () => {
+  it("admits win32 to the supported platforms (gate open)", () => {
+    assert.ok(SUPPORTED_PLATFORMS.includes("win32"), "win32 must be supported");
+    assert.ok(SUPPORTED_PLATFORMS.includes("darwin"));
+    assert.ok(SUPPORTED_PLATFORMS.includes("linux"));
   });
 });

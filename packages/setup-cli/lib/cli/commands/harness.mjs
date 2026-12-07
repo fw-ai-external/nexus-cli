@@ -230,7 +230,7 @@ export async function assertHarnessInstalled(adapter, ctx, home) {
  */
 export async function runHarnessCommand(route, ctx) {
   const adapter = getHarness(route.harnessId);
-  const home = ctx.home || process.env.HOME || "";
+  const home = ctx.home || "";
   // Before resolveOnContext, so a missing install is the first error rather
   // than a model or provider one, and Codex doesn't refresh its models first.
   if (route.verb === "on" && !route.noun) {

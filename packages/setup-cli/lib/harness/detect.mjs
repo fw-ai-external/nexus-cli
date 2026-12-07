@@ -12,13 +12,15 @@ import { hasFootprint } from "../io/footprint.mjs";
 import { stableNodeExec } from "../system/node-exec.mjs";
 import { isAbsoluteWindowsPath, windowsPathEntries } from "../system/win-command.mjs";
 import { windowsProgramFilesRoots, withDefaultWindowsProgramFilesRoots } from "../system/windows-install-roots.mjs";
+import { readRegistryPathAsync } from "../system/windows-path-env.mjs";
 
 /**
- * @typedef {{ env?: NodeJS.ProcessEnv, platform?: string, root?: string, loginPath?: string }} DetectOptions
+ * @typedef {{ env?: NodeJS.ProcessEnv, platform?: string, root?: string, loginPath?: string, registryPath?: string }} DetectOptions
  * `root` prefixes the machine-wide install locations (/Applications, /opt,
  * /usr, /snap, /var/lib/flatpak) so specs never see the host's own installs.
  * `loginPath` is an extra `PATH` to search for commands, such as the one a
- * login shell sets up (see `detectInstalledHarnessesAsync`).
+ * login shell sets up (see `detectInstalledHarnessesAsync`). `registryPath` is
+ * the extra `PATH` Windows keeps in the user and machine registry values.
  *
  * @typedef {{
  *   hint: string,
@@ -98,10 +100,24 @@ export function resolveHarnessCommand(name, home = os.homedir(), options = {}) {
 }
 
 let loginShellPathPromise;
+let registryPathPromise;
 
-/** Clear the process-local login-shell PATH cache. Tests only. */
+/** Clear the process-local login-shell and registry PATH caches. Tests only. */
 export function resetHarnessCommandPathForTests() {
   loginShellPathPromise = undefined;
+  registryPathPromise = undefined;
+}
+
+/**
+ * The user and machine `Path` registry values, read once per process. Windows
+ * installers record there, and a process launched from the Start menu can be
+ * handed a `PATH` that never saw it. "" when the read fails, times out, or the
+ * values are missing, so detection keeps its fallback directories.
+ * @returns {Promise<string>}
+ */
+function readRegistryPath() {
+  registryPathPromise ??= readRegistryPathAsync().catch(() => "");
+  return registryPathPromise;
 }
 
 /** Also search the bounded login-shell PATH when the process environment cannot resolve the command. */
@@ -133,11 +149,45 @@ export function harnessCommandEnv(bin, env = process.env, platform = process.pla
   return { ...env, [key]: dirs.join(delimiter) };
 }
 
+/** `dirs` without repeats, keeping the first spelling of each. */
+function dedupeDirs(dirs, { platform = process.platform } = {}) {
+  const seen = new Set();
+  const kept = [];
+  for (const dir of dirs) {
+    // Windows paths name the same folder in two cases.
+    const key = platform === "win32" ? dir.toLowerCase() : dir;
+    if (!dir || seen.has(key)) continue;
+    seen.add(key);
+    kept.push(dir);
+  }
+  return kept;
+}
+
+/** The directories directly inside `dir`, or [] when it can't be read. */
+function immediateSubdirectories(dir) {
+  try {
+    return readdirSync(dir)
+      .map((name) => path.join(dir, name))
+      .filter((entry) => {
+        try {
+          return statSync(entry).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Where installers put commands that may be missing from this process's
  * `PATH`, such as when a GUI app launches Nexus with a minimal environment:
  * npm, Volta, and Bun globals, the native installers' ~/.local/bin, Homebrew,
- * and the system bin dirs. On Windows, npm's global bin under %APPDATA%.
+ * and the system bin dirs. On Windows, npm's global bin under %APPDATA%,
+ * the Node.js install dir, each folder under %LOCALAPPDATA%\Programs (one
+ * level deep, because every per-user installer picks its own name there), and
+ * %USERPROFILE%\.local\bin.
  *
  * @param {string} home
  * @param {DetectOptions} [options]
@@ -146,7 +196,18 @@ export function commandFallbackDirs(home, { env = process.env, platform = proces
   if (platform === "win32") {
     // A relative APPDATA would resolve against the current directory.
     const appData = env.APPDATA && isAbsoluteWindowsPath(env.APPDATA) ? env.APPDATA : path.join(home, "AppData", "Roaming");
-    return [path.join(appData, "npm")];
+    const localAppData = env.LOCALAPPDATA && isAbsoluteWindowsPath(env.LOCALAPPDATA)
+      ? env.LOCALAPPDATA
+      : path.join(home, "AppData", "Local");
+    const userProfile = env.USERPROFILE && isAbsoluteWindowsPath(env.USERPROFILE) ? env.USERPROFILE : home;
+    return dedupeDirs([
+      path.join(appData, "npm"),
+      ...windowsProgramFilesRoots(env).map((programFiles) => path.join(programFiles, "nodejs")),
+      // Per-user installers each choose a folder under Programs, so scan that
+      // one level instead of guessing names. Never deeper.
+      ...immediateSubdirectories(path.join(localAppData, "Programs")),
+      path.join(userProfile, ".local", "bin"),
+    ], { platform });
   }
   const sys = (...parts) => path.join(root, ...parts);
   return [
@@ -252,12 +313,23 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
       ],
       extensions(/^anthropic\.claude-code-/i),
     ),
-    // Desktop's harness runs on macOS and Linux only (`on` refuses Windows).
+    // Windows has no Claude Desktop command, and detection never scans the
+    // WindowsApps store root. The MSIX build leaves one `claude_*`
+    // package-family directory under %LOCALAPPDATA%\Claude-Data, and the
+    // classic installer writes %LOCALAPPDATA%\AnthropicClaude. Either one is
+    // the app.
     [HARNESS.CLAUDE_DESKTOP]: darwin
       ? spec("Claude.app", [], [...apps("Claude"), path.join(home, "Library", "Logs", "Claude")])
       : linux
         ? spec("the `claude-desktop` command", ["claude-desktop"], [path.join(desktopDataDir(home, "Claude", { platform, env }), "logs")])
-        : null,
+        : win
+          ? spec(
+            "Claude Desktop's user data under %LOCALAPPDATA%\\Claude-Data or %LOCALAPPDATA%\\AnthropicClaude",
+            [],
+            [path.join(localAppData, "AnthropicClaude")],
+            [{ dir: path.join(localAppData, "Claude-Data"), pattern: /^claude_/i }],
+          )
+          : null,
     // OpenCode keeps sessions under ~/.local/share/opencode on every platform.
     [HARNESS.OPENCODE]: spec(win
       ? "the `opencode` command, the OpenCode app, or OpenCode's session data"
@@ -382,6 +454,7 @@ export function checkHarnessInstall(home, harnessId, options = {}) {
   const commandDirs = [
     ...splitPath(env.PATH ?? env.Path, platform),
     ...splitPath(options.loginPath, platform),
+    ...splitPath(options.registryPath, platform),
     ...commandFallbackDirs(home, options),
   ];
   const found = spec.commands.some((name) => findCommandIn(commandDirs, name, { env, platform }))
@@ -511,6 +584,15 @@ export async function detectInstalledHarnessesAsync(home, options = {}) {
   const undetected = Object.keys(specs).some((id) => specs[id]?.commands.length && !found.includes(id));
   if (!undetected) {
     return found;
+  }
+  // Windows keeps the durable record of where installers put commands in the
+  // registry, so check it before spending a spawn on a login shell (which
+  // never runs there). Failures fall through to the result already found.
+  if ((options.platform ?? process.platform) === "win32" && !options.registryPath) {
+    const registryPath = await readRegistryPath();
+    if (registryPath) {
+      return detectInstalledHarnesses(home, { ...options, registryPath });
+    }
   }
   const loginPath = await readLoginShellPath(options);
   return loginPath ? detectInstalledHarnesses(home, { ...options, loginPath }) : found;

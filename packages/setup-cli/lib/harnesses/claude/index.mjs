@@ -47,6 +47,7 @@ import {
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { installPowerShellHook, removePowerShellHook } from "../../io/powershell-profile.mjs";
 import {
   isFireworksKey,
 } from "../../keys/key-type.mjs";
@@ -259,6 +260,21 @@ async function claudeSettingsRouted(ctx) {
   } catch {
     return true;
   }
+}
+
+/**
+ * Options for the M7 PowerShell profile hook on win32 (M7.A7/M7.A8). Tests set
+ * `ctx.powershellProfilePath` or NEXUS_POWERSHELL_PROFILE_PATH so `on`/`off`
+ * write a temp profile instead of the real $PROFILE.CurrentUserAllHosts;
+ * production passes neither, and the M7 helper resolves the real profile.
+ * @param {import("../../harness/types.mjs").HarnessContext} ctx
+ * @returns {{ profilePath?: string }}
+ */
+function powershellHookOptions(ctx) {
+  const fromCtx = typeof ctx?.powershellProfilePath === "string" ? ctx.powershellProfilePath.trim() : "";
+  const fromEnv = process.env.NEXUS_POWERSHELL_PROFILE_PATH?.trim() ?? "";
+  const profilePath = fromCtx || fromEnv;
+  return profilePath ? { profilePath } : {};
 }
 
 /**
@@ -982,6 +998,13 @@ export default defineHarnessProfile({
     await reconcileServerToolDenials(settingsPath, preserveDeniedServerTools);
     await approveStrayAnthropicApiKey(ctx.home);
     await disableWebsearchMcp(ctx.home);
+    // M7.A7: on win32 the shell hook is one marker block in the current-user
+    // PowerShell profile, never an rc file. Install it after the websearch
+    // reconcile, which strips managed shell blocks, so the block survives.
+    // The M7 helper replaces any previous block, so a re-`on` stays idempotent.
+    if (process.platform === "win32") {
+      await installPowerShellHook(ctx.home, powershellHookOptions(ctx));
+    }
     await printHarnessOnSuccess({
       label: "Claude Code",
       // The pinned default (the `auto` mix unless the user saved a servable
@@ -1031,6 +1054,12 @@ export default defineHarnessProfile({
       Object.keys(overrides).length > 0 && await claudeSettingsRouted(withoutPathOverrides(ctx, HARNESS.CLAUDE)));
     await disableWebsearchMcp(ctx.home);
     await removeDesktopGuardHook(settingsPath);
+    // M7.A8: on win32, `off` removes only the marker block `on` wrote; every
+    // other profile line stays byte-identical. POSIX keeps its behavior: no
+    // shell file is touched here.
+    if (process.platform === "win32") {
+      await removePowerShellHook(ctx.home, powershellHookOptions(ctx));
+    }
     // `ctx.quiet` (uninstall) silences the per-harness narration so the
     // uninstall checklist is the only output; see `engineOff`, which gates the
     // same lines for every other harness. Non-quiet output is unchanged.

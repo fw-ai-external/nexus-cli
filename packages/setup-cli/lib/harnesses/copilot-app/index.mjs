@@ -3,7 +3,7 @@ import {
   printNote,
   printRestartHint,
 } from "../../cli/messages.mjs";
-import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
+import { printHarnessInstallMissing, printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { defineHarnessProfile, engineOff, engineOn, harnessModelAccess } from "../../harness/engine.mjs";
 import { ensureHomeForHarness, copilotAppPathsFor } from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
@@ -122,6 +122,12 @@ const profile = {
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.COPILOT_APP);
+    // M10.R27: report an absent Copilot app instead of erroring. Windows
+    // installers may pick a custom folder, so the spec stays `unknown` there
+    // and this line does not print for that case.
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.COPILOT_APP, ctx.home)) {
+      return;
+    }
     const paths = copilotAppPathsFor(ctx);
     const { dbPath } = paths;
     const enabled = await isHarnessEnabled(ctx.home, HARNESS.COPILOT_APP);

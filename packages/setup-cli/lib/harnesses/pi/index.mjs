@@ -1,4 +1,5 @@
 import {
+  printHarnessInstallMissing,
   printStructuredHarnessStatus,
   printModelAccessNote,
 } from "../../harness/status-display.mjs";
@@ -174,6 +175,10 @@ export default defineHarnessProfile({
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.PI);
+    // M10.R27: report an absent Pi instead of erroring.
+    if (!ctx.json && printHarnessInstallMissing(HARNESS.PI, ctx.home)) {
+      return;
+    }
     const { settingsPath, authPath, modelsPath } = piPathsFor(ctx);
     const settings = await readJsonFile(settingsPath);
     const modelsConfig = await readJsonFile(modelsPath);

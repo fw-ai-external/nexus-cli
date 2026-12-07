@@ -51,7 +51,7 @@ import {
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
 export async function runStatusCommand(ctx) {
-  const home = ctx.home || (process.env.HOME ?? "");
+  const home = ctx.home || "";
   if (!home) {
     throw new Error("HOME is not set; pass --home or set HOME");
   }
@@ -78,7 +78,12 @@ export async function runStatusCommand(ctx) {
   const adapters = listHarnesses();
   const byId = new Map(summary.perHarness.map((h) => [h.id, h]));
   summary.perHarness = adapters.map((a) => byId.get(a.id)).filter(Boolean);
-  const environment = detectEnvironment({ home });
+  // status already probed the secret backend for the Storage section, so hand
+  // that id to detection instead of paying for a second keychain probe.
+  const environment = await detectEnvironment({
+    home,
+    probes: { detectSecretBackend: async () => summary.backendId },
+  });
   const { key: active, source } = await resolveFireworksKeyWithSource({ apiKey: "", home });
   // Reuses the key resolved above (no second keychain read); only routed
   // harnesses are compared, and no key ever leaves harnessKeyCurrent. This
@@ -158,19 +163,31 @@ export async function runStatusCommand(ctx) {
   }
 
   if (ctx.json) {
+    const isWindows = process.platform === "win32";
     console.log(JSON.stringify({
       auth,
       activeKeySource: source,
       // When the web app said when the stored key expires (ISO 8601), else null.
       keyExpiresAt: keyExpiresAt || null,
-      environment,
+      // On win32 only, the static platform guess in system/environment.mjs is
+      // replaced by the probed id from detectSecretBackend, so every reported
+      // secret backend is one of SECRET_BACKEND_IDS. POSIX output must stay
+      // byte-identical to the pre-branch shape, so no override there.
+      ...(isWindows
+        ? {
+            environment: {
+              ...environment,
+              secretStorage: { ...environment.secretStorage, backend: summary.backendId, probed: true },
+            },
+          }
+        : { environment }),
       residency: residency === null
         ? null
         : { value: residency, inferenceHost: residencyInferenceHost(residency) || "api.fireworks.ai" },
       ...(unsupportedResidency ? { unsupportedResidency } : {}),
       ...(creditStanding ? { creditStanding } : {}),
       ...(ctx.verbose && creditLastAttempt ? { creditStandingDiagnostic: creditLastAttempt } : {}),
-      ...summary,
+      ...summaryJsonFields(summary, isWindows),
     }, null, 2));
   } else {
     printAuthLine(auth, keyExpiresAt);
@@ -216,6 +233,18 @@ export async function runStatusCommand(ctx) {
   if (auth.signedIn === false) {
     process.exitCode = 1;
   }
+}
+
+/**
+ * The `...summary` spread is top-level JSON. `backendId` is win32-only: POSIX
+ * output must stay byte-identical to the pre-branch shape.
+ * @param {Awaited<ReturnType<import("../../keys/api-key.mjs").keyStatusSummary>>} summary
+ * @param {boolean} isWindows
+ */
+function summaryJsonFields(summary, isWindows) {
+  if (isWindows) return summary;
+  const { backendId: _backendId, ...rest } = summary;
+  return rest;
 }
 
 /**
@@ -311,7 +340,7 @@ function formatSignedInLine(auth) {
 }
 
 /**
- * @param {ReturnType<typeof detectEnvironment>} environment
+ * @param {Awaited<ReturnType<typeof detectEnvironment>>} environment
  */
 function printEnvironment(environment) {
   const distro = environment.os.distro?.prettyName ? ` — ${environment.os.distro.prettyName}` : "";
@@ -323,6 +352,42 @@ function printEnvironment(environment) {
   printField("Node", environment.node.version);
   printField("Shell", environment.shell || "(unknown)");
   printField("Nexus CLI", `v${version}${gitInstall}`);
+  // Windows install facts. Only win32 carries these fields, so POSIX output is
+  // unchanged, byte for byte.
+  if (environment.platform === "win32") {
+    printField("Home source", environment.homeSource || "(unknown)");
+    printField("Launchers", environment.launcherPaths?.length
+      ? environment.launcherPaths.join(", ")
+      : "(none installed)");
+    printField("Secret backend", environment.secretBackend || "(unknown)");
+    printField("Protection", protectionLabel(environment.effectiveProtection));
+    printField("Path entry", pathEntryLabel(environment.recordedPathEntry));
+  }
+}
+
+/**
+ * @param {string | undefined} state
+ * @returns {string}
+ */
+function protectionLabel(state) {
+  switch (state) {
+    case "owner-only": return "owner-only (proven)";
+    case "inherited": return "inherited from parent folders";
+    case "failed": return "probe failed";
+    case "posix-mode": return "posix-mode";
+    default: return "unknown";
+  }
+}
+
+/**
+ * @param {{ pathEntry?: string | null, inUserPath?: boolean, probed?: boolean } | undefined} entry
+ * @returns {string}
+ */
+function pathEntryLabel(entry) {
+  const recorded = typeof entry?.pathEntry === "string" ? entry.pathEntry : "";
+  if (!recorded) return "(not recorded)";
+  if (!entry.probed) return `${recorded} (user Path unreadable)`;
+  return entry.inUserPath ? `${recorded} (in user Path)` : `${recorded} (missing from user Path)`;
 }
 
 /**
@@ -332,7 +397,7 @@ function printEnvironment(environment) {
 function printStorage(summary, source) {
   printSectionHeader("Storage");
   printField("Config ref", summary.configRef);
-  printField("Secret backend", summary.backendLabel);
+  printField("Secret backend", process.platform === "win32" ? summary.backendId : summary.backendLabel);
   if (summary.location && summary.keychainPresent) {
     printField("Location", summary.location);
   }

@@ -14,10 +14,12 @@ import { isEnabledFireworksHarness, readGlobalConfig } from "../config/global-co
 import { HARNESS } from "../harness/id.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
 import { hasForeignDataDir } from "./data-dir.mjs";
+import { resolveHomeDirOrEmpty } from "./home-dir.mjs";
 import { runRenameMigration } from "./rename-migration.mjs";
 import { ensureCliDependencies, resolveSetupCliDir } from "./ensure-cli-deps.mjs";
 import { formatNexusAutoMoves, isNexusAutoMoveNote, runHarnessForwardMigrations } from "./forward-migrations.mjs";
 import { reapplySavedProviderKeysOnUpgrade } from "./provider-keys-upgrade.mjs";
+import { ensureLauncher } from "./launchers.mjs";
 
 /**
  * Refresh every model source the harness pickers are built from, before the
@@ -79,7 +81,7 @@ export async function refreshModelSources(home) {
  * @returns {Promise<{ notes: string[], migrated: boolean, setupDir: string, renameBlocked: boolean }>}
  */
 export async function finalizeInstallOrUpgrade({
-  home = process.env.HOME ?? "",
+  home = resolveHomeDirOrEmpty(process.env, process.platform),
   installDir = home ? path.join(home, ".nexus/cli") : "",
   setupDir = "",
   log = console.log,
@@ -123,6 +125,19 @@ export async function finalizeInstallOrUpgrade({
 
   if (existsSync(path.join(resolvedSetup, "package.json"))) {
     ensureDeps(resolvedSetup);
+  }
+
+  // Rebake the Windows launchers against the install that is now on disk.
+  // ensureLauncher is a no-op off win32, and it rewrites nothing when the
+  // launchers and the Path entry already match, so a repeated install or
+  // upgrade is cheap.
+  if (home) {
+    try {
+      await ensureLauncher(home);
+    } catch {
+      // Best-effort: the CLI is already on disk, so a launcher failure must
+      // not abort the remaining steps.
+    }
   }
 
   let migrated = false;
