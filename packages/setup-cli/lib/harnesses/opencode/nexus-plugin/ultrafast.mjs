@@ -68,6 +68,128 @@ export async function readConfigFile(file) {
   }
 }
 
+export function remapRetiredFireworksProviderId(config, id) {
+  if (
+    id === "fireworks"
+    && !config?.provider?.fireworks
+    && !config?.providers?.fireworks
+    && (config?.provider?.[NATIVE_FIREWORKS_PROVIDER_ID] || config?.providers?.[NATIVE_FIREWORKS_PROVIDER_ID])
+  ) {
+    return NATIVE_FIREWORKS_PROVIDER_ID;
+  }
+  return id;
+}
+
+export function ownsOpencodeFireworksProvider(config, id) {
+  if (!id || !FIREWORKS_PROVIDER_IDS.includes(id)) return false;
+  const parsed = /** @type {any} */ (config);
+  const native = parsed?.providers?.[id];
+  const legacy = parsed?.provider?.[id];
+  return id === FIREWORKS_PROVIDER_ID ? Boolean(native || legacy)
+    : hasFireconnectAttributionHeader(native ? native.headers : legacy?.options?.headers);
+}
+
+export function opencodeProviderSettings(config, id) {
+  if (!id) return undefined;
+  const parsed = /** @type {any} */ (config);
+  const native = parsed?.providers?.[id];
+  if (native && typeof native === "object") {
+    return native.settings;
+  }
+  const legacy = parsed?.provider?.[id];
+  if (!legacy || typeof legacy !== "object") return undefined;
+  const options = legacy.options && typeof legacy.options === "object" ? legacy.options : undefined;
+  const baseURL = typeof options?.baseURL === "string" && options.baseURL.trim()
+    ? options.baseURL
+    : typeof legacy.api === "string" && legacy.api.trim()
+      ? legacy.api
+      : undefined;
+  return baseURL !== undefined ? { ...(options ?? {}), baseURL } : options;
+}
+
+export function opencodeProviderEndpoints(config, id) {
+  if (!id) return [];
+  const parsed = /** @type {any} */ (config);
+  const native = parsed?.providers?.[id];
+  if (native && typeof native === "object") {
+    const url = native.settings?.baseURL;
+    return typeof url === "string" && url.trim() ? [url.trim()] : [];
+  }
+  const legacy = parsed?.provider?.[id];
+  if (!legacy || typeof legacy !== "object") return [];
+  return [legacy.api, legacy.options?.baseURL]
+    .filter((url) => typeof url === "string" && url.trim())
+    .map((url) => url.trim());
+}
+
+function canonicalEndpoint(url) {
+  try {
+    const parsed = new URL(String(url));
+    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    const auth = parsed.username || parsed.password ? `${parsed.username}:${parsed.password}@` : "";
+    return `${parsed.protocol}//${auth}${parsed.host}${pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "";
+  }
+}
+
+function endpointsSendToFireworks(endpoints) {
+  if (endpoints.length === 0) return true;
+  if (!endpoints.every((endpoint) => sendsToFireworks(endpoint))) return false;
+  if (endpoints.length > 1) {
+    const first = canonicalEndpoint(endpoints[0]);
+    if (!first || endpoints.some((endpoint) => canonicalEndpoint(endpoint) !== first)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function opencodeRuntimeProviderEndpoints(provider) {
+  if (!provider || typeof provider !== "object") return [];
+  return [provider.settings?.baseURL, provider.options?.baseURL, provider.api]
+    .filter((url) => typeof url === "string" && url.trim())
+    .map((url) => url.trim());
+}
+
+/**
+ * Whether `id` routes to the Fireworks gateway. When OpenCode exposes runtime
+ * provider endpoint(s) (`runtimeBaseURLs` / `runtimeBaseURL`), every non-empty
+ * endpoint must target the Fireworks gateway and agree (multiple disagreeing
+ * fields, such as a v1 provider with both `api` and `options.baseURL`, fail
+ * closed); otherwise validate every configured endpoint on the provider entry
+ * fail-closed.
+ */
+export function opencodeProviderSendsToFireworks(
+  config,
+  id,
+  { runtimeBaseURL = "", runtimeBaseURLs = null } = {},
+) {
+  const runtimeEndpoints = [];
+  if (Array.isArray(runtimeBaseURLs)) {
+    for (const url of runtimeBaseURLs) {
+      if (typeof url === "string" && url.trim()) runtimeEndpoints.push(url.trim());
+    }
+  }
+  if (typeof runtimeBaseURL === "string" && runtimeBaseURL.trim()) {
+    runtimeEndpoints.push(runtimeBaseURL.trim());
+  }
+  if (runtimeEndpoints.length > 0) {
+    return endpointsSendToFireworks(runtimeEndpoints);
+  }
+  return endpointsSendToFireworks(opencodeProviderEndpoints(config, id));
+}
+
+function literalOpencodeFireworksKeyFor(config, id) {
+  if (!ownsOpencodeFireworksProvider(config, id)) return "";
+  const settings = opencodeProviderSettings(config, id);
+  // The key is sent to the Fireworks gateway, so only a key the provider
+  // itself sends there: none from a provider pointed at another endpoint.
+  if (!opencodeProviderSendsToFireworks(config, id)) return "";
+  const key = settings?.apiKey;
+  return typeof key === "string" && key.trim().startsWith("fw_") ? key.trim() : "";
+}
+
 /**
  * The Nexus Fireworks key from a parsed opencode.json: the native v2
  * `providers` entry when there is one (OpenCode prefers it over the v1
@@ -78,26 +200,16 @@ export async function readConfigFile(file) {
  */
 export function opencodeFireworksKey(config) {
   const parsed = /** @type {any} */ (config);
-  const ownsProvider = (id) => {
-    const native = parsed?.providers?.[id];
-    const legacy = parsed?.provider?.[id];
-    return id === FIREWORKS_PROVIDER_ID ? Boolean(native || legacy)
-      : hasFireconnectAttributionHeader(native ? native.headers : legacy?.options?.headers);
-  };
-  const selected = FIREWORKS_PROVIDER_IDS.find((id) => parsed?.model?.startsWith?.(`${id}/`));
-  const id = ownsProvider(FIREWORKS_PROVIDER_ID) ? FIREWORKS_PROVIDER_ID
-    : selected && ownsProvider(selected) ? selected
-    : FIREWORKS_PROVIDER_IDS.find(ownsProvider);
-  if (!id) return "";
-  const native = parsed?.providers?.[id];
-  const settings = native && typeof native === "object"
-    ? native.settings
-    : parsed?.provider?.[id]?.options;
-  // The key is sent to the Fireworks gateway, so only a key the provider
-  // itself sends there: none from a provider pointed at another endpoint.
-  if (!sendsToFireworks(settings?.baseURL)) return "";
-  const key = settings?.apiKey;
-  return typeof key === "string" && key.trim().startsWith("fw_") ? key.trim() : "";
+  const selected = remapRetiredFireworksProviderId(
+    parsed,
+    FIREWORKS_PROVIDER_IDS.find((id) => parsed?.model?.startsWith?.(`${id}/`)),
+  );
+  for (const id of [selected, FIREWORKS_PROVIDER_ID, ...FIREWORKS_PROVIDER_IDS]) {
+    if (!id) continue;
+    const key = literalOpencodeFireworksKeyFor(parsed, id);
+    if (key) return key;
+  }
+  return "";
 }
 
 /** Whether a provider `baseURL` (unset means OpenCode's default) is the Fireworks gateway. */

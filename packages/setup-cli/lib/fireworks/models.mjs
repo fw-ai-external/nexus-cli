@@ -904,16 +904,20 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
  *
  * `reuseFreshCache` serves a catalog cached within the TTL instead of
  * refetching it, for callers that only read prices (`claude status`) and
- * shouldn't wait on the listing every run.
- * @param {string} apiKey
- * @param {{ reuseFreshCache?: boolean }} [options]
+ * shouldn't wait on the listing every run. `gatewayUrl` pins the request
+ * (callers sending the machine's stored key pin it to the official gateway).
+ * `apiKey` may be a function that resolves it, called only when a fetch is
+ * needed, so a fresh cache doesn't cost a keychain read.
+ * @param {string | (() => Promise<string>)} apiKey
+ * @param {{ reuseFreshCache?: boolean, gatewayUrl?: string }} [options]
  */
-export async function warmServerlessPricingCache(apiKey, { reuseFreshCache = false } = {}) {
+export async function warmServerlessPricingCache(apiKey, { reuseFreshCache = false, gatewayUrl = "" } = {}) {
   // Anthropic/OpenAI list prices come from the keyless models.dev cache, so
   // they refresh for every key ahead of the fw_ gate.
   await refreshListPriceCache();
-  const trimmed = apiKey?.trim();
-  if (!trimmed || !trimmed.startsWith("fw_")) {
+  const lazy = typeof apiKey === "function";
+  const given = lazy ? "" : apiKey?.trim();
+  if (!lazy && (!given || !given.startsWith("fw_"))) {
     return;
   }
   if (reuseFreshCache && isCatalogCacheFresh()) {
@@ -922,8 +926,17 @@ export async function warmServerlessPricingCache(apiKey, { reuseFreshCache = fal
     setServerlessCatalogSnapshot(readCatalogCache().snapshot);
     return;
   }
+  let trimmed = given;
+  if (lazy) {
+    try {
+      trimmed = String((await apiKey()) ?? "").trim();
+    } catch {
+      return;
+    }
+    if (!trimmed.startsWith("fw_")) return;
+  }
   try {
-    await fetchServerlessCatalog(trimmed);
+    await fetchServerlessCatalog(trimmed, { gatewayUrl });
   } catch {
     /* static spec fallbacks */
   }

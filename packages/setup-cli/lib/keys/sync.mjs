@@ -2,7 +2,8 @@ import { lstat, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { userSettingsPath } from "../harnesses/claude/core.mjs";
 import { refreshFirerouterClaudeKey, removeClaudeSavedProviderKeys } from "../harnesses/claude/firerouter.mjs";
-import { codexConfigPath, codexDataDir, refreshCodexGatewayKey, removeCodexSavedProviderKeys } from "../harnesses/codex/core.mjs";
+import { claudeSettingsUseNexusKeyHelper } from "../harnesses/claude/key-helper.mjs";
+import { codexConfigPath, codexConfigUsesKeyExport, codexDataDir, refreshCodexGatewayKey, removeCodexSavedProviderKeys } from "../harnesses/codex/core.mjs";
 import { refreshCodexUltrafastPet } from "../harnesses/codex/ultrafast.mjs";
 import {
   deepseekEnvPath,
@@ -168,6 +169,10 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       hint: "nexus claude",
       file: claudePathsFor(ctx).settingsPath,
       refresh: () => refreshFirerouterClaudeKey({ settingsPath: claudePathsFor(ctx).settingsPath, fireworksKey }),
+      // Nexus's apiKeyHelper fetches the stored key itself: nothing to re-point.
+      readsStoredKey: () => claudeSettingsUseNexusKeyHelper({ ...claudePathsFor(ctx), home: ctx.home }),
+      // That check reads the files `overrides` name, so it holds for a custom copy too.
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.CODEX,
@@ -177,10 +182,16 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       refresh: async () => {
         const { configPath } = codexPathsFor(ctx);
         const changed = await refreshCodexGatewayKey({ configPath, fireworksKey });
-        // The pet and footer cache follow the account the key belongs to.
-        if (changed) await refreshCodexUltrafastPet({ configPath, apiKey: fireworksKey });
+        // The pet and footer cache follow the account the key belongs to. With
+        // the key export there is nothing to rewrite, but Codex now uses this key.
+        if (changed || await codexConfigUsesKeyExport(configPath)) {
+          await refreshCodexUltrafastPet({ configPath, apiKey: fireworksKey });
+        }
         return changed;
       },
+      // Codex fetches the stored key itself through `nexus key export`.
+      readsStoredKey: () => codexConfigUsesKeyExport(codexPathsFor(ctx).configPath),
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.PI,
@@ -333,6 +344,26 @@ async function backedUpCustomConfigs(home, harnessId) {
 }
 
 /**
+ * Every config file a harness is connected at: its default one, the paths
+ * `on` recorded (`customPaths`), and any its backups name (custom paths
+ * connected before `customPaths` was recorded). Shared with logout, so the
+ * key-copy note and key sync agree on which files exist. Never throws.
+ * @param {string} home
+ * @param {string} harnessId one of BACKED_UP_CONFIGS
+ * @param {Record<string, string>[]} [customPaths]
+ * @returns {Promise<string[]>}
+ */
+export async function connectedConfigFiles(home, harnessId, customPaths = []) {
+  const layout = BACKED_UP_CONFIGS[harnessId];
+  if (!layout) return [];
+  const files = [layout.configPath(home, "")];
+  for (const overrides of [...(Array.isArray(customPaths) ? customPaths : []), ...await backedUpCustomConfigs(home, harnessId)]) {
+    if (typeof overrides?.configPath === "string" && overrides.configPath) files.push(layout.configPath(home, overrides.configPath));
+  }
+  return [...new Set(files.map((file) => path.resolve(file)))];
+}
+
+/**
  * Re-point each non-default config a harness is connected at: the paths `on`
  * recorded plus any its backups name. A copy that can't be confirmed to hold
  * `fireworksKey` afterwards is reported in `unconfirmed`, so a rotation keeps
@@ -392,7 +423,7 @@ async function syncCustomPathCopies(home, fireworksKey, harnesses, notes, unconf
       try {
         if (await target.refresh()) {
           notes.push(`Updated ${label}'s Fireworks settings in ${file} with this key — restart ${label} to pick it up.`);
-        } else {
+        } else if (!(target.readsStoredKeyAtPath && await target.readsStoredKey?.().catch(() => false))) {
           unconfirmed.push({ label, hint });
         }
       } catch {

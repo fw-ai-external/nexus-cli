@@ -24,6 +24,7 @@ const HARNESS_LABELS = {
 const AUTH_MODE_LABELS = {
   customHeader: "custom header in settings.json",
   apiKeyHelper: "nexus key export hook",
+  keychain: "fetched from key store by `nexus key export`",
   env: "settings environment",
   "env-reference": "environment reference in config",
   "runtime-env": "shell environment variable",

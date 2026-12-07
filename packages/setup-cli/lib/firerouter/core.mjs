@@ -325,7 +325,8 @@ export function buildClaudeCustomHeaders({
   nexusProviders = "",
   telemetryHeaders = {},
 }) {
-  const lines = [`${FIREROUTER_FIREWORKS_HEADER}: ${fireworksKey}`];
+  // No key line when Claude Code gets the key from Nexus's apiKeyHelper.
+  const lines = fireworksKey?.trim() ? [`${FIREROUTER_FIREWORKS_HEADER}: ${fireworksKey.trim()}`] : [];
   if (anthropicKey?.trim()) {
     lines.push(`${ANTHROPIC_BYOK_HEADER}: ${anthropicKey.trim()}`);
   }

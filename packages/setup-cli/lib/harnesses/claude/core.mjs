@@ -69,10 +69,10 @@ import {
   withFireconnectModelPicker,
 } from "./settings-model-picker.mjs";
 import { fireworksModelDisplayFields } from "./picker-labels.mjs";
-import { claudeFireworksKeyFrom, isNexusApiKeyHelper } from "./env-key.mjs";
+import { claudeFireworksKeyFrom, fireworksHostnameFromBaseUrl, isNexusApiKeyHelper } from "./env-key.mjs";
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
-export { claudeFireworksKeyFrom, isNexusApiKeyHelper };
+export { claudeFireworksKeyFrom, fireworksHostnameFromBaseUrl, isNexusApiKeyHelper };
 
 export const DEFAULT_DATA_DIR = ".nexus/claude";
 export const USER_SETTINGS_RELATIVE_PATH = ".claude/settings.json";
@@ -262,19 +262,6 @@ export function hasLegacyAnthropicMainEnv(settings = {}) {
   );
 }
 
-export function fireworksHostnameFromBaseUrl(baseUrl) {
-  if (typeof baseUrl !== "string" || !baseUrl.trim()) {
-    return "";
-  }
-  try {
-    const hostname = new URL(baseUrl).hostname.toLowerCase();
-    return hostname === "fireworks.ai" || hostname.endsWith(".fireworks.ai")
-      ? hostname
-      : "";
-  } catch {
-    return "";
-  }
-}
 
 /**
  * Recover active Nexus intent from current settings. A Fireworks
@@ -472,12 +459,14 @@ export function stripFireconnectManagedClaudeSettings(settings, state = {}) {
   return stripManagedApiKeyHelper(nextSettings, state).settings;
 }
 
-function isFireworksOwnedEnvEntry(key, value, env) {
+function isFireworksOwnedEnvEntry(key, value, env, { blankGuards = false } = {}) {
   if (key === "ANTHROPIC_BASE_URL") {
     return isFireworksInferenceUrl(value, FIREWORKS_BASE_URL);
   }
   if (key === "ANTHROPIC_API_KEY" || key === "ANTHROPIC_AUTH_TOKEN") {
-    return isFireworksShapedKey(value);
+    // "" is the guard key-helper mode writes (buildFireworksProviderEnv); it
+    // is Nexus's only next to Nexus's helper, else it is the user's.
+    return (blankGuards && value === "") || isFireworksShapedKey(value);
   }
   if (isFireworksInferenceUrl(env.ANTHROPIC_BASE_URL, FIREWORKS_BASE_URL)) {
     return true;
@@ -487,16 +476,19 @@ function isFireworksOwnedEnvEntry(key, value, env) {
 
 /**
  * Remove only env entries Nexus owns — never strip user Anthropic keys.
+ * `blankGuards`: the settings use Nexus's apiKeyHelper, so blank
+ * ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN values are Nexus's guards.
  * @param {Record<string, string>} env
+ * @param {{ blankGuards?: boolean }} [options]
  */
-export function stripFireworksOwnedEnv(env) {
+export function stripFireworksOwnedEnv(env, { blankGuards = false } = {}) {
   const nextEnv = { ...env };
   let changed = false;
   for (const key of FIREWORKS_ENV_KEYS) {
     if (!Object.hasOwn(nextEnv, key)) {
       continue;
     }
-    if (isFireworksOwnedEnvEntry(key, nextEnv[key], env)) {
+    if (isFireworksOwnedEnvEntry(key, nextEnv[key], env, { blankGuards })) {
       delete nextEnv[key];
       changed = true;
     }
@@ -778,6 +770,7 @@ export function buildFireworksProviderEnv(env, {
   telemetryHeaders = buildFireconnectTelemetryHeaders("claude"),
   pinSlotMapping = false,
   firerouterHeaders = false,
+  keyHelper = false,
 }) {
   const slotMapping = pinSlotMapping ? mapping : defaultClaudeModelMapping();
   const mergedEnv = pinSlotMapping ? mergeModelsIntoEnv({}, slotMapping) : {};
@@ -806,14 +799,17 @@ export function buildFireworksProviderEnv(env, {
   // strips that synthetic block before inference, while disabling it client-side
   // breaks Claude Code's classifier/auto-mode behavior.
   delete nextEnv.CLAUDE_CODE_ATTRIBUTION_HEADER;
-  // Authenticate the gateway via X-Fireworks-Api-Key. Native Claude auth stays
-  // in Claude's own env fields; it must never be copied to x-anthropic-api-key.
+  // Authenticate the gateway via X-Fireworks-Api-Key, or, with `keyHelper`,
+  // via the apiKeyHelper the caller sets (Claude Code sends its output as
+  // x-api-key), so no key line is written. Native Claude auth stays in
+  // Claude's own env fields; it must never be copied to x-anthropic-api-key.
   if (apiKey?.trim()) {
+    const headerKey = keyHelper ? "" : apiKey.trim();
     const preservedHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? "";
     nextEnv.ANTHROPIC_CUSTOM_HEADERS = firerouterHeaders
       ? [
         buildClaudeCustomHeaders({
-          fireworksKey: apiKey.trim(),
+          fireworksKey: headerKey,
           openaiKey,
           nexusProviders,
           telemetryHeaders,
@@ -822,7 +818,7 @@ export function buildFireworksProviderEnv(env, {
       ].filter(Boolean).join("\n")
       : setFireworksKeyInCustomHeaders(
         mergeFireconnectTelemetryHeaderLines(preservedHeaders, telemetryHeaders),
-        apiKey.trim(),
+        headerKey,
       );
     // The auto router's provider scope rides the same custom-headers line
     // on non-firerouter mappings too (and survives /model switching to
@@ -846,6 +842,12 @@ export function buildFireworksProviderEnv(env, {
   }
   if (anthropicKey?.trim()) {
     nextEnv.ANTHROPIC_API_KEY = anthropicKey.trim();
+  } else if (keyHelper) {
+    // An ANTHROPIC_API_KEY exported in the shell outranks apiKeyHelper: Claude
+    // Code would send it as x-api-key, the gateway would reject it, and the
+    // user's Anthropic key would reach Fireworks. The settings env wins over
+    // the shell, and an empty value counts as unset.
+    nextEnv.ANTHROPIC_API_KEY = "";
   } else if (useApiKeySentinel) {
     // Claude Code's fresh-profile login gate requires an API-key-shaped env
     // field before it will send custom headers. This non-secret sentinel unlocks
@@ -854,6 +856,12 @@ export function buildFireworksProviderEnv(env, {
   }
   if (anthropicAuthToken?.trim()) {
     nextEnv.ANTHROPIC_AUTH_TOKEN = anthropicAuthToken.trim();
+  } else if (keyHelper) {
+    // Same for an exported ANTHROPIC_AUTH_TOKEN, which also skips the helper.
+    nextEnv.ANTHROPIC_AUTH_TOKEN = "";
+  }
+  if (nextEnv.ANTHROPIC_CUSTOM_HEADERS === "") {
+    delete nextEnv.ANTHROPIC_CUSTOM_HEADERS;
   }
   // Native Claude slots leave no pin behind: clear the slot's model + picker
   // label keys (including any pre-existing user values that survived the env
@@ -936,6 +944,7 @@ export function resolveClaudeDefaultModel({
  *   firerouterHeaders?: boolean,
  *   catalogServed?: boolean,
  *   claudeMods?: boolean,
+ *   keyHelper?: boolean,
  * }} [opts]
  * @returns {{ settings: Record<string, unknown>, token: string }}
  */
@@ -956,6 +965,7 @@ export function buildFireworksSettings(settings, {
   claudeMods = false,
   rateHookSettingsPath = "",
   skipRateHook = false,
+  keyHelper = false,
 } = {}) {
   const env = settings.env ?? {};
   const token = apiKey || claudeFireworksKeyFrom({ env }) || "";
@@ -985,6 +995,7 @@ export function buildFireworksSettings(settings, {
       useApiKeySentinel,
       pinSlotMapping,
       firerouterHeaders,
+      keyHelper,
     }),
   };
   if (providerStatusFromEnv(next.env) === "fireworks") {
@@ -1050,6 +1061,9 @@ export async function enableFireworksProvider({
   catalogServed = false,
   claudeMods = false,
   rateHookSettingsPath = "",
+  keyHelperCommand = "",
+  keyHelperOptIn = undefined,
+  keyHelperOverSignIn = undefined,
 }) {
  const backupPath = providerBackupPath(dataDir);
  const settings = await readJsonIfExists(settingsPath);
@@ -1089,23 +1103,39 @@ export async function enableFireworksProvider({
     claudeMods,
     rateHookSettingsPath,
     skipRateHook,
+    keyHelper: Boolean(keyHelperCommand),
   });
   const token = built.token;
   const routed = nativeApiKeyHelper === null
     ? built.settings
     : { ...built.settings, apiKeyHelper: nativeApiKeyHelper };
-  // Direct mode now authenticates via the X-Fireworks-Api-Key custom header
-  // (written into env by buildFireworksProviderEnv), not apiKeyHelper. Drop a
-  // previously Nexus-managed apiKeyHelper; a user's own helper is left
-  // untouched (the raw snapshot restores it on `off`).
-  const { settings: withoutHelper } = stripManagedApiKeyHelper(routed, {
+  // Drop a previously Nexus-managed apiKeyHelper (an earlier release's, or
+  // this one's at a moved path), then set `keyHelperCommand` when the caller planned
+  // one (planClaudeKeyHelper); otherwise the key rides the
+  // X-Fireworks-Api-Key header buildFireworksProviderEnv wrote. A user's own
+  // helper is left untouched (the raw snapshot restores it on `off`).
+  const { settings: withoutManagedHelper } = stripManagedApiKeyHelper(routed, {
     authMode: state.authMode,
     managedApiKeyHelper: state.managedApiKeyHelper,
   });
-  const { settings: withoutAutoModePin } = stripRetiredAutoModeServerPin(withoutHelper, backup);
+  const withHelper = keyHelperCommand
+    ? { ...withoutManagedHelper, apiKeyHelper: keyHelperCommand }
+    : withoutManagedHelper;
+  const { settings: withoutAutoModePin } = stripRetiredAutoModeServerPin(withHelper, backup);
   const { settings: withoutAutoUpdatePin } = stripRetiredAutoUpdatePin(withoutAutoModePin, backup);
   const { settings: next } = retireTelemetryOptOutsOnce(withoutAutoUpdatePin, backup, state);
 
+  // The user's choice, kept apart from the mode this run could use, so a run
+  // that had to keep the header doesn't drop it. Saved before settings.json
+  // changes: a run that stops in between leaves the new choice, and the next
+  // `on` or upgrade converges on it instead of undoing a `=0`.
+  const keyHelperChoice = {
+    ...(typeof keyHelperOptIn === "boolean" ? { keyHelperOptIn } : {}),
+    ...(typeof keyHelperOverSignIn === "boolean" ? { keyHelperOverSignIn } : {}),
+  };
+  if (Object.entries(keyHelperChoice).some(([name, value]) => state[name] !== value)) {
+    await writeJson(statePath, { ...state, ...keyHelperChoice });
+  }
   preflightLongPath(settingsPath);
   await writeJson(settingsPath, next, { mode: 0o600 });
   let rateCommandInstallFailed = false;
@@ -1119,9 +1149,10 @@ export async function enableFireworksProvider({
   await writeJson(statePath, {
     ...state,
     retiredTelemetryOptOuts: true,
-    authMode: "customHeader",
+    authMode: keyHelperCommand ? "apiKeyHelper" : "customHeader",
     keyType: "fireworks",
-    managedApiKeyHelper: undefined,
+    managedApiKeyHelper: keyHelperCommand || undefined,
+    ...keyHelperChoice,
     fireworksApiKey: undefined,
   });
   return { token, settings: next, rateCommandInstallFailed };
@@ -1230,7 +1261,9 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
     return;
   }
 
-  const { env: nextEnv, changed: envChanged } = stripFireworksOwnedEnv(env);
+  const { env: nextEnv, changed: envChanged } = stripFireworksOwnedEnv(env, {
+    blankGuards: isNexusApiKeyHelper(settings.apiKeyHelper, state),
+  });
   let nextSettings = { ...settings, env: nextEnv };
   const clearedTopLevel = status === "fireworks";
   if (clearedTopLevel) {

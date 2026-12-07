@@ -99,6 +99,13 @@ export async function runStatusCommand(ctx) {
       entry.modelAccess = entry.enabled
         ? await harnessModelAccess(adapter, harnessCtx, { activeKey: active ?? "" })
         : null;
+      if (entry.enabled && typeof adapter.keyFetchProblem === "function") {
+        try {
+          entry.keyFetchProblem = (await adapter.keyFetchProblem(harnessCtx)) || "";
+        } catch {
+          entry.keyFetchProblem = "";
+        }
+      }
     }
   }));
   const keyExpiresAt = source === "stored" && active ? await storedKeyExpiry(home, active) : "";
@@ -220,6 +227,7 @@ export async function runStatusCommand(ctx) {
     printHarnessRows(rows);
     printBlockedModelLines(summary.perHarness, adapters);
     printResidencyMismatchLines(summary.perHarness, adapters, residency);
+    printKeyFetchProblemLines(summary.perHarness);
   }
 
   if (auth.signedIn === false) {
@@ -434,6 +442,22 @@ function printBlockedModelLines(perHarness, adapters = []) {
       lines.push(muted(`${h.id}: ${formatModelAccessUncheckedNote(report)}`));
     }
   }
+  if (!lines.length) {
+    return;
+  }
+  console.log("");
+  for (const line of lines) {
+    console.log(line);
+  }
+}
+
+/**
+ * One warning per routed harness that fetches the key from Nexus but can't
+ * run that command now (its Node or Nexus script is gone).
+ * @param {Array<{ id: string, keyFetchProblem?: string }>} perHarness
+ */
+function printKeyFetchProblemLines(perHarness) {
+  const lines = perHarness.filter((h) => h.keyFetchProblem).map((h) => warn(`${h.id}: ${h.keyFetchProblem}`));
   if (!lines.length) {
     return;
   }

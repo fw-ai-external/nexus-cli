@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { USER_SETTINGS_RELATIVE_PATH } from "../lib/harnesses/claude/core.mjs";
 import { desktopDataDir } from "../lib/harnesses/claude-desktop/lineup.mjs";
+import { isNexusApiKeyHelper } from "../lib/harnesses/claude/env-key.mjs";
 import { OPENCODE_CONFIG_RELATIVE_PATH } from "../lib/harnesses/opencode/core.mjs";
 import { CODEX_CONFIG_RELATIVE_PATH } from "../lib/harnesses/codex/core.mjs";
 import { buildServerlessCatalogSnapshot } from "../lib/fireworks/models.mjs";
@@ -323,6 +324,24 @@ export function assertClaudeRegisterablePicker(settings, { includes = [], exclud
   return models;
 }
 
+/**
+ * Claude Code settings that get the Fireworks key from Nexus's apiKeyHelper:
+ * the helper is Nexus's, none of `keys` is anywhere in the settings, and the
+ * env credentials that would outrank the helper are blank.
+ * @param {Record<string, any>} settings
+ * @param {...string} keys
+ */
+export function assertClaudeKeyHelper(settings, ...keys) {
+  assert.equal(isNexusApiKeyHelper(settings.apiKeyHelper), true, `apiKeyHelper: ${settings.apiKeyHelper}`);
+  const raw = JSON.stringify(settings);
+  for (const key of keys) {
+    assert.ok(!raw.includes(key), "the Fireworks key is not in settings.json");
+  }
+  assert.doesNotMatch(settings.env?.ANTHROPIC_CUSTOM_HEADERS ?? "", /X-Fireworks-Api-Key/i);
+  assert.equal(settings.env?.ANTHROPIC_API_KEY, "");
+  assert.equal(settings.env?.ANTHROPIC_AUTH_TOKEN, "");
+}
+
 export async function withTempHome(prefix, fn) {
   const home = await mkdtemp(path.join(os.tmpdir(), `fireconnect-${prefix}-`));
   try {
@@ -342,7 +361,15 @@ export async function withTempHome(prefix, fn) {
  * @returns {Promise<T>}
  */
 export async function withTempHomeEnv(prefix, fn) {
-  return withTempHome(prefix, (home) => withEnv({ HOME: home }, () => fn(home)));
+  return withTempHome(prefix, (home) => {
+    // Windows resolves the profile home from USERPROFILE as well as HOME;
+    // withEnv restores both (and deletes previously-unset keys) even on throw.
+    const overrides = { HOME: home };
+    if (process.platform === "win32") {
+      overrides.USERPROFILE = home;
+    }
+    return withEnv(overrides, () => fn(home));
+  });
 }
 
 /**
@@ -516,6 +543,13 @@ export function runFireconnect(args, env = {}) {
         NEXUS_SECRET_STORE: "memory",
         NEXUS_TEST: "1",
         FIREWORKS_API_KEY: env.FIREWORKS_API_KEY ?? "",
+        // A developer's own Anthropic credentials would change which way
+        // `claude on` sends the Fireworks key (see claude/key-helper.mjs).
+        ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY ?? "",
+        ANTHROPIC_AUTH_TOKEN: env.ANTHROPIC_AUTH_TOKEN ?? "",
+        CLAUDE_CODE_OAUTH_TOKEN: env.CLAUDE_CODE_OAUTH_TOKEN ?? "",
+        NEXUS_CLAUDE_KEY_HELPER: env.NEXUS_CLAUDE_KEY_HELPER ?? "",
+        NEXUS_CODEX_RATE_HOOK: env.NEXUS_CODEX_RATE_HOOK ?? "",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -559,6 +593,13 @@ export async function runCli(args, { home = isolatedChildHome(), env = {}, insta
         NEXUS_SECRET_STORE: "memory",
         NEXUS_TEST: "1",
         FIREWORKS_API_KEY: env.FIREWORKS_API_KEY ?? "",
+        // A developer's own Anthropic credentials would change which way
+        // `claude on` sends the Fireworks key (see claude/key-helper.mjs).
+        ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY ?? "",
+        ANTHROPIC_AUTH_TOKEN: env.ANTHROPIC_AUTH_TOKEN ?? "",
+        CLAUDE_CODE_OAUTH_TOKEN: env.CLAUDE_CODE_OAUTH_TOKEN ?? "",
+        NEXUS_CLAUDE_KEY_HELPER: env.NEXUS_CLAUDE_KEY_HELPER ?? "",
+        NEXUS_CODEX_RATE_HOOK: env.NEXUS_CODEX_RATE_HOOK ?? "",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });

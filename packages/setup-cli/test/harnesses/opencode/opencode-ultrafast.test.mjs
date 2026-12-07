@@ -37,6 +37,8 @@ import {
   formatTimeLeft,
   opencodeConfigPathFor,
   opencodeFireworksKey,
+  opencodeProviderSendsToFireworks,
+  opencodeRuntimeProviderEndpoints,
   readConfigFile,
   readOpencodeFireworksKey,
   sendsToFireworks,
@@ -354,7 +356,7 @@ describe("OpenCode Ultra-fast: install", () => {
   it("installs every module tui.tsx imports from its folder", async () => {
     const source = await readFile(new URL("tui.tsx", PLUGIN_SOURCE), "utf8");
     const local = [...source.matchAll(/import\(\s*"\.\/([^"]+)"\s*\)/g)].map((m) => m[1]);
-    assert.deepEqual(local.sort(), ["frames.mjs", "rewards.mjs", "ultrafast.mjs"]);
+    assert.deepEqual(local.sort(), ["frames.mjs", "rate.mjs", "rewards.mjs", "ultrafast.mjs"]);
     const installed = PLUGIN_FILES.map((file) => (Array.isArray(file) ? file[1] : file));
     for (const name of local) assert.ok(installed.includes(name), name);
     assert.doesNotMatch(source, /^\s*import\b[^\n]*from\s*["']\.\//m, "folder modules load dynamically, so a broken one can't take the card down");
@@ -409,6 +411,67 @@ describe("OpenCode Ultra-fast: the key", () => {
     }
     const native = { providers: { [FIREWORKS_PROVIDER_ID]: { settings: { apiKey: KEY, baseURL: "https://gateway.example.com" } } } };
     assert.equal(opencodeFireworksKey(native), "");
+    // Conflicting legacy api vs options.baseURL fails closed when either names a non-Fireworks host.
+    assert.equal(opencodeFireworksKey({
+      provider: {
+        [FIREWORKS_PROVIDER_ID]: {
+          api: "https://gateway.example.com/v1",
+          options: { apiKey: KEY, baseURL: "https://api.fireworks.ai/inference/v1" },
+        },
+      },
+    }), "");
+    assert.equal(opencodeFireworksKey({
+      provider: {
+        [FIREWORKS_PROVIDER_ID]: {
+          api: "https://api.fireworks.ai/inference/v1",
+          options: { apiKey: KEY, baseURL: "https://gateway.example.com/v1" },
+        },
+      },
+    }), "");
+    // Disagreeing Fireworks endpoints on the same provider fail closed as well, while agreeing endpoints succeed.
+    assert.equal(opencodeFireworksKey({
+      provider: {
+        [FIREWORKS_PROVIDER_ID]: {
+          api: "https://us.api.fireworks.ai/inference/v1",
+          options: { apiKey: KEY, baseURL: "https://api.fireworks.ai/inference/v1" },
+        },
+      },
+    }), "");
+    assert.equal(opencodeFireworksKey({
+      provider: {
+        [FIREWORKS_PROVIDER_ID]: {
+          api: "https://api.fireworks.ai/inference/v1/",
+          options: { apiKey: KEY, baseURL: "https://api.fireworks.ai/inference/v1" },
+        },
+      },
+    }), KEY);
+    assert.deepEqual(opencodeRuntimeProviderEndpoints({
+      settings: { baseURL: "https://api.fireworks.ai/inference/v1" },
+      options: { baseURL: "https://us.api.fireworks.ai/inference/v1" },
+      api: "https://gateway.example.com/v1",
+    }), [
+      "https://api.fireworks.ai/inference/v1",
+      "https://us.api.fireworks.ai/inference/v1",
+      "https://gateway.example.com/v1",
+    ]);
+    assert.equal(
+      opencodeProviderSendsToFireworks(null, "", {
+        runtimeBaseURLs: ["https://api.fireworks.ai/inference/v1", "https://gateway.example.com/v1"],
+      }),
+      false,
+    );
+    assert.equal(
+      opencodeProviderSendsToFireworks(null, "", {
+        runtimeBaseURLs: ["https://api.fireworks.ai/inference/v1", "https://us.api.fireworks.ai/inference/v1"],
+      }),
+      false,
+    );
+    assert.equal(
+      opencodeProviderSendsToFireworks(null, "", {
+        runtimeBaseURLs: ["https://api.fireworks.ai/inference/v1", "https://api.fireworks.ai/inference/v1/"],
+      }),
+      true,
+    );
   });
 
   it("counts every data-residency host Nexus writes as the Fireworks gateway", () => {
@@ -434,6 +497,32 @@ describe("OpenCode Ultra-fast: the key", () => {
       model: "fireworks-ai/auto",
       providers: {
         "fireworks-ai": { settings: { apiKey: "fw_example_native_key" } },
+        [FIREWORKS_PROVIDER_ID]: { settings: { apiKey: KEY } },
+      },
+    }), KEY);
+  });
+
+  it("prefers the selected Nexus-owned Fireworks provider over the default Nexus provider", () => {
+    assert.equal(opencodeFireworksKey({
+      model: "fireworks-ai/auto",
+      providers: {
+        "fireworks-ai": {
+          headers: { "HTTP-Referer": "nexus/v1.0.0" },
+          settings: { apiKey: "fw_example_attributed_selected_key" },
+        },
+        [FIREWORKS_PROVIDER_ID]: { settings: { apiKey: KEY } },
+      },
+    }), "fw_example_attributed_selected_key");
+  });
+
+  it("falls back to the dedicated Nexus provider when a selected attributed provider uses an env ref", () => {
+    assert.equal(opencodeFireworksKey({
+      model: "fireworks-ai/auto",
+      providers: {
+        "fireworks-ai": {
+          headers: { "HTTP-Referer": "nexus/v1.0.0" },
+          settings: { apiKey: OPENCODE_API_KEY_ENV_REF },
+        },
         [FIREWORKS_PROVIDER_ID]: { settings: { apiKey: KEY } },
       },
     }), KEY);

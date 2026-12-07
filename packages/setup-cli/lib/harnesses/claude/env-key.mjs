@@ -6,7 +6,9 @@
  */
 
 import { fireworksKeyFromCustomHeaders } from "../../firerouter/custom-headers.mjs";
-import { fireworksKeyOrEmpty } from "../../keys/key-type.mjs";
+import { fireworksKeyOrEmpty, isFireworksShapedKey } from "../../keys/key-type.mjs";
+import { parseNodeFinderArgv } from "../../system/node-finder.mjs";
+import { shellWords } from "../../system/shell-words.mjs";
 
 /**
  * Extract the active Fireworks key from Claude Code's settings environment:
@@ -25,8 +27,21 @@ export function claudeFireworksKeyFrom({ env = {} } = {}) {
 }
 
 /**
- * Whether `helper` is Nexus's own apiKeyHelper — the one recorded at `on`, or
- * a `nexus`/`fireconnect` `key export` command — rather than the user's.
+ * Whether `value` is an Anthropic credential of the user's own in Claude
+ * Code's settings env, not a Fireworks key or the `fireconnect` sentinel an
+ * earlier Nexus wrote. Older releases also wrote Fire Pass (fpk_) keys; never
+ * one of those either. Shared by `on` and the upgrade re-`on` check.
+ * @param {unknown} value
+ */
+export function isNativeClaudeCredential(value) {
+  const key = typeof value === "string" ? value.trim() : "";
+  return Boolean(key) && key !== "fireconnect" && !isFireworksShapedKey(key) && !key.startsWith("fpk_");
+}
+
+/**
+ * Whether `helper` is Nexus's own apiKeyHelper — the one recorded at `on`, a
+ * `nexus`/`fireconnect` `key export` command, or Node running the lean
+ * `nexus-key-export.mjs` for `key export` — rather than the user's.
  * @param {unknown} helper
  * @param {{ managedApiKeyHelper?: string }} [state]
  * @returns {boolean}
@@ -38,6 +53,59 @@ export function isNexusApiKeyHelper(helper, state = {}) {
   if (state.managedApiKeyHelper && helper === state.managedApiKeyHelper) {
     return true;
   }
+  if (!/(?:^|\s)key\s+export(?:\s|$)/.test(helper)) {
+    return false;
+  }
   return /(?:^|[/\\])(?:fireconnect|nexus)(?:\.mjs|\.cmd)?['"]?(?:\s|$)/.test(helper)
-    && /(?:^|\s)key\s+export(?:\s|$)/.test(helper);
+    || runsLeanExporter(helper);
+}
+
+/**
+ * Whether `args` is the exporter's own argument shape,
+ * `[--home <dir>] key export --stored-only` (bin/nexus-key-export.mjs
+ * rejects anything else).
+ * @param {string[]} args
+ */
+export function isLeanExporterTail(args) {
+  const rest = args[0] === "--home" && args[1] ? args.slice(2) : args;
+  return rest.join(" ") === "key export --stored-only" && rest.length === 3;
+}
+
+/**
+ * Whether `helper` runs the lean `nexus-key-export.mjs` as Node's script:
+ * Node first (or the node finder, `/bin/sh -c <script> <node> …`), then the
+ * exporter with exactly its argument shape, and nothing else for the shell
+ * to do (no pipeline or redirect). Only naming it in an argument of some
+ * other program, or wrapping it, doesn't count.
+ * @param {string} helper
+ */
+function runsLeanExporter(helper) {
+  const words = shellWords(helper.trim());
+  if (!words?.length) return false;
+  const finder = parseNodeFinderArgv(words[0], words.slice(1));
+  const node = finder ? finder.node : words[0];
+  const [script = "", ...tail] = finder ? finder.args : words.slice(1);
+  const isNode = finder !== null || /^node(?:\.exe)?$/iu.test(node.split(/[\\/]/u).pop() ?? "");
+  return isNode && /(?:^|[\\/])nexus-key-export\.mjs$/u.test(script) && isLeanExporterTail(tail);
+}
+
+/**
+ * The Fireworks hostname `baseUrl` points at (fireworks.ai or a subdomain),
+ * or "" for anything else. Shared by ownership checks in core.mjs and
+ * key-helper.mjs so a routing-host rule lands in one place.
+ * @param {unknown} baseUrl
+ * @returns {string}
+ */
+export function fireworksHostnameFromBaseUrl(baseUrl) {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) {
+    return "";
+  }
+  try {
+    const hostname = new URL(baseUrl).hostname.toLowerCase();
+    return hostname === "fireworks.ai" || hostname.endsWith(".fireworks.ai")
+      ? hostname
+      : "";
+  } catch {
+    return "";
+  }
 }

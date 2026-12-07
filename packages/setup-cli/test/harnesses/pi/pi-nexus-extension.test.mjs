@@ -13,7 +13,9 @@ import {
   installPiExtension,
   isPiExtensionStale,
   piExtensionDir,
+  removePiExtension,
 } from "../../../lib/harnesses/pi/nexus-extension.mjs";
+import { OWNED_MARKER } from "../../../lib/harness/owned-asset-dir.mjs";
 import fireworksNexus, {
   STATUS_KEY,
   ULTRAFAST_STATUS_KEY,
@@ -428,6 +430,38 @@ describe("Pi Nexus extension install", () => {
     await run(["pi", "on"], env);
     await run(["pi", "off"], env);
     assert.equal(await readFile(path.join(dir, "index.js"), "utf8"), "export default () => {};\n");
+  });
+
+  it("removePiExtension skips an extension folder missing .nexus-owned and logs under NEXUS_DEBUG=1", async () => {
+    const { home, settingsPath } = await seedHome();
+    try {
+      assert.equal(await installPiExtension(settingsPath), true);
+      const dir = piExtensionDir(settingsPath);
+      await rm(path.join(dir, OWNED_MARKER));
+
+      const writes = [];
+      const originalWrite = process.stderr.write;
+      const previousDebug = process.env.NEXUS_DEBUG;
+      process.stderr.write = (chunk) => { writes.push(String(chunk)); return true; };
+      try {
+        delete process.env.NEXUS_DEBUG;
+        assert.equal(await removePiExtension(settingsPath), false);
+        assert.equal(writes.length, 0, "silent without NEXUS_DEBUG=1");
+
+        process.env.NEXUS_DEBUG = "1";
+        assert.equal(await removePiExtension(settingsPath), false);
+      } finally {
+        process.stderr.write = originalWrite;
+        if (previousDebug === undefined) delete process.env.NEXUS_DEBUG;
+        else process.env.NEXUS_DEBUG = previousDebug;
+      }
+      const output = writes.join("");
+      assert.ok(output.includes(`skipped removing ${dir}`), `expected debug line naming ${dir}, got: ${output}`);
+      assert.match(output, /missing \.nexus-owned and not recognized as Nexus-owned/);
+      assert.equal(existsSync(path.join(dir, "index.js")), true);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   it("upgrade adds it for a routed Pi only, once", async () => {

@@ -1,7 +1,8 @@
 import { patchCodexImageGenerationRaw, stripCodexImageGenerationRaw } from "./feature-patch.mjs";
 import { patchCodexPetRaw, stripCodexPetRaw } from "./pet-patch.mjs";
 import { patchCodexUltrafastRaw, stripCodexUltrafastRaw } from "./ultrafast-patch.mjs";
-import { tomlString } from "./toml.mjs";
+import { parseToml, tomlString } from "./toml.mjs";
+import { codexKeyExportLine, codexNexusKeyExport } from "./key-export.mjs";
 
 // Re-exported for callers that already import it from here.
 export { tomlString };
@@ -32,6 +33,9 @@ const ROOT_MODEL_CATALOG_LINE = /^(?:model_catalog_json|"model_catalog_json"|'mo
 const ROOT_WEB_SEARCH_DISABLED_LINE = /^web_search\s*=\s*["']disabled["']\s*(#.*)?$/;
 const CODEX_BEARER_AUTH_LINE = /^experimental_bearer_token\s*=.+$/;
 const CODEX_ENV_AUTH_LINE = /^env_key\s*=.+$/;
+// `gateway_oauth = {…}` or a dotted `gateway_oauth.<field> = …` entry.
+const CODEX_GATEWAY_OAUTH_LINE = /^(?:gateway_oauth|"gateway_oauth"|'gateway_oauth')\s*[=.]/;
+const CODEX_GATEWAY_OAUTH_TABLE_PATH = [...CODEX_PROVIDER_TABLE_PATH, "gateway_oauth"];
 // `http_headers = {…}` or a dotted `http_headers.<name> = …` entry.
 const CODEX_HTTP_HEADERS_LINE = /^(?:http_headers|"http_headers"|'http_headers')\s*[=.]/;
 const CODEX_HEADERS_TABLE_PATH = [...CODEX_PROVIDER_TABLE_PATH, "http_headers"];
@@ -51,11 +55,15 @@ function httpHeadersLine(httpHeaders) {
  * (`requires_openai_auth = true` sends that login as Authorization, and Codex
  * ignores env_key), so the Fireworks key rides in `http_headers` instead — see
  * CODEX_CHATGPT_FIREWORKS_KEY_HEADER. No bearer token is written: Codex prefers
- * one over the ChatGPT login.
+ * one over the ChatGPT login. With `keyExport`, Codex fetches that header's key
+ * from `nexus key export` (key-export.mjs) and the config holds none.
  */
-function providerAuthLines({ literal, apiKey, envKey = "FIREWORKS_API_KEY", chatgptLogin = false }) {
+function providerAuthLines({ literal, apiKey, envKey = "FIREWORKS_API_KEY", chatgptLogin = false, keyExport = null }) {
   if (chatgptLogin) {
-    return ["requires_openai_auth = true"];
+    return [
+      "requires_openai_auth = true",
+      ...(keyExport ? [codexKeyExportLine(keyExport, tomlString)] : []),
+    ];
   }
   if (literal && apiKey) {
     return [
@@ -258,6 +266,7 @@ export function stripFireconnectRoutingRaw(raw, { stripRootRouting = false } = {
  *   httpHeaders?: Record<string, string>,
  *   envHttpHeaders?: Record<string, string>,
  *   chatgptLogin?: boolean,
+ *   keyExport?: { command: string, args: string[] } | null,
  *   pet?: boolean,
  *   ultrafast?: { nodePath: string, serverPath: string, configPath: string, petDir?: string, cacheFile?: string } | null,
  * }} routing `pet` selects the Fireworks terminal pet (pet-patch.mjs)
@@ -277,6 +286,7 @@ export function patchFireconnectRoutingRaw(raw, {
   httpHeaders = {},
   envHttpHeaders = {},
   chatgptLogin = false,
+  keyExport = null,
   pet = false,
   ultrafast = null,
 }) {
@@ -297,7 +307,7 @@ export function patchFireconnectRoutingRaw(raw, {
     `name = ${tomlString(providerName)}`,
     `base_url = ${tomlString(baseUrl)}`,
     `wire_api = ${tomlString(wireApi)}`,
-    ...providerAuthLines({ literal: literalAuth, apiKey, envKey: authEnvKey, chatgptLogin }),
+    ...providerAuthLines({ literal: literalAuth, apiKey, envKey: authEnvKey, chatgptLogin, keyExport }),
     ...(Object.keys(httpHeaders).length ? [httpHeadersLine(httpHeaders)] : []),
     ...(Object.keys(envHttpHeaders).length
       ? [inlineTableLine("env_http_headers", envHttpHeaders)]
@@ -357,13 +367,16 @@ export function patchCodexModelRaw(raw, modelId) {
  * Rewrite the gateway provider's auth. With `chatgptLogin`, the key lives in
  * `http_headers`, so that line is rewritten from `httpHeaders` as well; any
  * other spelling of it (dotted keys, a `[….http_headers]` sub-table) is
- * dropped, or the inline line would define it twice.
+ * dropped, or the inline line would define it twice. `gateway_oauth` is
+ * rewritten from `keyExport`; without one, only Nexus's own export is
+ * dropped, and a user's own `gateway_oauth` is left as it is.
  * @param {string} raw
  * @param {{
  *   apiKey: string,
  *   literalAuth: boolean,
  *   chatgptLogin?: boolean,
  *   httpHeaders?: Record<string, string>,
+ *   keyExport?: { command: string, args: string[] } | null,
  * }} auth
  */
 export function patchCodexProviderAuthRaw(raw, {
@@ -371,6 +384,7 @@ export function patchCodexProviderAuthRaw(raw, {
   literalAuth,
   chatgptLogin = false,
   httpHeaders = {},
+  keyExport = null,
 }) {
   const lines = raw.split("\n");
   const out = [];
@@ -378,11 +392,19 @@ export function patchCodexProviderAuthRaw(raw, {
   // line, so a headers sub-table must stay.
   const dropHeadersTable = chatgptLogin
     && lines.some((line) => samePath(tableHeaderPath(line.trim()) ?? [], CODEX_PROVIDER_TABLE_PATH));
+  let ownsGatewayOauth = Boolean(keyExport);
+  if (!ownsGatewayOauth) {
+    try {
+      ownsGatewayOauth = Boolean(codexNexusKeyExport(parseToml(raw).tables[CODEX_PROVIDER_TABLE_PATH.join(".")]));
+    } catch {
+      ownsGatewayOauth = false;
+    }
+  }
   let inProviderTable = false;
   let skippingTable = false;
   let authPatched = false;
   const authLines = () => [
-    ...providerAuthLines({ literal: literalAuth, apiKey, chatgptLogin }),
+    ...providerAuthLines({ literal: literalAuth, apiKey, chatgptLogin, keyExport }),
     ...(chatgptLogin && Object.keys(httpHeaders).length ? [httpHeadersLine(httpHeaders)] : []),
   ];
   // Ahead of the table's trailing blank lines, so a rewrite doesn't add one.
@@ -403,7 +425,8 @@ export function patchCodexProviderAuthRaw(raw, {
         insertAuthLines();
       }
       inProviderTable = samePath(header, CODEX_PROVIDER_TABLE_PATH);
-      skippingTable = dropHeadersTable && pathStartsWith(header, CODEX_HEADERS_TABLE_PATH);
+      skippingTable = (dropHeadersTable && pathStartsWith(header, CODEX_HEADERS_TABLE_PATH))
+        || (ownsGatewayOauth && pathStartsWith(header, CODEX_GATEWAY_OAUTH_TABLE_PATH));
       if (!skippingTable) {
         out.push(line);
       }
@@ -416,6 +439,7 @@ export function patchCodexProviderAuthRaw(raw, {
       if (CODEX_BEARER_AUTH_LINE.test(trimmed)
         || CODEX_ENV_AUTH_LINE.test(trimmed)
         || /^requires_openai_auth\s*=/.test(trimmed)
+        || (ownsGatewayOauth && CODEX_GATEWAY_OAUTH_LINE.test(trimmed))
         || (chatgptLogin && CODEX_HTTP_HEADERS_LINE.test(trimmed))) {
         continue;
       }

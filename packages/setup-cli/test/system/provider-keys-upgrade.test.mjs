@@ -7,6 +7,7 @@ import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { migrateClaudeBakedAnthropicKeyOnUpgrade } from "../../lib/harnesses/claude/upgrade-migrations.mjs";
+import { CLAUDE_KEY_HELPER_FALLBACK_NOTE } from "../../lib/harnesses/claude/upgrade-reon.mjs";
 import { reapplySavedProviderKeysOnUpgrade } from "../../lib/system/provider-keys-upgrade.mjs";
 import { withTempHome } from "../helpers.mjs";
 
@@ -47,6 +48,27 @@ describe("reapplySavedProviderKeysOnUpgrade", () => {
       const notes = await reapplySavedProviderKeysOnUpgrade(home, { run });
       assert.deepEqual(ran, ["opencode on"]);
       assert.deepEqual(notes, ["Added the keys you saved for Nexus Auto to OpenCode. Restart it to pick them up."]);
+    });
+  });
+
+  it("says when the re-on moved Claude Code's key from Nexus's helper back to settings.json", async () => {
+    await withTempHome("upgrade-keys-helper-", async (home) => {
+      await writeGlobalConfig(home, { openaiApiKey: OAI, harnesses: { claude: { enabled: true, provider: "fireworks" } } });
+      const helper = `/usr/local/bin/node /opt/nexus/bin/nexus-key-export.mjs --home ${home} key export --stored-only`;
+      const base = "https://api.fireworks.ai/inference";
+      await writeJsonFile(userSettingsPath(home), { apiKeyHelper: helper, env: { ANTHROPIC_BASE_URL: base } });
+      await writeJsonFile(path.join(home, ".nexus", "claude", "provider-state.json"), { authMode: "apiKeyHelper", managedApiKeyHelper: helper });
+      const toHeader = async () => {
+        await writeJsonFile(userSettingsPath(home), {
+          env: { ANTHROPIC_BASE_URL: base, ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: fw_x\nx-openai-api-key: ${OAI}` },
+        });
+      };
+      const notes = await reapplySavedProviderKeysOnUpgrade(home, { run: toHeader });
+      assert.ok(notes.includes(CLAUDE_KEY_HELPER_FALLBACK_NOTE), JSON.stringify(notes));
+      // A re-on that keeps the helper says nothing about it.
+      await writeJsonFile(userSettingsPath(home), { apiKeyHelper: helper, env: { ANTHROPIC_BASE_URL: base } });
+      const kept = await reapplySavedProviderKeysOnUpgrade(home, { run: async () => {} });
+      assert.ok(!kept.includes(CLAUDE_KEY_HELPER_FALLBACK_NOTE), JSON.stringify(kept));
     });
   });
 

@@ -11,9 +11,11 @@ import {
 } from "../harnesses/claude/upgrade-migrations.mjs";
 import {
   migrateCodexCatalogConstantsOnUpgrade,
+  migrateCodexRateHookOptInOnUpgrade,
   migrateCodexWebSearchOnUpgrade,
   repairCodexDuplicateHttpHeadersOnUpgrade,
 } from "../harnesses/codex/upgrade-migrations.mjs";
+import { CODEX_RATE_HOOK_ENABLED_NOTE, codexRateHookInstallWarning } from "../harnesses/codex/rate-hook.mjs";
 import {
   migrateOpencodeReasoningEffortOnUpgrade,
   migrateOpencodeFireworksProviderOnUpgrade,
@@ -163,6 +165,25 @@ const HARNESS_FORWARD_MIGRATIONS = [
     run: migrateCodexCatalogConstantsOnUpgrade,
     success: "Updated Codex's Fireworks model catalog for MCP tool search — restart Codex to pick it up.",
     failure: "Couldn't update Codex's Fireworks model catalog for MCP tool search — re-run nexus codex on.",
+  },
+  {
+    run: migrateCodexRateHookOptInOnUpgrade,
+    success: ({ action, hooksPath, reason, skipped = [] }) => {
+      if (action === "removed") {
+        return "Removed Codex's experimental /rate hook (Codex prompts to approve new hooks at startup). Re-enable anytime with `nexus codex on --experimental-rate`.";
+      }
+      const skippedEntries = skipped.length > 0
+        ? skipped
+        : action === "skipped"
+          ? [{ hooksPath, reason }]
+          : [];
+      const notes = [
+        action === "installed" && CODEX_RATE_HOOK_ENABLED_NOTE,
+        ...skippedEntries.map((item) => codexRateHookInstallWarning(item.hooksPath, item.reason)),
+      ].filter(Boolean);
+      return notes.join("\n");
+    },
+    failure: "Couldn't update Codex's experimental /rate hook. Re-run nexus codex on.",
   },
   {
     run: migrateOpencodeV2ProvidersOnUpgrade,

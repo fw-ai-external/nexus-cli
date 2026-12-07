@@ -4,6 +4,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { resolveHomeDirOrEmpty } from "../system/home-dir.mjs";
 import { stableNodeExec } from "../system/node-exec.mjs";
+import { nodeFinderArgv } from "../system/node-finder.mjs";
 import { quoteCommand } from "./quote.mjs";
 
 /**
@@ -71,6 +72,30 @@ export function keyExportCommand(home = resolveHomeDirOrEmpty(process.env, proce
  */
 export function quoteCommandForPlatform(values, platform = process.platform) {
   return quoteCommand(values, { platform, shell: platform === "win32" ? "cmd" : "sh" });
+}
+
+/**
+ * `key export --stored-only` as an argv for callers that run it without a
+ * shell (Codex's `gateway_oauth.credential_export`): no quoting, so it works
+ * the same on Windows. It runs `bin/nexus-key-export.mjs`, which loads only
+ * the key store: a harness waits on it before its first request, and the full
+ * CLI takes seconds to load where every file Node opens is scanned. It runs
+ * on the absolute Node that runs Nexus now (Codex runs it with its own PATH),
+ * through `/bin/sh` and the node-finder script so removing that Node version
+ * (nvm, fnm, Volta…) falls back to another instead of breaking every session.
+ * On Windows `command` is that Node itself. An upgrade that moves either path
+ * re-points it.
+ * @param {string} [home]
+ * @param {{ execPath?: string, platform?: NodeJS.Platform, strict?: boolean }} [options]
+ *   `strict`: the node finder for a command a project's settings can reach
+ *   (Claude Code's apiKeyHelper; see lib/system/node-finder.mjs)
+ * @returns {{ command: string, args: string[] }}
+ */
+export function keyExportArgv(home = process.env.HOME ?? "", { execPath = process.execPath, platform = process.platform, strict = false } = {}) {
+  const script = fileURLToPath(new URL("../../bin/nexus-key-export.mjs", import.meta.url));
+  // Absolute: Codex runs it from whatever folder it was started in.
+  const tail = [...(home ? ["--home", path.resolve(home)] : []), "key", "export", "--stored-only"];
+  return nodeFinderArgv(stableNodeExec(execPath), [script, ...tail], { platform, strict });
 }
 
 /** @param {string} p */

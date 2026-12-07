@@ -58,9 +58,20 @@ import {
 } from "../../firerouter/core.mjs";
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 import { canInstallCodexPet, codexPetDir, installCodexPet, removeCodexPet, selectsCodexPet } from "./pet-patch.mjs";
+import {
+  codexHooksPathFor,
+  codexRateHookInstallWarning,
+  installCodexRateHookWithStatus,
+  removeCodexRateHook,
+  removeCodexRateHookWithBestBackup,
+  removeCustomCodexRateHooks,
+} from "./rate-hook.mjs";
 import { applyCachedBoostToPet, codexUltrafastCacheWarning } from "./ultrafast.mjs";
 import { hasCodexUltrafast } from "./ultrafast-patch.mjs";
+import { codexNexusKeyExport, codexUsesKeyExport } from "./key-export.mjs";
+import { FIREWORKS_API_KEY_KEYCHAIN_REF } from "../../config/global-config.mjs";
 export { printCodexRestartHint } from "../../cli/messages.mjs";
+export { codexUsesKeyExport };
 
 export const CODEX_CONFIG_RELATIVE_PATH = ".codex/config.toml";
 export const CODEX_DATA_RELATIVE_DIR = ".nexus/codex";
@@ -237,12 +248,35 @@ export function codexChatgptLoginFireworksKey(table) {
   return typeof entry?.[1] === "string" ? entry[1].trim() : "";
 }
 
+/**
+ * Whether the Codex config at `configPath` routes to Fireworks with Nexus's
+ * key export, so Codex reads the stored key itself. Never rejects.
+ * @param {string} configPath
+ */
+export async function codexConfigUsesKeyExport(configPath) {
+  try {
+    const { doc } = await readCodexTomlIfExists(configPath);
+    return fireconnectManagedVariant(doc) === "fireworks" && codexUsesKeyExport(doc.tables[CODEX_PROVIDER_TABLE]);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the provider table is in Codex's ChatGPT-login mode with the
+ * Fireworks key either in its header or fetched by Nexus's key export.
+ * @param {Record<string, unknown> | undefined} table
+ */
+export function codexChatgptLoginTable(table) {
+  return Boolean(codexChatgptLoginFireworksKey(table)) || codexUsesKeyExport(table);
+}
+
 function isManagedProviderTable(table) {
   return table
     && isFireworksInferenceUrl(table.base_url, CODEX_FIREWORKS_BASE_URL)
     && (table.env_key === "FIREWORKS_API_KEY"
       || typeof table.experimental_bearer_token === "string"
-      || Boolean(codexChatgptLoginFireworksKey(table)));
+      || codexChatgptLoginTable(table));
 }
 
 /**
@@ -329,6 +363,9 @@ export function codexStoredAuthRef(doc) {
     if (headerKey) {
       return headerKey;
     }
+    if (codexUsesKeyExport(provider)) {
+      return FIREWORKS_API_KEY_KEYCHAIN_REF;
+    }
   }
   if (variant === "azure" && provider.env_key === AZURE_API_KEY_ENV) {
     return CODEX_AZURE_API_KEY_ENV_REF;
@@ -349,6 +386,9 @@ export function effectiveCodexApiKey(storedRef) {
   if (storedRef === CODEX_API_KEY_ENV_REF) {
     return ""; // env is not a credential source
   }
+  if (storedRef === FIREWORKS_API_KEY_KEYCHAIN_REF) {
+    return ""; // fetched from the key store by Codex itself; never read here
+  }
   if (storedRef === CODEX_AZURE_API_KEY_ENV_REF) {
     return process.env[AZURE_API_KEY_ENV]?.trim() ?? "";
   }
@@ -357,11 +397,14 @@ export function effectiveCodexApiKey(storedRef) {
 
 /**
  * @param {string} storedRef
- * @returns {"literal" | "env-reference" | "missing"}
+ * @returns {"literal" | "env-reference" | "keychain" | "missing"}
  */
 export function codexAuthKeyMode(storedRef) {
   if (!storedRef) {
     return "missing";
+  }
+  if (storedRef === FIREWORKS_API_KEY_KEYCHAIN_REF) {
+    return "keychain";
   }
   if (storedRef === CODEX_API_KEY_ENV_REF || storedRef === CODEX_AZURE_API_KEY_ENV_REF) {
     return "env-reference";
@@ -558,9 +601,23 @@ export async function loadCodexCatalogBundle(apiKey, { modelId = "" } = {}) {
   }
 }
 
+/** The gateway provider's base_url for the active account's residency: what `on` writes. */
+export function codexGatewayBaseUrl() {
+  return fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, activeAccountResidency("codex"));
+}
+
+function isPathWithin(base, target) {
+  if (!base || !target) return false;
+  const resolvedBase = path.resolve(base);
+  if (resolvedBase === path.parse(resolvedBase).root) return false;
+  const rel = path.relative(resolvedBase, path.resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 export async function enableCodexFireworks({
   configPath,
   dataDir,
+  home = "",
   apiKey,
   effectiveApiKey = "",
   apiKeyFromFlag = false,
@@ -572,6 +629,8 @@ export async function enableCodexFireworks({
   telemetryHeaders = {},
   anthropicKey = "",
   ultrafast = null,
+  keyExport = null,
+  rateHook = false,
 }) {
   const resolvedEffective = effectiveApiKey
     || (apiKey === CODEX_API_KEY_ENV_REF ? "" : apiKey);
@@ -618,13 +677,21 @@ export async function enableCodexFireworks({
   };
   const routing = {
     providerId: CODEX_FIREWORKS_PROVIDER_ID,
-    baseUrl: fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, activeAccountResidency("codex")),
+    baseUrl: codexGatewayBaseUrl(),
     modelId: codexModelSlug(storedModel),
     apiKey: resolvedEffective,
     literalAuth: true,
     chatgptLogin: true,
-    httpHeaders: withChatgptLoginFireworksKey(httpHeaders, resolvedEffective),
-    envHttpHeaders: withoutHeaders(providerTable.env_http_headers, CODEX_REBUILT_HEADERS),
+    // With a key export, Codex fetches the key into the same header itself, and
+    // refuses a config that also sets it here.
+    httpHeaders: keyExport
+      ? withoutHeaders(httpHeaders, [CODEX_CHATGPT_FIREWORKS_KEY_HEADER])
+      : withChatgptLoginFireworksKey(httpHeaders, resolvedEffective),
+    keyExport,
+    envHttpHeaders: withoutHeaders(
+      providerTable.env_http_headers,
+      keyExport ? [...CODEX_REBUILT_HEADERS, CODEX_CHATGPT_FIREWORKS_KEY_HEADER] : CODEX_REBUILT_HEADERS,
+    ),
     pet: canInstallCodexPet(configPath),
   };
   // The Ultra-fast footer (ultrafast-patch.mjs); the server picks the pet's
@@ -752,15 +819,97 @@ export async function enableCodexFireworks({
     await mkdir(path.dirname(routing.ultrafast.cacheFile), { recursive: true, mode: 0o700 })
       .catch((error) => console.log(codexUltrafastCacheWarning(routing.ultrafast.cacheFile, error)));
   }
+  // Stateless `/rate` hook in ~/.codex/hooks.json, installed after config.toml
+  // only when opted in (`--experimental-rate`, `NEXUS_CODEX_RATE_HOOK=1`, or
+  // `harnesses.codex.rateHook: true`) so default Codex users do not hit Codex's
+  // hook trust prompt (best effort: never fails `on`).
+  const ambientHome = process.env.HOME?.trim()
+    || (process.platform === "win32" ? process.env.USERPROFILE?.trim() || "" : "");
+  const isDefaultCodexConfig = Boolean(ambientHome)
+    && path.resolve(configPath) === path.resolve(codexConfigPath(ambientHome));
+  let rateHookStatus = "unchanged";
+  let rateHookInstalled = false;
+  if (rateHook) {
+    try {
+      const hookResult = await installCodexRateHookWithStatus(configPath, {
+        passConfigPathArg: !isDefaultCodexConfig,
+        dataDir,
+      });
+      rateHookStatus = hookResult.status;
+      rateHookInstalled = hookResult.installed === true;
+      if (hookResult.status === "skipped") {
+        console.log(codexRateHookInstallWarning(hookResult.hooksPath, hookResult.reason));
+      }
+    } catch (error) {
+      rateHookStatus = "skipped";
+      rateHookInstalled = false;
+      console.log(codexRateHookInstallWarning(codexHooksPathFor(configPath), error));
+    }
+  } else {
+    const explicitHome = home?.trim() || "";
+    const optOutHome = explicitHome
+      || (ambientHome
+        && isPathWithin(ambientHome, configPath)
+        && (!dataDir || isPathWithin(ambientHome, dataDir))
+        ? ambientHome
+        : "");
+    let removedAny = false;
+    const warnRemove = (targetConfigPath, error) => {
+      console.log(`Warning: could not remove Codex /rate hook in ${codexHooksPathFor(targetConfigPath)} (${error?.message || error}).`);
+    };
+    try {
+      if (await removeCodexRateHookWithBestBackup(configPath, { home: optOutHome, dataDir })) {
+        removedAny = true;
+      }
+    } catch (error) {
+      warnRemove(configPath, error);
+    }
+    if (optOutHome) {
+      const defaultConfigPath = codexConfigPath(optOutHome);
+      const defaultDataDir = codexDataDir(optOutHome);
+      if (path.resolve(configPath) !== path.resolve(defaultConfigPath)) {
+        try {
+          if (await removeCodexRateHookWithBestBackup(defaultConfigPath, {
+            home: optOutHome,
+            dataDir: defaultDataDir,
+            extraDataDirs: [dataDir],
+          })) {
+            removedAny = true;
+          }
+        } catch (error) {
+          warnRemove(defaultConfigPath, error);
+        }
+      }
+      try {
+        if (await removeCustomCodexRateHooks(optOutHome, {
+          defaultConfigPath,
+          dataDir: defaultDataDir,
+          extraDataDirs: [dataDir],
+          excludeConfigPaths: [configPath],
+          onError: warnRemove,
+        })) {
+          removedAny = true;
+        }
+      } catch (error) {
+        warnRemove(defaultConfigPath, error);
+      }
+    }
+    if (removedAny) {
+      rateHookStatus = "removed";
+    }
+  }
 
   return {
     model: storedModel,
     modelsAdded: catalogWritten
       ? catalogModelsWritten
       : [storedModel],
-    apiKeyMode: "literal",
+    apiKeyMode: keyExport ? "keychain" : "literal",
     catalogWritten,
     removedProviderKeys,
+    rateHook: Boolean(rateHook),
+    rateHookStatus,
+    rateHookInstalled,
   };
 }
 
@@ -799,6 +948,9 @@ function refreshedCodexGatewayKeyRaw(raw, doc, key) {
   }
   const stored = codexStoredAuthRef(doc);
   const provider = doc.tables[CODEX_PROVIDER_TABLE];
+  if (codexUsesKeyExport(provider)) {
+    return null; // Codex fetches the current key itself
+  }
   if (codexChatgptLoginFireworksKey(provider)) {
     if (stored === key) {
       return null;
@@ -833,7 +985,7 @@ export async function removeCodexSavedProviderKeys({ configPath, headerNames }) 
   }
   const { raw, doc, repair } = readCodexConfigDocForPatch(configPath, snapshot.raw);
   const provider = doc.tables[CODEX_PROVIDER_TABLE];
-  const headers = fireconnectManagedVariant(doc) === "fireworks" && codexChatgptLoginFireworksKey(provider)
+  const headers = fireconnectManagedVariant(doc) === "fireworks" && codexChatgptLoginTable(provider)
     ? omitHeaders(provider.http_headers, headerNames)
     : null;
   if (!headers) {
@@ -847,15 +999,17 @@ export async function removeCodexSavedProviderKeys({ configPath, headerNames }) 
     literalAuth: true,
     chatgptLogin: true,
     httpHeaders: headers,
+    keyExport: codexNexusKeyExport(provider),
   });
   await writeCodexConfig(configPath, nextRaw, { mode: 0o600 });
   return true;
 }
 
 export async function disableCodexFireworks({ configPath, dataDir, catalogPath = "", wasEnabled = false }) {
-  // Pet first: a disable that stops after restoring the config would leave
-  // Codex unrouted, and `off` / `uninstall` would never come back for it.
+  // Sidecar assets first: a disable that stops after restoring the config would
+  // leave Codex unrouted, and `off` / `uninstall` would never come back for them.
   await removeCodexPet(configPath);
+  await removeCodexRateHook(configPath, { dataDir });
   const backupPath = codexBackupPath(dataDir, configPath);
   const backup = await readJsonIfExists(backupPath);
   const snapshot = await readRawIfExists(configPath);

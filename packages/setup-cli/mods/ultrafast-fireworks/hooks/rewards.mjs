@@ -8,7 +8,8 @@
  * {@link fetchBoostStatus} its `$.http.fetch`, and tests hand it a stub.
  *
  * The key is the one `nexus claude on` wrote into Claude Code's user
- * settings, and requests go only to the Fireworks gateway. For local testing,
+ * settings, or the one Nexus's apiKeyHelper there prints, and requests go
+ * only to the Fireworks gateway. For local testing,
  * `NEXUS_ULTRAFAST_MOCK_URL` points them at a loopback mock, and then a
  * placeholder key is sent, never the user's.
  */
@@ -62,6 +63,222 @@ export function fireworksKeyFromEnv(env) {
     }
   }
   return fireworksKeyOrEmpty(env.ANTHROPIC_API_KEY) || fireworksKeyOrEmpty(env.ANTHROPIC_AUTH_TOKEN);
+}
+
+/** How long a key Nexus's apiKeyHelper printed is reused: Claude Code's own refresh interval for it. */
+export const HELPER_KEY_MS = 5 * 60_000;
+/** The helper loads only Nexus's key store; give a slow, scanned disk room. */
+export const HELPER_TIMEOUT_MS = 15_000;
+
+// The first line of the node finder script `nexus claude on` writes
+// (lib/system/node-finder.mjs): `/bin/sh -c <script> <node> <args…>`.
+const NODE_FINDER_MARKER = "# nexus: run with this Node";
+// Characters a shell would act on in a bare word.
+const SHELL_OPERATORS = /[;&|<>()$`*?{}[\]!#~\r\n\\]/u;
+const isAbsolutePath = (word) => /^\//u.test(word) || /^[A-Za-z]:\\/u.test(word);
+const baseName = (word) => word.split(/[\\/]/u).pop() ?? "";
+
+/**
+ * The words of an apiKeyHelper string as Nexus quotes them (bare, '…' with
+ * the '\'' escape, "…"), or null when a quote is open or a bare word holds
+ * anything a shell would act on.
+ * @param {string} text
+ */
+function helperWords(text) {
+  const words = [];
+  let word = null;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === " " || c === "\t") {
+      if (word !== null) words.push(word);
+      word = null;
+      i += 1;
+      continue;
+    }
+    word ??= "";
+    if (c === "'" || c === "\"") {
+      const close = text.indexOf(c, i + 1);
+      if (close === -1) return null;
+      word += text.slice(i + 1, close);
+      i = close + 1;
+    } else if (c === "\\" && text[i + 1] === "'") {
+      // The \' in the '\'' escape POSIX quoting writes for a quote.
+      word += "'";
+      i += 2;
+    } else if (SHELL_OPERATORS.test(c)) {
+      return null;
+    } else {
+      word += c;
+      i += 1;
+    }
+  }
+  if (word !== null) words.push(word);
+  return words;
+}
+
+/**
+ * The argv this mod runs for the key, or null: only an apiKeyHelper of the
+ * exact shape `nexus claude on` writes (see lib/harnesses/claude/key-helper.mjs),
+ * `<node> <…/nexus-key-export.mjs> [--home <dir>] key export --stored-only`,
+ * directly or through the node finder, with every path absolute. The mod
+ * runs the recorded Node itself, with no shell and no finder: nothing is
+ * looked up on the session's PATH (a project's settings can set it), and a
+ * Node that is gone gives no key rather than a search for another. A subset
+ * of isNexusApiKeyHelper in lib/harnesses/claude/env-key.mjs; older helpers
+ * that name a `nexus` command are left alone.
+ * @param {unknown} settings Claude Code's user settings
+ * @returns {string[] | null}
+ */
+export function nexusKeyHelperArgv(settings) {
+  const helper = settings && typeof settings === "object" ? settings.apiKeyHelper : undefined;
+  if (typeof helper !== "string" || !helper) return null;
+  const words = helperWords(helper.trim());
+  if (!words?.length) return null;
+  const finder = baseName(words[0]) === "sh" && words[1] === "-c" && String(words[2] ?? "").startsWith(NODE_FINDER_MARKER);
+  if (finder && words[0] !== "/bin/sh") return null;
+  const [node, script, ...rest] = finder ? words.slice(3) : words;
+  if (!node || !isAbsolutePath(node) || (!finder && !/^node(?:\.exe)?$/iu.test(baseName(node)))) return null;
+  if (!script || !isAbsolutePath(script) || baseName(script) !== "nexus-key-export.mjs") return null;
+  const tail = rest[0] === "--home" ? rest.slice(2) : rest;
+  if (rest[0] === "--home" && !(rest[1] && isAbsolutePath(rest[1]))) return null;
+  if (tail.join(" ") !== "key export --stored-only") return null;
+  return [node, script, ...rest];
+}
+
+/** Node 22+ is what Nexus runs on (package.json engines). */
+const MIN_NODE_MAJOR = 22;
+
+/**
+ * The Node binaries the mod may run the export with, in order: the one the
+ * helper names, then, for when that version was removed, Nodes in places
+ * only the user writes: their nvm versions (22+, newest first) and fnm's
+ * default under the home the helper names, then Homebrew's and the system's.
+ * Never the session's PATH or environment, which a project's settings can
+ * set. A Windows Node keeps its fixed install path, so it is the only one.
+ * @param {string[]} argv from nexusKeyHelperArgv
+ * @param {{ nvmVersions?: string[] }} [options] names under `<home>/.nvm/versions/node`
+ * @returns {string[]}
+ */
+export function helperNodeCandidates(argv, { nvmVersions = [] } = {}) {
+  const [node] = argv;
+  if (!node) return [];
+  if (/^[A-Za-z]:\\/u.test(node)) return [node];
+  const homeAt = argv.indexOf("--home");
+  const home = homeAt > 0 ? argv[homeAt + 1] ?? "" : "";
+  const candidates = [node];
+  if (home && isAbsolutePath(home)) {
+    const versions = nvmVersions
+      .map((name) => ({ name, parts: /^v(\d+)\.(\d+)\.(\d+)$/u.exec(String(name)) }))
+      .filter(({ parts }) => parts && Number(parts[1]) >= MIN_NODE_MAJOR)
+      .sort((a, b) => [1, 2, 3].reduce((order, i) => order || Number(b.parts[i]) - Number(a.parts[i]), 0));
+    for (const { name } of versions) candidates.push(`${home}/.nvm/versions/node/${name}/bin/node`);
+    candidates.push(`${home}/.local/share/fnm/aliases/default/bin/node`);
+    candidates.push(`${home}/Library/Application Support/fnm/aliases/default/bin/node`);
+  }
+  candidates.push("/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node");
+  return [...new Set(candidates)];
+}
+
+/**
+ * The Fireworks key a helper printed, or "" for anything else.
+ * @param {unknown} stdout
+ */
+export function keyFromHelperOutput(stdout) {
+  return fireworksKeyOrEmpty(stdout);
+}
+
+/**
+ * @typedef {{ argv: string[], key: string, at: number, outcome: string }} HelperKeyCache
+ */
+
+/**
+ * Set blank for the helper's Node: the variables that would load code into
+ * it (NODE_CODE_LOADING_ENV in lib/system/node-finder.mjs; a parity test
+ * keeps the two lists equal).
+ */
+export const HELPER_BLANK_ENV = Object.freeze(Object.fromEntries([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "BASH_ENV",
+  "ENV",
+].map((name) => [name, ""])));
+
+/** Most Nodes one check tries for the helper (each can take HELPER_TIMEOUT_MS). */
+export const HELPER_MAX_NODES = 4;
+
+/**
+ * The key Nexus's export prints when run as `argv` (from nexusKeyHelperArgv)
+ * through `run` (the mod's `$.process.run`, no shell), or the one `cache`
+ * holds for that same argv from under `maxAgeMs` ago. With `nodes` (the
+ * existing helperNodeCandidates, or a function that looks them up, called
+ * only when the helper runs), each runs in turn in argv[0]'s place until
+ * one prints a key, so an old or broken Node earlier in the list doesn't
+ * hide a working one; at most HELPER_MAX_NODES. `outcome` says why there is
+ * no key ("" when there is one); it never holds the key. Never rejects.
+ * @param {{
+ *   run: (argv: string[], init: { timeoutMs: number, env: Record<string, string> }) => Promise<{ exitCode: number, stdout: string }>,
+ *   argv: string[],
+ *   nodes?: string[] | (() => Promise<string[]>),
+ *   now: number,
+ *   cache?: HelperKeyCache | null,
+ *   timeoutMs?: number,
+ *   maxAgeMs?: number,
+ * }} options
+ * @returns {Promise<{ key: string, outcome: string, cache: HelperKeyCache }>}
+ */
+export async function keyFromNexusHelper({
+  run,
+  argv,
+  nodes = [argv[0]],
+  now,
+  cache = null,
+  timeoutMs = HELPER_TIMEOUT_MS,
+  maxAgeMs = HELPER_KEY_MS,
+}) {
+  const same = cache && cache.argv.length === argv.length && cache.argv.every((word, i) => word === argv[i]);
+  if (same && now - cache.at < maxAgeMs) {
+    return { key: cache.key, outcome: cache.outcome, cache };
+  }
+  let key = "";
+  let outcome = "no Node.js found to run Nexus's key helper";
+  let list = [];
+  try {
+    list = typeof nodes === "function" ? await nodes() : nodes;
+  } catch {
+    list = [];
+  }
+  for (const node of (Array.isArray(list) ? list : []).filter(Boolean).slice(0, HELPER_MAX_NODES)) {
+    ({ key, outcome } = await runHelperOnce(run, [node, ...argv.slice(1)], timeoutMs));
+    if (key) break;
+  }
+  const next = { argv: [...argv], key, at: now, outcome };
+  return { key, outcome, cache: next };
+}
+
+/**
+ * One run of the helper: its key, or "" and why.
+ * @param {(argv: string[], init: { timeoutMs: number, env: Record<string, string> }) => Promise<{ exitCode: number, stdout: string }>} run
+ * @param {string[]} argv
+ * @param {number} timeoutMs
+ */
+async function runHelperOnce(run, argv, timeoutMs) {
+  try {
+    // Blank, so a project's settings can't load code into this Node.
+    const result = await run([...argv], { timeoutMs, env: { ...HELPER_BLANK_ENV } });
+    if (result?.exitCode !== 0) {
+      return { key: "", outcome: `Nexus's key helper exited ${result?.exitCode ?? "without a code"}` };
+    }
+    const key = keyFromHelperOutput(result.stdout);
+    return { key, outcome: key ? "" : "Nexus's key helper printed no Fireworks key" };
+  } catch {
+    return { key: "", outcome: "Nexus's key helper didn't finish" };
+  }
 }
 
 /**

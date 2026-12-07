@@ -7,7 +7,9 @@ import {
 } from "../firerouter/core.mjs";
 import { HARNESS } from "../harness/id.mjs";
 import { getHarness } from "../harness/registry.mjs";
-import { userSettingsPath } from "../harnesses/claude/core.mjs";
+import { resolveDataDir, userSettingsPath } from "../harnesses/claude/core.mjs";
+import { claudeSettingsUseNexusKeyHelper } from "../harnesses/claude/key-helper.mjs";
+import { CLAUDE_KEY_HELPER_FALLBACK_NOTE } from "../harnesses/claude/upgrade-reon.mjs";
 import { opencodeConfigPath } from "../harnesses/opencode/core.mjs";
 import { FIREWORKS_PROVIDER_ID, LEGACY_FIREWORKS_PROVIDER_IDS } from "../harnesses/opencode/nexus-plugin/ultrafast.mjs";
 import { isVscodeRunning } from "../harnesses/vscode/core.mjs";
@@ -130,10 +132,19 @@ export async function reapplySavedProviderKeysOnUpgrade(home, { run = runHarness
         notes.push("Quit VS Code, then run nexus vscode so it sends the keys you saved for Nexus Auto.");
         continue;
       }
+      // The re-`on` decides again where Claude Code's Fireworks key goes; a
+      // helper that can't be confirmed now puts it back in settings.json.
+      const claudePaths = id === HARNESS.CLAUDE
+        ? { settingsPath: userSettingsPath(home), dataDir: resolveDataDir({ home }), home }
+        : null;
+      const helperBefore = claudePaths ? await claudeSettingsUseNexusKeyHelper(claudePaths).catch(() => false) : false;
       try {
         const { route, ctx } = parseCli(["--home", home, id, "on", ...(id === HARNESS.VSCODE ? ["--force"] : [])]);
         await quietly(() => run(route, { ...ctx, quiet: true }));
         (legacyRouter ? movedOffRouter : updated).push(harness.label);
+        if (helperBefore && !await claudeSettingsUseNexusKeyHelper(claudePaths).catch(() => false)) {
+          notes.push(CLAUDE_KEY_HELPER_FALLBACK_NOTE);
+        }
       } catch {
         notes.push(`Couldn't add your saved Nexus Auto keys to ${harness.label}. Run nexus ${id}.`);
       }

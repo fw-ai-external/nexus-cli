@@ -1,15 +1,18 @@
-import { mkdtemp, readFile, writeFile, mkdir, access, lstat, rm, symlink } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, mkdir, access, chmod, lstat, rm, stat, symlink } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { opencodeBackupPath, opencodeConfigPath, opencodeDataDir } from "../../lib/harnesses/opencode/core.mjs";
 import { piAuthPath, piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
-import { codexBackupPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF } from "../../lib/harnesses/codex/core.mjs";
+import { codexBackupPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF, enableCodexFireworks } from "../../lib/harnesses/codex/core.mjs";
+import { codexHooksBackupPath, codexHooksPathFor, hasNexusCodexRateHook } from "../../lib/harnesses/codex/rate-hook.mjs";
+import { resetSecretStoreForTests } from "../../lib/keys/secret-store.mjs";
 import { patchCodexCatalogRefRaw } from "../../lib/harnesses/codex/toml-patch.mjs";
-import { globalConfigPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { globalConfigPath, recordHarnessCustomPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { writeJson } from "../../lib/io/json.mjs";
 import { importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
 import { fileURLToPath } from "node:url";
@@ -36,6 +39,27 @@ async function pathExists(filePath) {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function withIsolatedUninstallEnv(home, fn) {
+  const prevSecretStore = process.env.NEXUS_SECRET_STORE;
+  const prevTest = process.env.NEXUS_TEST;
+  const prevKeyStorage = process.env.NEXUS_KEY_STORAGE;
+  process.env.NEXUS_TEST = "1";
+  process.env.NEXUS_SECRET_STORE = "memory";
+  delete process.env.NEXUS_KEY_STORAGE;
+  resetSecretStoreForTests();
+  try {
+    return await withIsolatedProfileEnv(home, fn);
+  } finally {
+    if (prevSecretStore === undefined) delete process.env.NEXUS_SECRET_STORE;
+    else process.env.NEXUS_SECRET_STORE = prevSecretStore;
+    if (prevTest === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = prevTest;
+    if (prevKeyStorage === undefined) delete process.env.NEXUS_KEY_STORAGE;
+    else process.env.NEXUS_KEY_STORAGE = prevKeyStorage;
+    resetSecretStoreForTests();
   }
 }
 
@@ -81,7 +105,7 @@ describe("uninstall", () => {
         }
         await writeFile(path.join(home, ".nexus", "update-check.json"), "{}");
 
-        await withIsolatedProfileEnv(home, () => runUninstallCommand(
+        await withIsolatedUninstallEnv(home, () => runUninstallCommand(
           { home, platform, vscodePath, force: true }, { checkProcesses: async () => {} },
         ));
         for (const profilePath of profilePaths) {
@@ -121,7 +145,7 @@ describe("uninstall", () => {
         await ensureItemTable(dbPath);
         await writeItemTableValue(dbPath, secretKey, "test-value");
 
-        await withIsolatedProfileEnv(home, async () => {
+        await withIsolatedUninstallEnv(home, async () => {
           for (const platform of ["linux", "darwin"]) {
             const ids = await registry.listHarnessIdsToRestore({ platform }, home);
             assert.ok(!ids.includes(HARNESS.VSCODE), platform);
@@ -426,7 +450,7 @@ describe("uninstall (interactive path)", () => {
     });
   }
 
-  const withHome = withIsolatedProfileEnv;
+  const withHome = withIsolatedUninstallEnv;
 
   /**
    * Present a harness as routed (or not) and optionally stub its `off`.
@@ -1058,6 +1082,225 @@ describe("uninstall after an interrupted on", () => {
     assert.equal(await readFile(modelsPath, "utf8"), models);
     assert.equal(await readFile(authPath, "utf8"), auth);
     assert.equal(await readFile(settingsPath, "utf8"), settings);
+  });
+
+  it("removes Codex /rate hooks installed beside custom --config-path locations during uninstall", async () => {
+    await withTempHome("uninstall-codex-custom-hooks-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const customConfigPath = path.join(home, "custom-codex", "config.toml");
+        const customHooksPath = codexHooksPathFor(customConfigPath);
+        const dataDir = codexDataDir(home);
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await writeFile(customConfigPath, 'model = "gpt-5"\n');
+        await writeFile(customHooksPath, "{}\n");
+
+        await enableCodexFireworks({
+          configPath: customConfigPath,
+          dataDir,
+          apiKey: "fw_test_codex_key_12345",
+          modelId: "auto",
+          rateHook: true,
+        });
+        await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customConfigPath }, true);
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customHooksPath, "utf8"))), true);
+
+        await runUninstallCommand(
+          { home, force: true },
+          { checkProcesses: async () => {} },
+        );
+
+        assert.equal(await readFile(customHooksPath, "utf8"), "{}\n", "custom Codex hooks.json restored on uninstall");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  });
+
+  it("restores original contents and mode for custom Codex --config-path + --data-dir on uninstall even with a managed marker in default dataDir", async () => {
+    await withTempHome("uninstall-codex-custom-datadir-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const customConfigPath = path.join(home, "work-codex", "config.toml");
+        const customDataDir = path.join(home, ".nexus", "work-backups");
+        const customHooksPath = codexHooksPathFor(customConfigPath);
+        const originalHooks = '{ "hooks": {} }\n';
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await writeFile(customConfigPath, 'model = "gpt-5"\n');
+        await writeFile(customHooksPath, originalHooks, { mode: 0o644 });
+        if (process.platform !== "win32") {
+          await chmod(customHooksPath, 0o644);
+        }
+
+        await enableCodexFireworks({
+          configPath: customConfigPath,
+          dataDir: customDataDir,
+          apiKey: "fw_test_codex_key_12345",
+          modelId: "auto",
+          rateHook: true,
+        });
+        await recordHarnessCustomPath(
+          home,
+          HARNESS.CODEX,
+          { configPath: customConfigPath, dataDir: customDataDir },
+          true,
+        );
+        // Seed a competing managed-only marker in the default data dir; uninstall must prefer the real snapshot.
+        const defaultBackupPath = codexHooksBackupPath(codexDataDir(home), customConfigPath);
+        await mkdir(path.dirname(defaultBackupPath), { recursive: true });
+        await writeFile(defaultBackupPath, JSON.stringify({
+          configPath: path.resolve(customConfigPath),
+          hooksPath: customHooksPath,
+          snapshot: null,
+          managed: true,
+        }));
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customHooksPath, "utf8"))), true);
+
+        await runUninstallCommand(
+          { home, force: true },
+          { checkProcesses: async () => {} },
+        );
+
+        assert.equal(await pathExists(customHooksPath), true, "preexisting hooks.json must not be deleted");
+        assert.equal(await readFile(customHooksPath, "utf8"), originalHooks, "original bytes restored");
+        if (process.platform !== "win32") {
+          assert.equal((await stat(customHooksPath)).mode & 0o777, 0o644, "original mode restored");
+        }
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  });
+
+  it("leaves custom Codex /rate hooks intact when interactive uninstall is canceled at the Codex stop guard", async () => {
+    await withTempHome("uninstall-codex-canceled-stop-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const defaultConfigPath = codexConfigPath(home);
+        const customConfigPath = path.join(home, "work-codex", "config.toml");
+        const dataDir = codexDataDir(home);
+        const defaultHooksPath = codexHooksPathFor(defaultConfigPath);
+        const customHooksPath = codexHooksPathFor(customConfigPath);
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await writeFile(defaultConfigPath, 'model = "gpt-5"\n');
+        await writeFile(customConfigPath, 'model = "gpt-5"\n');
+
+        await enableCodexFireworks({
+          configPath: defaultConfigPath,
+          dataDir,
+          apiKey: "fw_test_codex_key_12345",
+          modelId: "auto",
+          rateHook: true,
+        });
+        await enableCodexFireworks({
+          configPath: customConfigPath,
+          dataDir,
+          apiKey: "fw_test_codex_key_12345",
+          modelId: "auto",
+          rateHook: true,
+        });
+        await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customConfigPath }, true);
+        const defaultHooks = JSON.parse(await readFile(defaultHooksPath, "utf8"));
+        const customHooks = JSON.parse(await readFile(customHooksPath, "utf8"));
+        assert.equal(hasNexusCodexRateHook(defaultHooks), true);
+        assert.equal(hasNexusCodexRateHook(customHooks), true);
+        assert.equal(defaultHooks.hooks.UserPromptSubmit[0].hooks[0].command.includes("--config-path"), false);
+        assert.equal(customHooks.hooks.UserPromptSubmit[0].hooks[0].command.includes("--config-path"), true);
+
+        // 1. Real Codex adapter prepareOff guard (Codex running, non-forced) must abort before touching custom hooks.
+        const prevCodexPs = process.env.NEXUS_TEST_CODEX_PS;
+        process.env.NEXUS_TEST_CODEX_PS = "301 /usr/local/bin/codex";
+        try {
+          await assert.rejects(
+            () => registry.getHarness(HARNESS.CODEX).off({
+              home,
+              force: false,
+              quiet: true,
+              removeCustomCodexRateHooks: true,
+            }),
+            /Codex is running/,
+          );
+        } finally {
+          if (prevCodexPs === undefined) delete process.env.NEXUS_TEST_CODEX_PS;
+          else process.env.NEXUS_TEST_CODEX_PS = prevCodexPs;
+        }
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(defaultHooksPath, "utf8"))), true);
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customHooksPath, "utf8"))), true);
+
+        // 2. Interactive runUninstallCommand with the real Codex prepareOff stop guard declining
+        //    must also leave default/custom /rate hooks and ~/.nexus intact.
+        const origStdinDesc = Object.getOwnPropertyDescriptor(process, "stdin");
+        const origDateNow = Date.now;
+        const origExitCode = process.exitCode;
+        const origLog = console.log;
+        const prevInteractiveCodexPs = process.env.NEXUS_TEST_CODEX_PS;
+        const fakeStdin = new PassThrough();
+        fakeStdin.isTTY = true;
+        fakeStdin.end("n\n");
+        let fakeNow = origDateNow();
+        const logs = [];
+        let exitCode;
+        process.exitCode = undefined;
+        process.env.NEXUS_TEST_CODEX_PS = "301 /usr/local/bin/codex";
+        Object.defineProperty(process, "stdin", { value: fakeStdin, configurable: true });
+        console.log = (...args) => logs.push(args.join(" "));
+        Date.now = () => {
+          const current = fakeNow;
+          fakeNow += 100_000;
+          return current;
+        };
+        try {
+          await runUninstallCommand(
+            { home, force: false },
+            { checkProcesses: async () => {} },
+          );
+          exitCode = process.exitCode;
+        } finally {
+          Date.now = origDateNow;
+          console.log = origLog;
+          Object.defineProperty(process, "stdin", origStdinDesc);
+          if (prevInteractiveCodexPs === undefined) delete process.env.NEXUS_TEST_CODEX_PS;
+          else process.env.NEXUS_TEST_CODEX_PS = prevInteractiveCodexPs;
+          process.exitCode = origExitCode;
+        }
+        assert.equal(exitCode, 1);
+        assert.match(logs.join("\n"), /Codex is running/);
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(defaultHooksPath, "utf8"))), true);
+        assert.equal(hasNexusCodexRateHook(JSON.parse(await readFile(customHooksPath, "utf8"))), true);
+        assert.equal(await pathExists(path.join(home, ".nexus")), true);
+      });
+    });
+  });
+
+  it("removes a stranded default Codex /rate hook during uninstall after the user switched default config away from Fireworks", async () => {
+    await withTempHome("uninstall-codex-default-unrouted-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const defaultConfigPath = codexConfigPath(home);
+        const dataDir = codexDataDir(home);
+        const defaultHooksPath = codexHooksPathFor(defaultConfigPath);
+        await mkdir(path.dirname(defaultConfigPath), { recursive: true });
+        await writeFile(defaultConfigPath, 'model = "gpt-5"\n');
+        await writeFile(defaultHooksPath, "{}\n");
+
+        await enableCodexFireworks({
+          configPath: defaultConfigPath,
+          dataDir,
+          apiKey: "fw_test_codex_key_12345",
+          modelId: "auto",
+          rateHook: true,
+        });
+        const defaultHooks = JSON.parse(await readFile(defaultHooksPath, "utf8"));
+        assert.equal(hasNexusCodexRateHook(defaultHooks), true);
+        assert.equal(defaultHooks.hooks.UserPromptSubmit[0].hooks[0].command.includes("--config-path"), false);
+
+        // User manually switches default Codex config away from Fireworks without running `codex off`.
+        await writeFile(defaultConfigPath, 'model_provider = "openai"\nmodel = "gpt-5"\n');
+
+        await runUninstallCommand(
+          { home, force: true },
+          { checkProcesses: async () => {} },
+        );
+
+        assert.equal(await readFile(defaultHooksPath, "utf8"), "{}\n", "stranded default Codex hooks.json restored on uninstall");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
   });
 });
 

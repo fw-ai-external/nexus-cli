@@ -274,6 +274,22 @@ describe("parseCli", () => {
     );
   });
 
+  it("rejects Codex rating hook flags on claude demo and top-level demo", () => {
+    for (const [argv, flag] of [
+      [["claude", "demo", "--experimental-rate"], "--experimental-rate"],
+      [["claude", "demo", "--no-experimental-rate"], "--no-experimental-rate"],
+      [["--experimental-rate", "claude", "demo"], "--experimental-rate"],
+      [["claude", "--no-experimental-rate", "demo"], "--no-experimental-rate"],
+      [["demo", "--experimental-rate"], "--experimental-rate"],
+      [["claude", "demo", "clean", "--experimental-rate"], "--experimental-rate"],
+    ]) {
+      assert.throws(
+        () => parseCli(argv),
+        new RegExp(`${flag} applies only to \`nexus codex on\`\\. Run: nexus help`),
+      );
+    }
+  });
+
   it("rejects retired flags and points at the current spelling", () => {
     const renamed = [
       ["--main", "--model"],

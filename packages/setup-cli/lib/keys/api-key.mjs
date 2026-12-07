@@ -195,7 +195,7 @@ const HARNESS_KEY_SOURCE = {
     readsFrom: "the stored key, via the Nexus loopback shim",
   },
   codex: {
-    readsFrom: "experimental_bearer_token in config.toml",
+    readsFrom: "x-fireworks-api-key header in config.toml, or fetched by `nexus key export`",
   },
   opencode: {
     readsFrom: "literal apiKey in opencode.json",
@@ -567,26 +567,9 @@ export async function tryReadKeychainSecret(home, { fresh = false } = {}) {
   return isFirePassKey(secret) ? "" : secret;
 }
 
-/**
- * For `nexus key export` and Claude apiKeyHelper.
- * @param {string} [home]
- * @param {{ storedOnly?: boolean }} [opts]
- */
-export async function exportFireworksApiKey(home = process.env.HOME ?? "", { storedOnly = false } = {}) {
-  const fromKeychain = await tryReadKeychainSecret(home);
-  if (fromKeychain) {
-    return fromKeychain;
-  }
-
-  if (home) {
-    const config = await readGlobalConfig(home);
-    if (isLegacyLiteralConfigRef(config.apiKey) && isFireworksShapedKey(config.apiKey)) {
-      return config.apiKey.trim();
-    }
-  }
-
-  throw keyStoreUnreadableError() ?? new Error("No Fireworks API key found. Run `nexus login` to sign in.");
-}
+// Lives in a lean module so a harness fetching the key per session doesn't
+// load the whole CLI; re-exported for existing callers.
+export { exportFireworksApiKey } from "./export-key.mjs";
 
 /**
  * The stored key is unreachable because the encrypted key store can't be

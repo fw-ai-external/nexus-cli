@@ -43,6 +43,7 @@ import { HARNESSES } from "./id.mjs";
  * @property {string} [vscodePath]      // vscode: explicit chatLanguageModels.json path
  * @property {NodeJS.Platform} [platform] // VS Code restore scope; defaults to process.platform
  * @property {boolean} [restoreAllVscodeProfiles] // Windows uninstall: include standard profiles even with vscodePath
+ * @property {boolean} [experimentalRate] // codex on: opt in (--experimental-rate) or out (--no-experimental-rate) of the rating hook
  */
 
 /**
@@ -65,6 +66,10 @@ import { HARNESSES } from "./id.mjs";
  *   copy, LIVE_KEY when it fetches the key from Nexus per request, or null when
  *   off, an env reference, or unreadable without a keychain prompt. Never prompts. Feeds `nexus status`'s
  *   `perHarness[].keyCurrent` (see harnessKeyCurrent).
+ * @property {(ctx: HarnessContext) => Promise<string>} [keyFetchProblem]
+ *   For a harness that fetches the key from Nexus itself: why it can't right
+ *   now (a status note), or "". File checks only; never prompts or rejects.
+ *   Shown by `nexus status` (`perHarness[].keyFetchProblem`).
  * @property {(ctx: HarnessContext) => Promise<Array<{ slot: string, model: string }>>} [configuredModels]
  *   The Fireworks models the harness's own config selects while it is routed
  *   through Fireworks (`main`, Claude's tier slots, or `picker` for a

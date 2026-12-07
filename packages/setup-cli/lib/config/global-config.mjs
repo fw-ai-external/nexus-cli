@@ -41,6 +41,7 @@ export function isEnabledFireworksHarness(harnesses, harnessId) {
  *   profiles?: Record<string, unknown>,
  *   residency?: "US",
  *   customPaths?: Record<string, string>[],
+ *   rateHook?: boolean,
  * }} HarnessConfigEntry */
 /** `customPaths`: the file-path overrides (`{ configPath }` for
  * `--config-path`, ...) of each non-default config `on` wrote and `off`
@@ -182,7 +183,7 @@ export async function recordHarnessCustomPath(home, harnessId, overrides, connec
  * @returns {HarnessConfigEntry}
  */
 function normalizeHarnessEntry(entry) {
-  if (entry && typeof entry === "object" && "enabled" in entry) {
+  if (entry && typeof entry === "object" && !Array.isArray(entry) && ("enabled" in entry || entry.rateHook === true)) {
     const provider = entry.provider === "azure" || entry.provider === "fireworks"
       ? entry.provider
       : undefined;
@@ -194,12 +195,14 @@ function normalizeHarnessEntry(entry) {
     // absent means the global endpoint.
     const residency = supportedResidency(entry.residency) || undefined;
     const customPaths = normalizeCustomPaths(entry.customPaths);
+    const rateHook = entry.rateHook === true;
     return {
       enabled: entry.enabled === true,
       ...(provider ? { provider } : {}),
       ...(profiles ? { profiles } : {}),
       ...(residency ? { residency } : {}),
       ...(customPaths ? { customPaths } : {}),
+      ...(rateHook ? { rateHook } : {}),
     };
   }
   return { enabled: false };
@@ -405,12 +408,13 @@ export async function writeGlobalConfig(home, config) {
  * @param {boolean} enabled
  * @param {"fireworks"|"azure"|""} [provider]
  */
-export async function setHarnessEnabled(home, harnessId, enabled, provider = "", { residency } = {}) {
+export async function setHarnessEnabled(home, harnessId, enabled, provider = "", { residency, rateHook } = {}) {
   const patch = {
     enabled,
     ...(provider === "fireworks" || provider === "azure" ? { provider } : {}),
     // Only `on` passes it; "" clears a residency the harness was written for.
     ...(residency !== undefined ? { residency } : {}),
+    ...(typeof rateHook === "boolean" ? { rateHook } : {}),
   };
   await setHarnessState(home, harnessId, patch);
 }

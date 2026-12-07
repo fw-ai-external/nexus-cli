@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -186,6 +186,101 @@ it("keeps getSecret's return shape and reports its access error through Firework
     assert.match(result.stdout, /macOS Keychain access was denied or timed out/u);
     assert.match(result.stderr, /macOS Keychain access was denied or timed out/u);
     assert.doesNotMatch(result.stderr, /No Fireworks/u);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("preserves MacKeychainAccessError through getSecret and exportFireworksApiKey when fallback plaintext read errors", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "nexus-mac-denied-pt-err-"));
+  const loader = new URL("./fixtures/fake-cross-keychain.mjs", import.meta.url).href;
+  const store = new URL("../../lib/keys/secret-store.mjs", import.meta.url).href;
+  const exportKey = new URL("../../lib/keys/export-key.mjs", import.meta.url).href;
+  try {
+    const nexusDir = path.join(home, ".nexus");
+    await mkdir(nexusDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(nexusDir, "config.json"),
+      `${JSON.stringify({ apiKey: "fw_stale_legacy_should_not_export_0000" }, null, 2)}\n`,
+    );
+    // Make plaintext fallback read throw (directory at .api-key path fails open/isFile check on every platform).
+    await mkdir(path.join(nexusDir, ".api-key"), { recursive: true });
+    if (process.platform !== "win32") {
+      await chmod(nexusDir, 0o700);
+    }
+    const result = spawnSync(process.execPath, ["--import", `data:text/javascript,import{register}from'node:module';register(${JSON.stringify(loader)});`, "--input-type=module", "-e", `
+      const { getSecret, getLastSecretReadError } = await import(${JSON.stringify(store)});
+      const { exportFireworksApiKey } = await import(${JSON.stringify(exportKey)});
+      const secret = await getSecret(process.env.HOME);
+      const err = getLastSecretReadError();
+      let exportErr = "";
+      try {
+        await exportFireworksApiKey(process.env.HOME, { storedOnly: true, fresh: true });
+      } catch (e) {
+        exportErr = e?.message || String(e);
+      }
+      console.log(JSON.stringify({ secret, lastErr: err?.message ?? "", exportErr }));
+    `], { encoding: "utf8", env: {
+      ...process.env, HOME: home, NEXUS_TEST: "0", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
+      FAKE_KEYCHAIN: "denied", FAKE_KEYCHAIN_BACKEND: "native-macos",
+    } });
+    assert.equal(result.status, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.secret, null);
+    assert.match(parsed.lastErr, /macOS Keychain access was denied or timed out/u);
+    assert.match(parsed.exportErr, /macOS Keychain access was denied or timed out/u);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("fails closed on Keychain denial even when a valid stale plaintext .api-key exists", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "nexus-mac-denied-stale-pt-"));
+  const loader = new URL("./fixtures/fake-cross-keychain.mjs", import.meta.url).href;
+  const store = new URL("../../lib/keys/secret-store.mjs", import.meta.url).href;
+  const exportKey = new URL("../../lib/keys/export-key.mjs", import.meta.url).href;
+  const hookAuth = new URL("../../lib/ratings/hook-auth.mjs", import.meta.url).href;
+  try {
+    const nexusDir = path.join(home, ".nexus");
+    await mkdir(nexusDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      await chmod(nexusDir, 0o700);
+    }
+    const plaintextFile = path.join(nexusDir, ".api-key");
+    await writeFile(plaintextFile, "fw_stale_plaintext_key_9999\n", { mode: 0o600 });
+    if (process.platform !== "win32") {
+      await chmod(plaintextFile, 0o600);
+    }
+    const result = spawnSync(process.execPath, ["--import", `data:text/javascript,import{register}from'node:module';register(${JSON.stringify(loader)});`, "--input-type=module", "-e", `
+      const { getSecret, getSecretReadOnly, hasSecret, getLastSecretReadError } = await import(${JSON.stringify(store)});
+      const { exportFireworksApiKey } = await import(${JSON.stringify(exportKey)});
+      const { readStoredRateKeyStatusReadOnly } = await import(${JSON.stringify(hookAuth)});
+      const secret = await getSecret(process.env.HOME);
+      const errAfterGet = getLastSecretReadError()?.message ?? "";
+      const roSecret = await getSecretReadOnly(process.env.HOME, { fresh: true });
+      const errAfterRo = getLastSecretReadError()?.message ?? "";
+      const present = await hasSecret(process.env.HOME);
+      const rateStatus = await readStoredRateKeyStatusReadOnly({ home: process.env.HOME, allowMissingConfigRef: true });
+      let exportErr = "";
+      try {
+        await exportFireworksApiKey(process.env.HOME, { storedOnly: true, fresh: true });
+      } catch (e) {
+        exportErr = e?.message || String(e);
+      }
+      console.log(JSON.stringify({ secret, errAfterGet, roSecret, errAfterRo, present, rateStatus, exportErr }));
+    `], { encoding: "utf8", env: {
+      ...process.env, HOME: home, NEXUS_TEST: "0", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
+      FAKE_KEYCHAIN: "denied", FAKE_KEYCHAIN_BACKEND: "native-macos",
+    } });
+    assert.equal(result.status, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.secret, null);
+    assert.match(parsed.errAfterGet, /macOS Keychain access was denied or timed out/u);
+    assert.equal(parsed.roSecret, null);
+    assert.match(parsed.errAfterRo, /macOS Keychain access was denied or timed out/u);
+    assert.equal(parsed.present, false);
+    assert.deepEqual(parsed.rateStatus, { ok: false, reason: "unread", apiKey: "" });
+    assert.match(parsed.exportErr, /macOS Keychain access was denied or timed out/u);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

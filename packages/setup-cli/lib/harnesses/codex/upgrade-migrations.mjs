@@ -1,15 +1,31 @@
+import path from "node:path";
+import process from "node:process";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { readSmallRegularTextNoFollow } from "../../ratings/hook-auth.mjs";
 import { readRawIfExists } from "../opencode/core.mjs";
 import { withCodexConstantFields } from "./catalog.mjs";
 import {
   codexCatalogPath,
   codexConfigPath,
+  codexDataDir,
   fireconnectManagedVariant,
   snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
+import {
+  CODEX_CONFIG_MAX_BYTES,
+  codexHooksPathFor,
+  hasManagedCodexRateHookEvidence,
+  hasNexusCodexRateHook,
+  inspectCodexHooksFile,
+  installCodexRateHookWithStatus,
+  isWindowsUncPath,
+  removeCodexRateHookWithBestBackup,
+  removeCustomCodexRateHooks,
+  resolveCodexRateHookOptIn,
+} from "./rate-hook.mjs";
 import { parseToml } from "./toml.mjs";
 import { repairDuplicateCodexHttpHeadersRaw, stripStaleCodexWebSearchDisabledRaw } from "./toml-patch.mjs";
 
@@ -105,4 +121,225 @@ export async function repairCodexDuplicateHttpHeadersOnUpgrade(home) {
   parseToml(repaired);
   await writeFileAtomic(configPath, repaired, { mode: 0o600 });
   return true;
+}
+
+function codexCandidateDataDirs(home, entry) {
+  const defaultConfigPath = path.resolve(codexConfigPath(home));
+  const defaultDataDir = path.resolve(codexDataDir(home));
+  const candidateDataDirs = new Map([[defaultConfigPath, defaultDataDir]]);
+  for (const overrides of entry?.customPaths ?? []) {
+    if (
+      typeof overrides?.configPath !== "string"
+      || !overrides.configPath.trim()
+      || isWindowsUncPath(overrides.configPath)
+    ) {
+      continue;
+    }
+    const resolvedConfig = path.resolve(overrides.configPath);
+    if (isWindowsUncPath(resolvedConfig)) {
+      continue;
+    }
+    const hasSafeDataDir = typeof overrides?.dataDir === "string"
+      && overrides.dataDir.trim()
+      && !isWindowsUncPath(overrides.dataDir);
+    const recordedDataDir = hasSafeDataDir
+      ? path.resolve(overrides.dataDir)
+      : defaultDataDir;
+    const effectiveDataDir = isWindowsUncPath(recordedDataDir) ? defaultDataDir : recordedDataDir;
+    if (!candidateDataDirs.has(resolvedConfig) || effectiveDataDir !== defaultDataDir) {
+      candidateDataDirs.set(resolvedConfig, effectiveDataDir);
+    }
+  }
+  return { defaultConfigPath, defaultDataDir, candidateDataDirs };
+}
+
+function ambientHomeDir(env = process.env) {
+  return env?.HOME?.trim()
+    || (process.platform === "win32" ? env?.USERPROFILE?.trim() || "" : "");
+}
+
+async function isFireworksRoutedCodexConfig(configPath) {
+  if (!configPath) {
+    return { routed: false };
+  }
+  if (isWindowsUncPath(configPath)) {
+    return { routed: false, reason: "config-unsafe" };
+  }
+  const file = await readSmallRegularTextNoFollow(configPath, CODEX_CONFIG_MAX_BYTES);
+  if (file.status === "missing") {
+    return { routed: false };
+  }
+  if (file.status === "unreadable") {
+    return { routed: false, reason: "config-unreadable" };
+  }
+  if (file.status !== "ok") {
+    return { routed: false, reason: file.reason === "too-large" ? "config-too-large" : "config-unsafe" };
+  }
+  if (!file.content.trim()) {
+    return { routed: false };
+  }
+  try {
+    return { routed: fireconnectManagedVariant(parseToml(file.content)) === "fireworks" };
+  } catch {
+    const repaired = repairDuplicateCodexHttpHeadersRaw(file.content);
+    if (repaired === file.content) {
+      return { routed: false, reason: "config-invalid-toml" };
+    }
+    try {
+      return { routed: fireconnectManagedVariant(parseToml(repaired)) === "fireworks" };
+    } catch {
+      return { routed: false, reason: "config-invalid-toml" };
+    }
+  }
+}
+
+/**
+ * Re-point a managed Codex `/rate` hook whose helper path is stale after an
+ * install move or upgrade. Unmanaged user hooks are left untouched.
+ * @param {string} home
+ * @returns {Promise<boolean>} true when at least one hooks.json was updated
+ */
+export async function migrateCodexRateHookPathOnUpgrade(home) {
+  if (!home) {
+    return false;
+  }
+  const entry = (await readGlobalConfig(home).catch(() => null))?.harnesses?.[HARNESS.CODEX];
+  const { defaultDataDir, candidateDataDirs } = codexCandidateDataDirs(home, entry);
+  const ambientHome = ambientHomeDir(process.env);
+  const ambientDefaultConfigPath = ambientHome ? path.resolve(codexConfigPath(ambientHome)) : "";
+  let changed = false;
+  let failed = false;
+  for (const [configPath, targetDataDir] of candidateDataDirs) {
+    try {
+      const inspected = await inspectCodexHooksFile(configPath);
+      if (inspected.status === "unreadable" || inspected.status === "too-large") {
+        if (await hasManagedCodexRateHookEvidence(configPath, {
+          dataDir: targetDataDir,
+          fallbackDataDir: defaultDataDir,
+          inspected,
+        })) {
+          failed = true;
+        }
+        continue;
+      }
+      if (inspected.status !== "ok" || !hasNexusCodexRateHook(inspected.doc)) {
+        continue;
+      }
+      const res = await installCodexRateHookWithStatus(configPath, {
+        passConfigPathArg: !ambientDefaultConfigPath || configPath !== ambientDefaultConfigPath,
+        dataDir: targetDataDir,
+      });
+      if (res.status === "installed") {
+        changed = true;
+      } else if (
+        res.status === "skipped"
+        && (res.reason === "unreadable" || res.reason === "too-large" || res.reason === "corrupt" || res.reason === "unsafe")
+      ) {
+        failed = true;
+      }
+    } catch {
+      failed = true;
+    }
+  }
+  if (failed) {
+    throw new Error("Could not update every Codex /rate hook path");
+  }
+  return changed;
+}
+
+/**
+ * Reconcile the experimental Codex `/rate` hook against the persisted opt-in:
+ * remove any Nexus-managed hook left by a prior release when not opted in,
+ * or install it on enabled Fireworks-routed configs when opted in.
+ * @param {string} home
+ * @param {{ env?: NodeJS.ProcessEnv }} [options]
+ * @returns {Promise<{
+ *   action: "removed" | "installed" | "skipped",
+ *   hooksPath?: string,
+ *   reason?: string,
+ *   skipped?: Array<{ hooksPath: string, reason: string }>,
+ * } | null>}
+ */
+export async function migrateCodexRateHookOptInOnUpgrade(home, { env = process.env } = {}) {
+  if (!home) {
+    return null;
+  }
+  const config = await readGlobalConfig(home).catch(() => null);
+  const optedIn = resolveCodexRateHookOptIn({ env, config });
+  const defaultConfigPath = codexConfigPath(home);
+  const dataDir = codexDataDir(home);
+  if (!optedIn) {
+    let removedDefault = false;
+    let removedCustom = false;
+    let hasError = false;
+    let firstError;
+    try {
+      removedDefault = await removeCodexRateHookWithBestBackup(defaultConfigPath, {
+        home,
+        dataDir,
+        globalConfig: config,
+      });
+    } catch (error) {
+      hasError = true;
+      firstError = error;
+    }
+    try {
+      removedCustom = await removeCustomCodexRateHooks(home, {
+        defaultConfigPath,
+        dataDir,
+      });
+    } catch (error) {
+      if (!hasError) {
+        hasError = true;
+        firstError = error;
+      }
+    }
+    if (hasError) {
+      throw firstError;
+    }
+    return removedDefault || removedCustom ? { action: "removed" } : null;
+  }
+  if (!config || !isEnabledFireworksHarness(config.harnesses, HARNESS.CODEX)) {
+    return null;
+  }
+  const {
+    candidateDataDirs,
+  } = codexCandidateDataDirs(home, config.harnesses?.[HARNESS.CODEX]);
+  const ambientHome = ambientHomeDir(env);
+  const ambientDefaultConfigPath = ambientHome ? path.resolve(codexConfigPath(ambientHome)) : "";
+  let installedAny = false;
+  const skipped = [];
+  for (const [targetConfigPath, targetDataDir] of candidateDataDirs) {
+    const routing = await isFireworksRoutedCodexConfig(targetConfigPath);
+    if (!routing.routed) {
+      if (routing.reason) {
+        skipped.push({ hooksPath: codexHooksPathFor(targetConfigPath), reason: routing.reason });
+      }
+      continue;
+    }
+    const inspected = await inspectCodexHooksFile(targetConfigPath);
+    if (inspected.status !== "missing-dir" && inspected.status !== "missing-file" && inspected.status !== "ok") {
+      skipped.push({ hooksPath: inspected.target, reason: inspected.status });
+      continue;
+    }
+    if (hasNexusCodexRateHook(inspected.doc)) {
+      continue;
+    }
+    const res = await installCodexRateHookWithStatus(targetConfigPath, {
+      passConfigPathArg: !ambientDefaultConfigPath || targetConfigPath !== ambientDefaultConfigPath,
+      dataDir: targetDataDir,
+    });
+    if (res.status === "installed") {
+      installedAny = true;
+    } else if (res.status === "skipped") {
+      skipped.push({ hooksPath: res.hooksPath, reason: res.reason });
+    }
+  }
+  if (installedAny) {
+    return skipped.length > 0 ? { action: "installed", skipped } : { action: "installed" };
+  }
+  if (skipped.length > 0) {
+    return { action: "skipped", hooksPath: skipped[0].hooksPath, reason: skipped[0].reason, skipped };
+  }
+  return null;
 }

@@ -8,6 +8,7 @@ import { resolveFireworksApiKeyValue } from "../keys/api-key.mjs";
 import { loadServerlessCatalog } from "../fireworks/models.mjs";
 import { codexConfigPath } from "../harnesses/codex/core.mjs";
 import { refreshCodexStockModels } from "../harnesses/codex/stock-models.mjs";
+import { reapplyClaudeKeyHelperOnUpgrade } from "../harnesses/claude/upgrade-reon.mjs";
 import { reapplyCodexOnUpgrade } from "../harnesses/codex/upgrade-reon.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../config/global-config.mjs";
 import { HARNESS } from "../harness/id.mjs";
@@ -73,6 +74,7 @@ export async function refreshModelSources(home) {
  *   migrate?: typeof runHarnessForwardMigrations,
  *   reconcile?: typeof reconcileHarnessConfigOnUpgrade,
  *   codexSignIn?: typeof reapplyCodexOnUpgrade,
+ *   claudeKeyHelper?: typeof reapplyClaudeKeyHelperOnUpgrade,
  *   providerKeys?: typeof reapplySavedProviderKeysOnUpgrade,
  *   rename?: typeof runRenameMigration,
  * }} [options]
@@ -89,6 +91,7 @@ export async function finalizeInstallOrUpgrade({
   migrate = runHarnessForwardMigrations,
   reconcile = reconcileHarnessConfigOnUpgrade,
   codexSignIn = reapplyCodexOnUpgrade,
+  claudeKeyHelper = reapplyClaudeKeyHelperOnUpgrade,
   providerKeys = reapplySavedProviderKeysOnUpgrade,
   rename = runRenameMigration,
 } = {}) {
@@ -185,6 +188,11 @@ export async function finalizeInstallOrUpgrade({
     // After the rebake, so a legacy env-reference config already holds a
     // literal key for the re-`on` to reuse.
     for (const note of await codexSignIn(home)) {
+      emit(note);
+    }
+
+    // Before the provider-keys re-`on`, which would move the key silently.
+    for (const note of await claudeKeyHelper(home)) {
       emit(note);
     }
 

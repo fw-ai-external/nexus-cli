@@ -268,6 +268,19 @@ tier slots on Claude's own defaults unless you pin them. Auth is a static
 source of truth), which wins over any stray `ANTHROPIC_API_KEY`, so a leftover key can't
 quietly break routing. An exact backup is kept for `off`.
 
+**Keep the key out of `settings.json`.** Run `NEXUS_CLAUDE_KEY_HELPER=1 nexus claude on`
+instead: Claude Code then gets the Fireworks key from Nexus's key store (the OS keychain
+where there is one) through an `apiKeyHelper` that runs `nexus key export`, and
+`nexus claude status` shows `Auth: nexus key export hook`. Removing the Node version it was
+set up with doesn't break it (it runs another Node 22+ under your home folder, or Homebrew's
+or the system's), and `nexus claude status` warns if none is left. Not on Windows yet: there
+the key stays in the header. Later runs of `nexus claude on` and upgrades keep it;
+`NEXUS_CLAUDE_KEY_HELPER=0 nexus claude on` puts the key back in the header. Nexus keeps the header, and says so, while Claude Code is signed in to claude.ai (the
+helper would take over that sign-in and turn off its claude.ai connectors) or has an
+Anthropic key, token or `apiKeyHelper` of your own, since the helper would override it. To
+use the helper on a claude.ai subscription anyway, run `NEXUS_CLAUDE_KEY_HELPER=always nexus
+claude on`: Claude Code then uses API-key auth and turns off claude.ai connectors.
+
 **Notes that matter:**
 
 - **Costs shown in Claude Code are not your bill.** Claude Code estimates at Anthropic list
@@ -379,6 +392,14 @@ Fireworks catalog. A re-run keeps the model you're on.
 
 **Notes that matter:**
 
+- **Experimental session rating hook (`--experimental-rate`).** Pass
+  `nexus codex on --experimental-rate` (or `NEXUS_CODEX_RATE_HOOK=1 nexus codex on`; persisted
+  across later plain `on` and updates, and `nexus codex on --no-experimental-rate` or
+  `NEXUS_CODEX_RATE_HOOK=0` turns it off) to install a `UserPromptSubmit` hook in
+  `~/.codex/hooks.json`. Codex asks you to approve the hook once on first run (`Hooks need
+  review` in Codex CLI, or `Review hooks` in the ChatGPT app); once approved, rate a session at
+  `$0` tokens with `$rate good [reason]` or `$rate bad [reason]` in Codex CLI (or `$rate` /
+  `/rate good|bad [reason]` in the ChatGPT app).
 - **Image generation is off by default.** Nexus sets `features.image_generation = false`
   in `~/.codex/config.toml` unless you've already set a preference. Your explicit setting
   is kept; `nexus codex off` restores your saved config or removes Nexus's added setting
