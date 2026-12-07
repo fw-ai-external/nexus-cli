@@ -1541,9 +1541,11 @@ export async function setSecret(value, home) {
       && (await secureBackendKind(home)) === "file") {
       // A Linux desktop that moved to the encrypted file: drop the
       // keychain copy it no longer reads.
+      // Capture isolation state before the scope mutates process.env.HOME.
+      const isolation = keychainIsolationFor(resolvedHome);
       await withHomeScopedEnv(resolvedHome, async () => {
         const keychain = await loadKeychainModule();
-        if (keychain && !(await deleteKeychainCopy(keychain, SECRET_ACCOUNT, keychainIsolationFor(resolvedHome)))) {
+        if (keychain && !(await deleteKeychainCopy(keychain, SECRET_ACCOUNT, isolation))) {
           warnStaleSecretCopy(new Error("keychain copy not deleted"));
         }
       });
