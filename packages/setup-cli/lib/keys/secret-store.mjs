@@ -915,7 +915,7 @@ async function deleteSecretFromSecureBackend(home, account = SECRET_ACCOUNT) {
     let fileCleared = true;
     if (builtinFileStoreAvailable()) {
       try {
-        await builtinDeletePassword(secretServiceFor(resolvedHome), account);
+        await builtinDeletePassword(isolation.service, account);
       } catch {
         fileCleared = false;
       }
@@ -1641,12 +1641,14 @@ export async function deleteSecret(home) {
  * @returns {Promise<boolean>} true when the copy was removed
  */
 export async function retireFileFallbackCopy(resolvedHome, key) {
-  await withHomeScopedEnv(resolvedHome, () => builtinDeletePassword(secretServiceFor(resolvedHome), SECRET_ACCOUNT)).catch(warnStaleSecretCopy);
+  // Capture the isolation-aware service name before the scope mutates process.env.HOME.
+  const service = secretServiceFor(resolvedHome);
+  await withHomeScopedEnv(resolvedHome, () => builtinDeletePassword(service, SECRET_ACCOUNT)).catch(warnStaleSecretCopy);
   secureReadCache.clear();
   if ((await readSecretFromSecureBackend(resolvedHome))?.trim() === key) {
     return true;
   }
-  await withHomeScopedEnv(resolvedHome, () => storeBuiltinFileSecretVerified(secretServiceFor(resolvedHome), SECRET_ACCOUNT, key));
+  await withHomeScopedEnv(resolvedHome, () => storeBuiltinFileSecretVerified(service, SECRET_ACCOUNT, key));
   await persistKeyStorageCache(resolvedHome, FILE_BACKEND_ID, "The OS keychain did not keep the key.", { required: true });
   secureReadCache.clear();
   return false;

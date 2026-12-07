@@ -50,9 +50,11 @@ export function createSecretFallbackHandlers(deps) {
       return false;
     }
 
+    // Capture the isolation-aware service name before the scope mutates process.env.HOME.
+    const service = deps.secretServiceFor(resolvedHome);
     try {
       await deps.withHomeScopedEnv(resolvedHome, async () => {
-        await storeBuiltinFileSecretVerified(deps.secretServiceFor(resolvedHome), account, trimmed);
+        await storeBuiltinFileSecretVerified(service, account, trimmed);
       });
     } catch (error) {
       // The store exists under another master key: stop rather than try plaintext.
