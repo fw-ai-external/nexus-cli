@@ -5,7 +5,7 @@ import { chmod, copyFile, mkdir, readdir, readFile, stat, symlink, writeFile } f
 import http from "node:http";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   MAX_REASON_BYTES,
@@ -735,7 +735,7 @@ globalThis.fetch = (url, init) => {
         const out = await new Promise((resolve, reject) => {
           const child = execFile(
             process.execPath,
-            ["--import", preloadPath, HOOK_BIN, "--settings-path", parsedSettingsArg],
+            ["--import", pathToFileURL(preloadPath).href, HOOK_BIN, "--settings-path", parsedSettingsArg],
             {
               env: {
                 ...process.env,
