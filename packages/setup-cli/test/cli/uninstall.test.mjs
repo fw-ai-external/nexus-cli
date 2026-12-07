@@ -24,7 +24,6 @@ import { detectVscodeInstall } from "../../lib/harnesses/vscode/install.mjs";
 import { ensureItemTable, readItemTableValue, writeItemTableValue } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
 import { appUserDataDir } from "../../lib/io/user-data-dir.mjs";
 import { spawnSync } from "node:child_process";
-import { chmod } from "node:fs/promises";
 import { printHelp } from "../../lib/cli/commands/global.mjs";
 import { CHATGPT_RUNNING_MESSAGE, CODEX_SESSION_RUNNING_MESSAGE } from "../../lib/harnesses/codex/ide-running.mjs";
 import { darwinSpecCmdlineMatches, forcedWarning, isIdeRunning, pgrepArgs, runPgrep } from "../../lib/io/ide-running.mjs";
