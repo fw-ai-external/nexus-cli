@@ -55,7 +55,7 @@ test('release artifacts: zip contents, SHA256SUMS format, npm pack files', (t) =
   // npm pack --dry-run must list README.md and LICENSE.
   const pkgDir = path.join(repoRoot, 'packages', 'setup-cli');
   const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const packOut = execSync(`"${npmCmd}" pack --dry-run --json --pack-destination "${outDir}"`, {
+  const packOut = execSync(`${npmCmd} pack --dry-run --json --pack-destination "${outDir}"`, {
     cwd: pkgDir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
