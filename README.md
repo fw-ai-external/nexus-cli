@@ -807,6 +807,7 @@ Your account's model restrictions always apply first.
 | Claude session breaks after pasting an image | A [text-only](#text-only-models-and-images) model was active. `/rewind`, then pick a vision model. |
 | A harness gets 401s after you rotated your key | Run `nexus login` — it re-saves the new key everywhere. Quit VS Code first. |
 | No Fireworks API key found | Run `nexus login` to sign in. `FIREWORKS_API_KEY` in your environment is ignored. |
+| `Couldn't reach Fireworks (fetch failed)` or `AggregateError (ETIMEDOUT)` on a slow link | Node allows each connection attempt 250ms; a mobile, satellite, or IPv6-less network can take longer, so every attempt is dropped. Nexus raises that window to 3s. Set `NEXUS_CONNECT_ATTEMPT_TIMEOUT_MS=<ms>` if your link needs even more. |
 | ChatGPT app thread ignores Fireworks models | Threads keep the provider they started on. Start a new thread (see [Codex](#codex)). |
 | Codex or the ChatGPT app says `duplicate key` in `config.toml` | Quit the app, then run `nexus update` (or `nexus codex on`): it keeps the newest Fireworks headers and removes the stale copy. |
 | Something else | `nexus status` shows sign-in, environment, storage, and whether each harness is on and installed. |
