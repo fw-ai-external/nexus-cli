@@ -254,8 +254,8 @@ export async function upsertFireconnectProvider(dbPath, {
   // COPILOT_PROVIDER_API_KEY, re-reading the keychain item on every spawn. An
   // item Nexus creates via `security` is not on the app's keychain
   // partition list, and adding it there needs the user's login password — which
-  // a non-interactive `nexus copilot on` cannot supply. The result was a
-  // per-session macOS auth prompt and an HTTP 401 whenever it was dismissed.
+  // a non-interactive `nexus copilot on` cannot supply. That means a
+  // per-session macOS auth prompt and an HTTP 401 whenever it is dismissed.
   //
   // `authKind: "none"` keeps the app out of the keychain entirely and the
   // header authenticates every session. The tradeoff is that the key is stored

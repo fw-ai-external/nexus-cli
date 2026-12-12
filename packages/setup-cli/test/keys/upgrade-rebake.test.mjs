@@ -14,6 +14,8 @@ import { piAuthPath } from "../../lib/harnesses/pi/core.mjs";
 import { reconcileHarnessConfigOnUpgrade } from "../../lib/keys/sync.mjs";
 import { seedKeychainConfig, withTempHome } from "../helpers.mjs";
 
+delete process.env.DSH_HOME;
+
 const KEY = "fw_upgrade_rebake_key_000000000000";
 
 describe("reconcileHarnessConfigOnUpgrade", () => {

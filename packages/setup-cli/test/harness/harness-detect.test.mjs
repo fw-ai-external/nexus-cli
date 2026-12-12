@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import childProcess from "node:child_process";
+import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import {
   checkHarnessInstall,
@@ -571,8 +573,8 @@ describe("env var overrides", () => {
 
 describe("login shell PATH", () => {
   /** A stand-in for `$SHELL` that prints profile noise, then runs `-c`. */
-  async function fakeShell(home, { extraPath = "", sleep = 0 } = {}) {
-    const file = path.join(home, "fake-shell");
+  async function fakeShell(home, { extraPath = "", sleep = 0, name = "fake-shell" } = {}) {
+    const file = path.join(home, name);
     const body = [
       "#!/bin/sh",
       'while [ "$1" != "-c" ]; do shift; done',
@@ -590,10 +592,107 @@ describe("login shell PATH", () => {
 
   it("reads the PATH a login shell sets up, ignoring what its profile prints", unixOnly, async () => {
     await withTempHome("detect-login-shell-", async (home) => {
-      const shell = await fakeShell(home, { extraPath: "/from/profile/bin" });
+      const extraPath = String.raw`/from/profile/with\c/bin`;
+      const shell = await fakeShell(home, { extraPath });
       const loginPath = await readLoginShellPath({ shell, env: { PATH: "/usr/bin:/bin" }, platform: process.platform });
-      assert.ok(loginPath.split(":").includes("/from/profile/bin"), loginPath);
+      assert.ok(loginPath.split(":").includes(extraPath), loginPath);
       assert.ok(!loginPath.includes("Welcome"), loginPath);
+    });
+  });
+
+  it("asks Nushell for the environment PATH using the account shell name", unixOnly, async (t) => {
+    await withTempHome("detect-nu-", async (home) => {
+      const shell = await fakeShell(home, { name: "nu" });
+      const { spawn } = childProcess;
+      const fixturePath = "/example/first:/example/second";
+      const launch = t.mock.method(childProcess, "spawn", (file, [login, command, script], opts) => {
+        assert.equal(file, shell);
+        assert.equal(login, "-l");
+        assert.equal(command, "-c");
+        assert.match(script, /\$env\.PATH \| str join \(char esep\)/);
+        return spawn(file, [command, `printf '%s\\n' '__NEXUS_LOGIN_PATH_START__' '${fixturePath}' '__NEXUS_LOGIN_PATH_END__'`], opts);
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.equal(await readLoginShellPath({ shell, env: { PATH: "/usr/bin:/bin" } }), fixturePath);
+        assert.equal(launch.mock.callCount(), 1);
+      } finally {
+        launch.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("joins fish's PATH list with colons without splitting entries with spaces", unixOnly, async (t) => {
+    await withTempHome("detect-fish-", async (home) => {
+      const shell = await fakeShell(home, { name: "fish" });
+      const { spawn } = childProcess;
+      const fixturePath = "/example/first:/example/path with spaces";
+      const launch = t.mock.method(childProcess, "spawn", (file, [login, command, script], opts) => {
+        assert.equal(file, shell);
+        assert.equal(login, "-l");
+        assert.equal(command, "-c");
+        assert.match(script, /string join : -- \$PATH/);
+        return spawn(file, [command, `printf '%s\\n' '__NEXUS_LOGIN_PATH_START__' '${fixturePath}' '__NEXUS_LOGIN_PATH_END__'`], opts);
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.equal(await readLoginShellPath({ shell, env: { PATH: "/usr/bin:/bin" } }), fixturePath);
+        assert.equal(launch.mock.callCount(), 1);
+      } finally {
+        launch.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("asks PowerShell for the environment PATH using the account shell name", unixOnly, async (t) => {
+    await withTempHome("detect-pwsh-", async (home) => {
+      const shell = await fakeShell(home, { name: "pwsh" });
+      const { spawn } = childProcess;
+      const fixturePath = "/example/first:/example/path with spaces";
+      const launch = t.mock.method(childProcess, "spawn", (file, [login, command, script], opts) => {
+        assert.equal(file, shell);
+        assert.equal(login, "-l");
+        assert.equal(command, "-c");
+        assert.match(script, /\[Console\]::WriteLine\(\[string\]\$env:PATH\)/);
+        return spawn(file, [command, `printf '%s\\n' '__NEXUS_LOGIN_PATH_START__' '${fixturePath}' '__NEXUS_LOGIN_PATH_END__'`], opts);
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.equal(await readLoginShellPath({ shell, env: { PATH: "/usr/bin:/bin" } }), fixturePath);
+        assert.equal(launch.mock.callCount(), 1);
+      } finally {
+        launch.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("dispatches BusyBox by its account shell name without reading login profiles", unixOnly, async (t) => {
+    const busybox = findCommand("busybox", { env: { PATH: "/usr/bin:/bin" } });
+    if (!busybox) return t.skip("BusyBox is not installed");
+    await withTempHome("detect-busybox-", async (home) => {
+      const shell = path.join(home, "ash");
+      await symlink(busybox, shell);
+      const { spawn } = childProcess;
+      const fixturePath = "/example/bin";
+      const options = { shell, env: { HOME: home, PATH: fixturePath } };
+      const launch = t.mock.method(childProcess, "spawn", (file, [login, command, script], opts) => {
+        assert.equal(login, "-l");
+        assert.equal(command, "-c");
+        // Exercise real applet dispatch without letting BusyBox load host profiles.
+        return spawn(file, [command, script], opts);
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.equal(await readLoginShellPath({ ...options, shell: busybox }), "");
+        assert.equal(await readLoginShellPath(options), fixturePath);
+        assert.deepEqual(launch.mock.calls.map(({ arguments: [file] }) => file), [busybox, shell]);
+      } finally {
+        launch.mock.restore();
+        syncBuiltinESMExports();
+      }
     });
   });
 
@@ -613,6 +712,7 @@ describe("login shell PATH", () => {
   });
 
   it("never spawns on Windows, under NEXUS_TEST, or with the kill switch", async () => {
+    assert.equal(await readLoginShellPath({ platform: "linux", shell: "sh", env: { PATH: "/usr/bin:/bin" } }), "");
     assert.equal(await readLoginShellPath({ platform: "win32", shell: "/bin/sh" }), "");
     assert.equal(await readLoginShellPath({ platform: "linux", env: { NEXUS_TEST: "1", SHELL: "/bin/sh" } }), "");
     assert.equal(await readLoginShellPath({ platform: "linux", shell: "/bin/sh", env: { NEXUS_DETECT_LOGIN_SHELL: "0" } }), "");

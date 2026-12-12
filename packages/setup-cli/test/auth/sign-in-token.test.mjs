@@ -7,6 +7,8 @@ import { persistApiKeyToKeychain } from "../../lib/keys/api-key.mjs";
 import { getSecret } from "../../lib/keys/secret-store.mjs";
 import { runLogoutCommand } from "../../lib/cli/commands/login.mjs";
 
+delete process.env.DSH_HOME;
+
 const idToken = "example-sign-in-token";
 const minted = { keyId: "example-key", userName: "accounts/example-account/users/example-user", displayName: "example-key" };
 

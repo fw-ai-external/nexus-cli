@@ -46,8 +46,9 @@ const AUTO_LEVELS = [
  * may treat the lower tiers as a no-op; the tier is still selectable rather
  * than absent.
  *
- * Nexus never sets a default effort: the table carries ladders only, and
- * each harness applies its own default.
+ * The table carries ladders only, and each harness applies its own default.
+ * VS Code is the exception: its picker starts on High (see
+ * harnesses/vscode/core.mjs).
  */
 export const MODEL_REASONING = {
   [AUTO_MODEL_ID]: {
@@ -151,4 +152,19 @@ export function reasoningConfigFor(modelRef) {
  */
 export function reasoningEffortNamesFor(modelRef) {
   return reasoningConfigFor(modelRef).levels.map((level) => level.effort);
+}
+
+const NEXUS_LADDERS = new Set(
+  [STANDARD_LEVELS, MAX_LEVELS, AUTO_LEVELS].map((levels) => JSON.stringify(levels.map((level) => level.effort)))
+);
+
+/**
+ * Whether a list of effort names is one of the ladders Nexus writes (so a
+ * harness can tell a ladder it wrote, possibly from an older table, from a
+ * user's own list).
+ * @param {unknown} efforts
+ * @returns {boolean}
+ */
+export function isNexusReasoningLadder(efforts) {
+  return Array.isArray(efforts) && NEXUS_LADDERS.has(JSON.stringify(efforts));
 }

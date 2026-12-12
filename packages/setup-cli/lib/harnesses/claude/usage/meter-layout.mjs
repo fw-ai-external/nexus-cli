@@ -1,11 +1,9 @@
 /**
  * Column geometry and value formatting for the live cost meter.
  *
- * Everything about how wide a cell is and how a number turns into text lives
- * here. The header, turn rows, footer rows, the agents pane, and the footer's
- * right-align anchor all derive from `TOKEN_COLUMNS`, so a width can only be
- * wrong in one place — these used to be literals repeated across four renderers
- * that had to agree, and didn't.
+ * The header, turn rows, footer rows, the agents pane, and the footer's
+ * right-align anchor all derive from `TOKEN_COLUMNS`, so a width is defined in
+ * one place.
  */
 
 import { formatUsageCost, roundCachePct, usageCacheHitRatio } from "./format.mjs";
@@ -13,9 +11,8 @@ import { formatUsageCost, roundCachePct, usageCacheHitRatio } from "./format.mjs
 // ── value formatting ─────────────────────────────────────────────────────────
 
 /**
- * A cost — one call or a total — right-aligned so the `$` sits against the
- * digits. `formatUsageCost` is the CLI-wide rule (4 decimals, `n/a` when there
- * is no rate); all this adds is the column width.
+ * A cost right-aligned so the `$` sits against the digits: `formatUsageCost`
+ * (the CLI-wide rule) plus the column width.
  */
 export const money = (v, w = COST_COL) => formatUsageCost(v).padStart(w);
 
@@ -27,12 +24,8 @@ export function tok(n) {
 }
 
 /**
- * Cache-hit share of prompt tokens for one tally.
- *
- * Claude Code (and Fireworks' Anthropic-compatible gateway) splits the prompt
- * into uncached `input`, `cache_read`, and optional Anthropic-style cache
- * writes. Hit rate is read / (input + read + write) — the fraction of the prompt
- * that did not need a full prefill bill.
+ * Cache-hit share of prompt tokens for one tally: read / (input + read +
+ * write), where write is the optional Anthropic-style cache write.
  *
  * Returns unpadded text; the column table owns alignment.
  */
@@ -43,8 +36,7 @@ export function cachePct(t) {
     cacheWrite: t.cacheWrite,
   });
   if (ratio == null) return "—";
-  // roundCachePct, not Math.round: a 99.85% turn must not print "100%" and claim
-  // nothing was billed at the full prompt rate.
+  // roundCachePct, not Math.round: a 99.85% turn must not print "100%".
   return `${roundCachePct(ratio)}%`;
 }
 
@@ -56,19 +48,12 @@ const TOK_WIDTH = 6;
 /**
  * The numeric columns: heading, minimum data width, and how to read a Tally.
  *
- * Each column's width is the wider of its heading and its data. `tok()` can emit
- * 6 characters ("235.8M"), which is wider than "write" or "out" — taking the
- * heading length alone would let a large count shove every column right.
+ * Each column is as wide as the wider of its heading and its data: `tok()`
+ * can emit 6 characters ("235.8M"), wider than "write" or "out".
  *
- * Every column spent here is one the prompt text does not get, so the headings
- * are as short as they can be while still being words you can look up:
- *
- * - `uncached` / `cached` are Fireworks' own billing pair ("cached prompt tokens
- *   are discounted compared to uncached tokens").
- * - `write` is Anthropic's cache-creation bucket, which its usage output calls
- *   "cache write tokens". Not spelled out in full: sitting between `cached` and
- *   `cache%`, the cache context is already given, and the saved columns go to
- *   prompt text.
+ * Headings are short because every column here is one the prompt text does
+ * not get: `uncached` / `cached` are Fireworks' billing pair, and `write` is
+ * Anthropic's cache-creation bucket ("cache write tokens").
  */
 export const TOKEN_COLUMNS = [
   { head: "uncached", data: TOK_WIDTH, read: (t) => tok(t.input) },
@@ -101,7 +86,7 @@ export const FOOTER_MODEL_COL = 22;
 export const COST_COL = 10;
 
 /** Turn-number column, e.g. " 7" or "28". */
-export const TURN_NO_WIDTH = 2;
+const TURN_NO_WIDTH = 2;
 
 /**
  * Everything left of the model badge on a header or turn row: gutter, status
@@ -116,7 +101,7 @@ export const TURN_NO_PREFIX = `    ${"#".padStart(TURN_NO_WIDTH)} `;
 export const SHARE_COL = 5;
 
 /** Gutter + coloured dot that opens a footer model row, before its label. */
-export const FOOTER_LABEL_INDENT = 4;
+const FOOTER_LABEL_INDENT = 4;
 
 /** Width of the footer label block (dot + model name) before numeric columns. */
 export const FOOTER_LABEL_BLOCK = FOOTER_LABEL_INDENT + FOOTER_MODEL_COL;

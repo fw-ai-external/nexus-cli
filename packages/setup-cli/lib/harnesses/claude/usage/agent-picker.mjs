@@ -12,12 +12,9 @@ import { colorsEnabled } from "../../../ui/color.mjs";
 import { ANSI, METER } from "../../../ui/palette.mjs";
 import { createKeyParser, KEY, runPrompt } from "../../../ui/prompt.mjs";
 import { sanitize } from "../../../ui/sanitize.mjs";
-import {
-  formatUsageCachePct,
-  listSessionAgents,
-} from "./agents.mjs";
+import { listSessionAgents } from "./agents.mjs";
 import { agentPaneWorthShowing } from "./meter.mjs";
-import { formatUsageCost } from "./format.mjs";
+import { formatUsageCachePct, formatUsageCost } from "./format.mjs";
 import { COST_COL } from "./meter-layout.mjs";
 
 /** Returned when ←/Esc should resume the previous live meter without switching. */

@@ -1,5 +1,4 @@
 import {
-  mkdirSync,
   openSync,
   closeSync,
   unlinkSync,
@@ -9,9 +8,9 @@ import {
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
+import { ensurePrivateParent } from "../io/private-files.mjs";
 import { isReleaseVersion } from "./tarball-update.mjs";
 import { promptYesNo } from "../auth/login/prompts.mjs";
 import { readLocalVersion } from "./version.mjs";
@@ -127,7 +126,7 @@ function createLock(lockPath) {
 export function tryAcquireUpdateLock(home, now = Date.now()) {
   const lockPath = updateLockPath(home);
   try {
-    mkdirSync(path.dirname(lockPath), { recursive: true });
+    ensurePrivateParent(lockPath);
     if (createLock(lockPath)) return true;
     if (hasActiveUpdateLock(home, now)) return false;
     // Move the stale lock aside and check the file actually moved: if another

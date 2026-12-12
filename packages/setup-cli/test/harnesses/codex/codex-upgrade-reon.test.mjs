@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import fs, { readFileSync } from "node:fs";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { describe, it } from "node:test";
 
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
-import { CODEX_CATALOG_TOML_REF, codexCatalogPath, codexConfigPath } from "../../../lib/harnesses/codex/core.mjs";
+import { keyExportArgv } from "../../../lib/cli/path.mjs";
+import { CODEX_CATALOG_TOML_REF, codexCatalogPath, codexConfigPath, codexDataDir, disableCodexFireworks, enableCodexFireworks } from "../../../lib/harnesses/codex/core.mjs";
 import { clearListPriceCache, setListPriceCacheRates } from "../../../lib/pricing/list-price-cache.mjs";
 import {
   CODEX_AUTO_EFFORT_NOTE,
+  CODEX_BUNDLED_METADATA_NOTE,
   CODEX_GPT_EFFORT_NOTE,
   CODEX_AUTO_RENAME_NOTE,
   CODEX_AUTO_SLUG_NOTE,
@@ -19,11 +22,13 @@ import {
   CODEX_SAVED_ANTHROPIC_KEY_NOTE,
   CODEX_FIREROUTER_MIGRATION_NOTE,
   CODEX_SIGN_IN_UPGRADE_NOTE,
+  CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE,
   CODEX_UPGRADE_REON_FAILURE,
   reapplyCodexOnUpgrade,
 } from "../../../lib/harnesses/codex/upgrade-reon.mjs";
 import { parseToml } from "../../../lib/harnesses/codex/toml.mjs";
-import { withCodexSignInRows } from "../../../lib/harnesses/codex/catalog.mjs";
+import { buildCodexCatalogEntry, buildCodexOpenaiCatalogEntry, codexOpenaiModelIds, withCodexSignInRows } from "../../../lib/harnesses/codex/catalog.mjs";
+import { setCodexStockModelsForTests } from "../../../lib/harnesses/codex/stock-models.mjs";
 import { migrateCodexCatalogConstantsOnUpgrade } from "../../../lib/harnesses/codex/upgrade-migrations.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
 import { cacheServerlessCatalogSnapshot, setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
@@ -78,6 +83,407 @@ async function seedLegacyCodex(home, { enabled = true } = {}) {
 }
 
 describe("reapplyCodexOnUpgrade", () => {
+  for (const [problem, contents] of [
+    ["malformed JSON", '{"models":'],
+    ["non-array models", '{"models":{}}'],
+  ]) {
+    it(`rebuilds the managed catalog with ${problem} on offline re-on`, async () => {
+      await withTempHome("codex-rebuild-catalog-", async (home) => inHome(home, async () => {
+        setCodexStockModelsForTests(null);
+        try {
+          const [model] = codexOpenaiModelIds();
+          const configPath = codexConfigPath(home);
+          const catalogPath = codexCatalogPath(home);
+          await mkdir(path.dirname(configPath), { recursive: true });
+          await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+            `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${model}"`));
+          await writeFile(catalogPath, contents);
+
+          await enableCodexFireworks({ configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY });
+
+          const config = parseToml(await readFile(configPath, "utf8"));
+          assert.equal(config.root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+          assert.equal(config.root.model, model);
+          const catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+          assert.ok(Array.isArray(catalog.models));
+          assert.ok(catalog.models.some((row) => row.slug === model));
+        } finally {
+          setCodexStockModelsForTests(undefined);
+        }
+      }));
+    });
+  }
+
+  for (const upgrade of [true, false]) {
+    it(`removes saved unverified GPT rows on ${upgrade ? "upgrade" : "offline re-on"}`, async () => {
+      await withTempHome("codex-unverified-gpt-", async (home) => {
+        await seedLegacyCodex(home);
+        const active = { slug: "gpt-example-bundled", base_instructions: "Bundled model." };
+        const stale = { slug: "gpt-example-account-only", base_instructions: "Previously available." };
+        const staleFallback = buildCodexOpenaiCatalogEntry("gpt-99-sol", {}, null);
+        const [shippedId] = codexOpenaiModelIds(null);
+        const shippedFallback = buildCodexOpenaiCatalogEntry(shippedId, {}, null);
+        const servedSlug = "gpt-example-fireworks";
+        const savedCacheDir = process.env.NEXUS_CACHE_DIR;
+        process.env.NEXUS_CACHE_DIR = path.join(home, "cache");
+        setCodexStockModelsForTests([active]);
+        try {
+          const snapshot = buildServerlessCatalogSnapshot([
+            mockServerlessModel(),
+            mockServerlessModel({ name: `accounts/fireworks/models/${servedSlug}` }),
+          ]);
+          await inHome(home, () => cacheServerlessCatalogSnapshot(snapshot, { apiKey: KEY }));
+          await inHome(home, () => reapplyCodexOnUpgrade(home));
+          const configPath = codexConfigPath(home);
+          const catalogPath = codexCatalogPath(home);
+          const catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+          catalog.models.push(buildCodexOpenaiCatalogEntry(stale.slug, {}, [stale]), staleFallback, shippedFallback);
+          await writeFile(catalogPath, JSON.stringify(catalog));
+          const raw = await readFile(configPath, "utf8");
+          await writeFile(configPath, raw.replace(/^model = .*$/m, `model = "${stale.slug}"`));
+          if (upgrade) {
+            const recovery = "Kept your Codex model selection, but Nexus couldn't verify access. To switch, run `nexus codex on --model auto`.";
+            assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), [
+              CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE,
+              recovery,
+            ]);
+            assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+            const pruned = JSON.parse(await readFile(catalogPath, "utf8"));
+            assert.ok(!pruned.models.some((row) => row.slug === stale.slug));
+            const configured = await readFile(configPath, "utf8");
+            assert.equal(parseToml(configured).tables.features.image_generation, false);
+            await writeFile(configPath, configured.replace(/^image_generation =.*\n/m, ""));
+            assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), [
+              CODEX_IMAGE_GENERATION_NOTE,
+              recovery,
+            ]);
+            assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+          } else {
+            const options = { configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY };
+            await assert.rejects(() => enableCodexFireworks({ ...options, modelId: stale.slug }), /gpt-example-account-only/);
+            await enableCodexFireworks(options);
+          }
+          const { root } = parseToml(await readFile(configPath, "utf8"));
+          assert.equal(root.model, stale.slug, "only consent or an explicit --model changes the pin");
+          assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+          const models = JSON.parse(await readFile(catalogPath, "utf8")).models;
+          assert.ok(models.some((row) => row.slug === active.slug));
+          assert.ok(!models.some((row) => row.slug === stale.slug));
+          assert.ok(!models.some((row) => row.slug === staleFallback.slug));
+          assert.ok(models.some((row) => row.slug === shippedFallback.slug));
+          assert.ok(models.some((row) => row.slug === servedSlug));
+        } finally {
+          setCodexStockModelsForTests(undefined);
+          setServerlessCatalogSnapshot(null);
+          if (savedCacheDir === undefined) delete process.env.NEXUS_CACHE_DIR;
+          else process.env.NEXUS_CACHE_DIR = savedCacheDir;
+        }
+      });
+    });
+  }
+
+  it("does not re-admit an unverified GPT pin after another config prunes the shared picker", async () => {
+    await withTempHome("codex-shared-picker-", async (home) => inHome(home, async () => {
+      const slug = "gpt-example-account-only";
+      const configPath = codexConfigPath(home);
+      const alternate = path.join(path.dirname(configPath), "alternate.toml");
+      const catalogPath = codexCatalogPath(home);
+      const active = { slug: "gpt-example-bundled", base_instructions: "Bundled model." };
+      setCodexStockModelsForTests([active]);
+      try {
+        const managed = (model) => LEGACY_CONFIG.replace(/^model = .*$/m,
+          `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${model}"`);
+        await mkdir(path.dirname(configPath), { recursive: true });
+        await writeFile(configPath, managed(active.slug));
+        await writeFile(alternate, managed(slug));
+        await writeFile(catalogPath, JSON.stringify({ models: [active, { slug, base_instructions: "Saved model." }] }));
+
+        const options = { catalogPath, dataDir: codexDataDir(home), apiKey: KEY };
+        await enableCodexFireworks({ ...options, configPath });
+        assert.equal(await readFile(alternate, "utf8"), managed(slug));
+        assert.ok(!JSON.parse(await readFile(catalogPath, "utf8")).models.some((row) => row.slug === slug));
+
+        const alternateOptions = { ...options, configPath: alternate };
+        await assert.rejects(() => enableCodexFireworks({ ...alternateOptions, modelId: slug }), {
+          message: /Nexus couldn't verify current access to "gpt-example-account-only"\. A saved Codex picker entry doesn't establish access\./,
+        });
+        const declined = await enableCodexFireworks(alternateOptions);
+        assert.equal(declined.unverifiedSelection, true);
+        const { root } = parseToml(await readFile(alternate, "utf8"));
+        assert.equal(root.model, slug);
+        assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+
+        await enableCodexFireworks({ ...alternateOptions, modelId: "auto" });
+        assert.equal(parseToml(await readFile(alternate, "utf8")).root.model, "nexus/auto");
+      } finally {
+        setCodexStockModelsForTests(undefined);
+      }
+    }));
+  });
+
+  it("requires an explicit switch to Auto when the managed picker is unreadable, online or offline", async () => {
+    await withTempHome("codex-unreadable-picker-", async (home) => inHome(home, async () => {
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      const slug = "gpt-example-account-only";
+      const original = LEGACY_CONFIG.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${slug}"`);
+      await mkdir(catalogPath, { recursive: true });
+      const marker = path.join(catalogPath, "untouched");
+      await writeFile(marker, "picker directory");
+      for (const [catalog, catalogAvailable] of [[null, false], [{ models: [] }, false], [{ models: [] }, true]]) {
+        await writeFile(configPath, original);
+        const options = {
+          configPath, catalogPath, catalog, catalogAvailable, dataDir: codexDataDir(home), apiKey: KEY,
+          beforeWrite: async () => {},
+        };
+        for (const modelId of [undefined, "gpt-example-other"]) {
+          await assert.rejects(enableCodexFireworks({ ...options, modelId }), /couldn't read the managed Codex picker.*nexus codex on --model auto/);
+          assert.equal(await readFile(configPath, "utf8"), original);
+        }
+        const result = await enableCodexFireworks({ ...options, modelId: "auto" });
+        assert.equal(result.catalogWritten, false);
+        const { root } = parseToml(await readFile(configPath, "utf8"));
+        assert.equal(root.model, "nexus/auto");
+        assert.equal(root.model_catalog_json, undefined);
+        assert.equal(await readFile(marker, "utf8"), "picker directory");
+      }
+    }));
+  });
+
+  it("requires a picker backup on first enable so off can restore the original picker", async () => {
+    await withTempHome("codex-picker-backup-", async (home) => inHome(home, async () => {
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      const options = { configPath, catalogPath, dataDir: codexDataDir(home) };
+      const original = `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "original-model"\n`;
+      const originalPicker = '{"models":[{"slug":"original-model"}]}\n';
+      await mkdir(catalogPath, { recursive: true });
+      await writeFile(configPath, original);
+      for (const catalogAvailable of [false, true]) {
+        await assert.rejects(enableCodexFireworks({ ...options, apiKey: KEY, modelId: "auto", catalogAvailable }), { code: "EISDIR" });
+        assert.equal(await readFile(configPath, "utf8"), original);
+      }
+
+      await rename(catalogPath, `${catalogPath}.unreadable`);
+      await writeFile(catalogPath, originalPicker);
+      await enableCodexFireworks({
+        ...options, apiKey: KEY, modelId: "auto", catalog: { models: [] }, catalogAvailable: true,
+      });
+      assert.notEqual(await readFile(catalogPath, "utf8"), originalPicker);
+      assert.equal(await disableCodexFireworks(options), "restored");
+      assert.equal(await readFile(configPath, "utf8"), original);
+      assert.equal(await readFile(catalogPath, "utf8"), originalPicker);
+    }));
+  });
+
+  it("warns when re-on drops a picker reference without an explicit model switch", async (t) => {
+    await withTempHome("codex-dropped-picker-", async (home) => inHome(home, async () => {
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "nexus/auto"`));
+      const log = t.mock.method(console, "log", () => {});
+      await enableCodexFireworks({ configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY });
+      assert.equal(parseToml(await readFile(configPath, "utf8")).root.model_catalog_json, undefined);
+      assert.ok(log.mock.calls.some(({ arguments: [line] }) => line.includes("Warning: Nexus removed model_catalog_json")));
+    }));
+  });
+
+  it("accepts a GPT model verified by the offline Fireworks catalog even without a picker row", async () => {
+    await withTempHome("codex-offline-fireworks-gpt-", async (home) => inHome(home, async () => {
+      const slug = "gpt-example-fireworks";
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "nexus/auto"`));
+      await writeFile(catalogPath, '{"models":[]}');
+      const catalogSnapshot = buildServerlessCatalogSnapshot([
+        mockServerlessModel({ name: `accounts/fireworks/models/${slug}` }),
+      ]);
+      const catalog = { models: [{ slug }] };
+
+      await enableCodexFireworks({
+        configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY,
+        modelId: slug, catalog, catalogSnapshot, catalogAvailable: false,
+      });
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model, slug);
+      assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      assert.ok(JSON.parse(await readFile(catalogPath, "utf8")).models.some((row) => row.slug === slug));
+    }));
+  });
+
+  it("does not let a missing picker bypass GPT verification on a later on", async () => {
+    await withTempHome("codex-missing-picker-", async (home) => inHome(home, async () => {
+      const slug = "gpt-example-account-only";
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${slug}"`));
+      const options = { configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY };
+      const result = await enableCodexFireworks(options);
+      assert.equal(result.unverifiedSelection, true);
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model, slug);
+      assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      assert.ok(!JSON.parse(await readFile(catalogPath, "utf8")).models.some((row) => row.slug === slug));
+
+      await assert.rejects(() => enableCodexFireworks({ ...options, modelId: slug }),
+        /Nexus couldn't verify current access/);
+      await assert.rejects(() => enableCodexFireworks({ ...options, catalogPath: "", modelId: slug }),
+        /Nexus couldn't verify current access/);
+    }));
+  });
+
+  it("keeps GPT-OSS selectable offline without a Fireworks catalog snapshot", async () => {
+    await withTempHome("codex-offline-gpt-oss-", async (home) => inHome(home, async () => {
+      const modelId = "gpt-oss-120b";
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "nexus/auto"`));
+      await writeFile(catalogPath, JSON.stringify({
+        models: [buildCodexCatalogEntry({ name: modelId, displayName: "GPT-OSS 120B" })],
+      }));
+      const options = { configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY };
+      const result = await enableCodexFireworks({ ...options, modelId });
+      assert.equal(result.unverifiedSelection, false);
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model, modelId);
+      assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      assert.ok(JSON.parse(await readFile(catalogPath, "utf8")).models.some((row) => row.slug === modelId));
+
+      const noPicker = await enableCodexFireworks({ ...options, modelId, catalogPath: "" });
+      assert.equal(noPicker.unverifiedSelection, false);
+      assert.equal(parseToml(await readFile(configPath, "utf8")).root.model, modelId);
+    }));
+  });
+
+  it("keeps a Fireworks GPT row and its effort override when selected offline", async () => {
+    await withTempHome("codex-offline-fireworks-row-", async (home) => inHome(home, async () => {
+      const modelId = "gpt-example-fireworks";
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${modelId}"`));
+      const row = { ...buildCodexCatalogEntry({ name: modelId }), default_reasoning_level: "high" };
+      await writeFile(catalogPath, JSON.stringify({ models: [row] }));
+
+      const options = { configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY };
+      const catalogSnapshot = buildServerlessCatalogSnapshot([mockServerlessModel()]);
+      await assert.rejects(() => enableCodexFireworks({ ...options, modelId, catalogSnapshot }),
+        /Nexus couldn't verify current access to "gpt-example-fireworks"/);
+      const result = await enableCodexFireworks({ ...options, modelId });
+      assert.equal(result.unverifiedSelection, false);
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model, modelId);
+      assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      assert.deepEqual(JSON.parse(await readFile(catalogPath, "utf8")).models.find((entry) => entry.slug === modelId), row);
+    }));
+  });
+
+  it("preserves and backs up settings saved during the quit prompt", async () => {
+    await withTempHome("codex-quit-settings-", async (home) => {
+      const configPath = codexConfigPath(home);
+      const dataDir = codexDataDir(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, 'approval_policy = "on-request"\n');
+      const updated = 'approval_policy = "never"\n';
+      await enableCodexFireworks({
+        configPath, dataDir, apiKey: KEY, modelId: "auto",
+        beforeWrite: () => writeFile(configPath, updated),
+      });
+      assert.match(await readFile(configPath, "utf8"), /^approval_policy = "never"$/m);
+      assert.equal(await disableCodexFireworks({ configPath, dataDir }), "restored");
+      assert.equal(await readFile(configPath, "utf8"), updated);
+    });
+  });
+
+  it("prunes saved sign-in rows on a keyless upgrade even if another account's cache lists them", async () => {
+    await withTempHome("codex-keyless-old-picker-", async (home) => inHome(home, async () => {
+      const saved = Object.fromEntries(["NEXUS_CACHE_DIR", "NEXUS_TEST_CODEX_VERSION", "NEXUS_CODEX_ULTRAFAST"]
+        .map((name) => [name, process.env[name]]));
+      process.env.NEXUS_CACHE_DIR = path.join(home, "cache");
+      process.env.NEXUS_TEST_CODEX_VERSION = "0.172.0";
+      process.env.NEXUS_CODEX_ULTRAFAST = "0";
+      setCodexStockModelsForTests(null);
+      try {
+        await seedLegacyCodex(home);
+        const slug = "gpt-example-account-only";
+        const configPath = codexConfigPath(home);
+        const catalogPath = codexCatalogPath(home);
+        await enableCodexFireworks({
+          configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY, modelId: "auto",
+          keyExport: keyExportArgv(home), catalog: { models: [] },
+        });
+        const catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+        catalog.models.push(buildCodexOpenaiCatalogEntry(slug, {}, null));
+        await writeFile(catalogPath, JSON.stringify(catalog));
+        cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot([
+          mockServerlessModel({ name: `accounts/fireworks/models/${slug}` }),
+        ]), { apiKey: "fw_test_other_account_0000000000" });
+        setServerlessCatalogSnapshot(null);
+        let runs = 0;
+        const notes = await reapplyCodexOnUpgrade(home, { run: async () => { runs++; } });
+        assert.deepEqual(notes, [CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE]);
+        assert.equal(runs, 1);
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        setCodexStockModelsForTests(undefined);
+        setServerlessCatalogSnapshot(null);
+      }
+    }));
+  });
+
+  it("makes an accepted replacement available and pins it before pruning the old picker row", async () => {
+    await withTempHome("codex-picker-switch-", async (home) => inHome(home, async () => {
+      const slug = "gpt-example-account-only";
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      const model = async () => parseToml(await readFile(configPath, "utf8")).root.model;
+      const slugs = async () => JSON.parse(await readFile(catalogPath, "utf8")).models.map((row) => row.slug);
+      const run = () => enableCodexFireworks({ configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY, modelId: "auto" });
+      const rename = fs.promises.rename;
+      let failAt = configPath;
+      setCodexStockModelsForTests(null);
+      try {
+        await mkdir(path.dirname(configPath), { recursive: true });
+        await writeFile(configPath, LEGACY_CONFIG.replace(/^model = .*$/m,
+          `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${slug}"`));
+        await writeFile(catalogPath, JSON.stringify({ models: [{ slug, base_instructions: "Saved model." }] }));
+        fs.promises.rename = async (from, to) => {
+          if (to === failAt) throw new Error("interrupted migration");
+          return rename(from, to);
+        };
+        syncBuiltinESMExports();
+
+        await assert.rejects(run, /interrupted migration/);
+        assert.equal(await model(), slug);
+        assert.deepEqual(await slugs(), [slug, "nexus/auto"]);
+        failAt = catalogPath;
+        await assert.rejects(run, /interrupted migration/);
+        assert.equal(await model(), "nexus/auto");
+        assert.ok((await slugs()).includes("nexus/auto"));
+        failAt = "";
+        await run();
+        assert.ok(!(await slugs()).includes(slug));
+      } finally {
+        fs.promises.rename = rename;
+        syncBuiltinESMExports();
+        setCodexStockModelsForTests(undefined);
+      }
+    }));
+  });
+
   it("backfills the image preference from a cached catalog and converges", async () => {
     await withTempHome("codex-image-upgrade-", async (home) => {
       await seedLegacyCodex(home);
@@ -282,7 +688,7 @@ describe("reapplyCodexOnUpgrade", () => {
     });
   });
 
-  it("re-runs codex on when models.dev has a newer GPT model than the picker, then leaves it alone", async () => {
+  it("refreshes the picker for a new bundled model, but not for pricing alone", async () => {
     await withTempHome("codex-upgrade-reon-gpt-", async (home) => {
       await seedLegacyCodex(home);
       // What the upgrade's model-source refresh leaves behind.
@@ -295,6 +701,10 @@ describe("reapplyCodexOnUpgrade", () => {
         setListPriceCacheRates({
           openai: { "gpt-99-sol": { family: "gpt-sol", label: "GPT-99 Sol", contextWindow: 1_000_000 } },
         });
+        assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+        assert.ok(!(await slugs()).includes("gpt-99-sol"));
+
+        setCodexStockModelsForTests([{ slug: "gpt-99-sol", base_instructions: "Bundled model." }]);
         const notes = await inHome(home, () => reapplyCodexOnUpgrade(home));
         assert.deepEqual(notes, ["Added gpt-99-sol to Codex's model list. Restart Codex to pick it up."]);
         assert.ok((await slugs()).includes("gpt-99-sol"));
@@ -302,6 +712,7 @@ describe("reapplyCodexOnUpgrade", () => {
 
         assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
       } finally {
+        setCodexStockModelsForTests(null);
         clearListPriceCache();
         setServerlessCatalogSnapshot(null);
       }
@@ -385,6 +796,116 @@ describe("reapplyCodexOnUpgrade", () => {
         setServerlessCatalogSnapshot(null);
       }
     });
+  });
+
+  it("replaces stale metadata for an unchanged bundled sign-in model on upgrade", async () => {
+    await withTempHome("codex-stale-sign-in-metadata-", async (home) => inHome(home, async () => {
+      const bundled = {
+        slug: "gpt-example-bundled",
+        base_instructions: "Bundled model.",
+        context_window: 100_000,
+        supported_reasoning_levels: [
+          { effort: "medium", description: "Medium effort" },
+          { effort: "high", description: "High effort" },
+        ],
+        default_reasoning_level: "medium",
+        input_modalities: ["text", "image"],
+        supports_image_detail_original: true,
+        web_search_tool_type: "text_and_image",
+      };
+      setCodexStockModelsForTests([bundled]);
+      try {
+        await seedLegacyCodex(home);
+        const catalogPath = codexCatalogPath(home);
+        await enableCodexFireworks({
+          configPath: codexConfigPath(home), catalogPath, dataDir: codexDataDir(home), apiKey: KEY,
+          modelId: "auto", catalog: { models: [] },
+        });
+        let catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+        let row = catalog.models.find((row) => row.slug === bundled.slug);
+        assert.equal(row.nexus_bundled_default_reasoning_level, "medium");
+        setCodexStockModelsForTests([{ ...bundled, default_reasoning_level: "high" }]);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+        row = catalog.models.find((row) => row.slug === bundled.slug);
+        assert.equal(row.default_reasoning_level, "high");
+        assert.equal(row.nexus_bundled_default_reasoning_level, "high");
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        // A legacy stock row must not turn an old bundled default into an override.
+        delete row.nexus_bundled_default_reasoning_level;
+        await writeFile(catalogPath, JSON.stringify(catalog));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+        row = catalog.models.find((row) => row.slug === bundled.slug);
+        assert.equal(row.nexus_user_default_reasoning_level, undefined);
+        assert.equal(row.nexus_bundled_default_reasoning_level, "high");
+        delete row.nexus_bundled_default_reasoning_level;
+        setCodexStockModelsForTests([bundled]);
+        await writeFile(catalogPath, JSON.stringify(catalog));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+        row = catalog.models.find((row) => row.slug === bundled.slug);
+        assert.equal(row.default_reasoning_level, "medium");
+        assert.equal(row.nexus_bundled_default_reasoning_level, "medium");
+        assert.equal(row.nexus_user_default_reasoning_level, undefined);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        row.default_reasoning_level = "high";
+        await writeFile(catalogPath, JSON.stringify(catalog));
+
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [], "a custom default alone is not stale");
+        row.input_modalities = ["text"];
+        row.supports_image_detail_original = false;
+        row.web_search_tool_type = "text";
+        await writeFile(catalogPath, JSON.stringify(catalog));
+
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE], "image changes alone trigger a refresh");
+        catalog = JSON.parse(await readFile(catalogPath, "utf8"));
+        row = catalog.models.find((row) => row.slug === bundled.slug);
+        assert.deepEqual(row.input_modalities, bundled.input_modalities);
+        assert.equal(row.supports_image_detail_original, bundled.supports_image_detail_original);
+        assert.equal(row.web_search_tool_type, bundled.web_search_tool_type);
+        assert.equal(row.default_reasoning_level, "high");
+
+        row.context_window = 200_000;
+        row.supported_reasoning_levels = [{ effort: "xhigh", description: "Extra high effort" }];
+        await writeFile(catalogPath, JSON.stringify(catalog));
+
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        const refreshed = JSON.parse(await readFile(catalogPath, "utf8")).models.find((row) => row.slug === bundled.slug);
+        assert.equal(refreshed.context_window, bundled.context_window);
+        assert.deepEqual(refreshed.supported_reasoning_levels, bundled.supported_reasoning_levels);
+        assert.equal(refreshed.default_reasoning_level, "high");
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        setCodexStockModelsForTests([{ ...bundled, default_reasoning_level: "high" }]);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        const matched = JSON.parse(await readFile(catalogPath, "utf8")).models.find((row) => row.slug === bundled.slug);
+        assert.equal(matched.nexus_bundled_default_reasoning_level, "high");
+        assert.equal(matched.nexus_user_default_reasoning_level, "high");
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        setCodexStockModelsForTests([bundled]);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        const changed = JSON.parse(await readFile(catalogPath, "utf8")).models.find((row) => row.slug === bundled.slug);
+        assert.equal(changed.nexus_bundled_default_reasoning_level, "medium");
+        assert.equal(changed.default_reasoning_level, "high");
+
+        setCodexStockModelsForTests([{
+          ...bundled,
+          supported_reasoning_levels: bundled.supported_reasoning_levels.filter(({ effort }) => effort !== "high"),
+        }]);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        const withoutHigh = JSON.parse(await readFile(catalogPath, "utf8")).models.find((row) => row.slug === bundled.slug);
+        assert.deepEqual(withoutHigh.supported_reasoning_levels.map(({ effort }) => effort), ["medium"]);
+        assert.equal(withoutHigh.default_reasoning_level, bundled.default_reasoning_level);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      } finally {
+        setCodexStockModelsForTests(undefined);
+        setServerlessCatalogSnapshot(null);
+      }
+    }));
   });
 
   it("gives an earlier release's three-level fallback GPT rows xhigh, then leaves them alone", async () => {

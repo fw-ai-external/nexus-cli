@@ -9,7 +9,6 @@ import {
 } from "../../../lib/harnesses/claude/core.mjs";
 import {
   claudeSlotOverridesFromCtx,
-  hasClaudeSlotOverrides,
 } from "../../../lib/harnesses/claude/connect.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
 import { cacheServerlessCatalogSnapshot, setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
@@ -79,9 +78,6 @@ describe("Claude tier-slot overrides", () => {
     );
     // Empty flags are not overrides; --model never is.
     assert.deepEqual(claudeSlotOverridesFromCtx({ opus: "", main: "glm-latest" }), {});
-    assert.equal(hasClaudeSlotOverrides({}), false);
-    assert.equal(hasClaudeSlotOverrides({ haiku: "glm-latest" }), true);
-    assert.equal(hasClaudeSlotOverrides({ main: "glm-latest" }), false);
   });
 
   it("pins --sonnet/--subagent while other tiers stay native", async () => {

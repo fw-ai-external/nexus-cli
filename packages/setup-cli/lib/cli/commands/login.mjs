@@ -1,3 +1,4 @@
+import path from "node:path";
 import process, { stdin } from "node:process";
 
 import {
@@ -9,10 +10,11 @@ import {
   resolveFireworksApiKeyValue,
 } from "../../keys/api-key.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig, writeGlobalConfig } from "../../config/global-config.mjs";
+import { claudePathsFor, deepseekPathsFor, deepseekRestoreOverrides, pathOverrideFlags, shellQuote } from "../../harness/context.mjs";
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
-import { codexConfigUsesKeyExport } from "../../harnesses/codex/core.mjs";
 import { claudeSettingsKeyCopy } from "../../harnesses/claude/key-helper.mjs";
-import { claudePathsFor } from "../../harness/context.mjs";
+import { codexConfigUsesKeyExport } from "../../harnesses/codex/core.mjs";
+import { DeepseekProfileClaimSkipError, readClaimedDeepseekKey } from "../../harnesses/deepseek/core.mjs";
 import { deleteSecret, hasSecret } from "../../keys/secret-store.mjs";
 import { connectedConfigFiles, syncBakedKeysAfterStore } from "../../keys/sync.mjs";
 import { identityLabel, verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
@@ -30,7 +32,7 @@ import {
   unsetAutoProviderKeys,
 } from "../../keys/auto-provider-keys.mjs";
 import { accent, check, link, withSpinner } from "../../ui/term.mjs";
-import { runBrowserSignIn, runInteractiveSignIn, runSsoBrowserFlow, signInSucceeded } from "../../auth/login/flows.mjs";
+import { runBrowserSignIn, runInteractiveSignIn, runSsoBrowserFlow } from "../../auth/login/flows.mjs";
 import {
   fail,
   loginNonInteractive,
@@ -158,6 +160,7 @@ async function runBrowserLogin(home, ctx) {
         signup: ctx.signup,
         selectAccount: ctx.selectAccount,
         pasteCode: ctx.pasteCode,
+        downloadToken: ctx.json && ctx.noOpen && !ctx.force ? process.env.NEXUS_DESKTOP_DL_TOKEN : undefined,
       },
     });
     if (report.signedIn) {
@@ -171,6 +174,7 @@ async function runBrowserLogin(home, ctx) {
         key: { id: keyId, name: keyName, created: !keyReused, ...(keyExpiresAt ? { expiresAt: keyExpiresAt } : {}) },
         reused: keyReused,
         ...(previousKey ? { previousKey } : {}),
+        ...(report.downloadTokenForwarded ? { downloadTokenForwarded: true } : {}),
       };
     }
     const code = JSON_ERROR_CODES[report.error?.code ?? ""] ?? "internal";
@@ -379,40 +383,51 @@ export async function runLoginCommand(ctx) {
 }
 
 /**
- * `nexus logout [--revoke] [--json] [--paste-code]`. Revoking the key browser
- * sign-in created takes the user's approval in the browser: a Nexus account's
- * through the web app (action=revoke; loopback, or paste-the-code over
- * SSH/WSL), a Fireworks Platform or SSO account's with a Cognito sign-in
- * token at a terminal. The key never deletes itself. --json never prompts on
- * the terminal and always tries to revoke (for a Nexus key it opens the
- * browser and waits for the approval; the loopback needs no terminal), then
- * prints one NDJSON line:
- *   {type: "result", ok: true, keyDeleted, warnings}   local state is cleared
- *   {type: "result", ok: false, error: {code: "keychain" | "internal", message}}
- * keyDeleted is false (with a warning when there was a key to delete) when it
- * couldn't be deleted on Fireworks (cancelled, failed, unsupported, or no
- * browser opened: then it doesn't wait for an approval). A key browser
- * sign-in didn't create (--with-token, --paste) is only removed from this
- * machine, with a warning that it stays active on Fireworks.
- * @param {import("../../harness/types.mjs").HarnessContext} ctx
- */
-/**
  * Connected harnesses keep their own copy of the key in their settings, and
  * logout leaves their routing alone: say so, and how to remove the copies.
  * A harness in `keyless` reads the stored key itself, so it holds no copy.
- * @param {Record<string, { enabled?: boolean, provider?: string }>} harnesses
+ * @param {string} home
+ * @param {import("../../config/global-config.mjs").HarnessConfigMap} harnesses
  * @param {Set<string>} [keyless]
+ * @param {string} [platform]
  */
-function bakedKeyCopiesNote(harnesses, keyless = new Set()) {
+async function bakedKeyCopiesNote(home, harnesses, keyless = new Set(), platform = process.platform) {
   const ids = Object.keys(harnesses).filter((id) => isEnabledFireworksHarness(harnesses, id) && !keyless.has(id));
+  const deepseekPaths = harnesses[HARNESS.DEEPSEEK]?.customPaths;
+  const deepseekCommands = new Set();
+  const resolvedHome = path.resolve(home);
+  const customHome = !process.env.HOME || resolvedHome !== path.resolve(process.env.HOME);
+  const homeFlag = customHome ? `--home ${shellQuote(resolvedHome)} ` : "";
+  const deepseekFallback = `${accent("nexus deepseek off")} (specify the original --config-path and, if used, --data-dir${customHome ? ", plus the original --home" : ""})`;
+  const claimNotes = new Set();
+  for (const overrides of deepseekRestoreOverrides(home, deepseekPaths, { includeAmbient: false })) {
+    const { settingsPath } = deepseekPathsFor({ home, ...overrides });
+    const key = await readClaimedDeepseekKey(settingsPath, { installationHome: home }).catch((error) => {
+      if (error instanceof DeepseekProfileClaimSkipError) claimNotes.add(error.message);
+      return "";
+    });
+    if (key) {
+      const flags = pathOverrideFlags({ ...overrides, configPath: settingsPath });
+      const command = /[\p{Cc}\p{Cf}]/u.test(homeFlag + flags) ? deepseekFallback
+        : platform === "win32"
+          ? `${deepseekFallback}. Settings path: ${JSON.stringify(settingsPath)}`
+            + (overrides.dataDir ? `; data directory: ${JSON.stringify(overrides.dataDir)}` : "")
+            + (customHome ? `; Nexus home: ${JSON.stringify(resolvedHome)}` : "")
+          : accent(`nexus deepseek off ${homeFlag}${flags}`);
+      deepseekCommands.add(command);
+    }
+  }
+  if (deepseekCommands.size && !ids.includes(HARNESS.DEEPSEEK)) ids.push(HARNESS.DEEPSEEK);
   if (!ids.length) {
-    return "";
+    return { line: "", claimNotes };
   }
   const names = ids.map((id) => HARNESS_COMMANDS.find((entry) => entry.command === id)?.name ?? id);
-  const commands = ids.map((id) => accent(`nexus ${id} off`)).join(", ");
-  return `Note: ${names.join(", ")} still ${ids.length === 1 ? "has" : "have"} a copy of the key in `
+  const commands = ids.flatMap((id) => id !== HARNESS.DEEPSEEK ? [accent(`nexus ${id} off`)]
+    : deepseekCommands.size ? [...deepseekCommands] : [deepseekFallback]).join(", ");
+  const line = `Note: ${names.join(", ")} still ${ids.length === 1 ? "has" : "have"} a copy of the key in `
     + `${ids.length === 1 ? "its" : "their"} settings and can keep using it until it is revoked. `
     + `To remove the ${ids.length === 1 ? "copy" : "copies"}: ${commands}`;
+  return { line, claimNotes };
 }
 
 /**
@@ -460,6 +475,25 @@ function keychainCopyLeftError() {
   );
 }
 
+/**
+ * `nexus logout [--revoke] [--json] [--paste-code]`. Revoking the key browser
+ * sign-in created takes the user's approval in the browser: a Nexus account's
+ * through the web app (action=revoke; loopback, or paste-the-code over
+ * SSH/WSL), a Fireworks Platform or SSO account's with a Cognito sign-in
+ * token at a terminal. The key never deletes itself. --json never prompts on
+ * the terminal and always tries to revoke (for a Nexus key it opens the
+ * browser and waits for the approval; the loopback needs no terminal), then
+ * prints one NDJSON line:
+ *   {type: "result", ok: true, keyDeleted, warnings}   local state is cleared
+ *   {type: "result", ok: false, error: {code: "usage" | "cancelled" | "keychain" | "internal", message}}
+ * keyDeleted is false (with a warning when there was a key to delete) when it
+ * couldn't be deleted on Fireworks (cancelled, failed, unsupported, or no
+ * browser opened: then it doesn't wait for an approval). A key browser
+ * sign-in didn't create (--with-token, --paste) is only removed from this
+ * machine, with a warning that it stays active on Fireworks.
+ * @param {import("../../harness/types.mjs").HarnessContext} ctx
+ * @param {object} [deps] injectable for tests
+ */
 export async function runLogoutCommand(ctx, {
   tty = stdin.isTTY,
   confirm = promptYesNo,
@@ -631,7 +665,7 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
     .filter((copy) => copy !== "unrouted");
   const claudeKeyless = claudeCopies.length > 0 && claudeCopies.every((copy) => copy === "none");
   const keyless = new Set([...(codexKeyless ? [HARNESS.CODEX] : []), ...(claudeKeyless ? [HARNESS.CLAUDE] : [])]);
-  const bakedLine = bakedKeyCopiesNote(config.harnesses ?? {}, keyless);
+  const { line: bakedLine, claimNotes } = await bakedKeyCopiesNote(home, config.harnesses ?? {}, keyless, ctx.platform);
 
   const savedProviderKeys = savedAutoProviderKeyStatus(config);
   const providersToClear = ["anthropic", "openai"].filter((provider) => savedProviderKeys[provider]);
@@ -655,6 +689,7 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
     if (bakedLine) {
       console.log(bakedLine);
     }
+    for (const note of claimNotes) console.warn(`Note: ${note}`);
     if (envNote) {
       console.log(envNote);
     }
@@ -733,6 +768,7 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   if (bakedLine) {
     console.log(bakedLine);
   }
+  for (const note of claimNotes) console.warn(`Note: ${note}`);
   if (envNote) {
     console.log(envNote);
   }

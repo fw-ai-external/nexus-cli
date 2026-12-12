@@ -375,9 +375,8 @@ export async function runClaudeUsageLive({
         // Highlight the agent you'd most likely switch TO, so → alone toggles:
         // from Main that's the first live subagent (empty id, resolved inside
         // the picker so subagents spawned during the meter are included); from
-        // a subagent it's Main. Highlighting the subagent already being tracked
-        // put the cursor on the one row nobody needs, and since Main sits above
-        // it in the list, getting back looked impossible without pressing ↑.
+        // a subagent it's Main. Highlighting the agent already being tracked
+        // would put the cursor on the one row nobody needs.
         initialId: current.kind === "main" ? "" : "main",
         trackingId: current.id,
         trackingLabel: current.label,

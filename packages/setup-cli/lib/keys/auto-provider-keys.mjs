@@ -190,8 +190,8 @@ export async function unsetAutoProviderKeys(home, providers, { stderr = false } 
     const names = listLabels(updated);
     say(`Removed ${keys} from ${names}. Restart ${updated.length === 1 ? names : "them"} to pick that up.`);
   }
-  for (const { id, label } of failed) {
-    say(`Couldn't update ${label}'s settings. Run ${accent(`nexus ${id} off`)}, then turn it on again.`);
+  for (const { id, label, recovery } of failed) {
+    say(`Couldn't update ${label}'s settings. ${recovery ?? `Run ${accent(`nexus ${id} off`)}, then turn it on again.`}`);
   }
   if (skipped.length) {
     const flags = providers.map((provider) => `--unset ${AUTO_PROVIDER_KEYS[provider].flag.slice(2)}`).join(" ");

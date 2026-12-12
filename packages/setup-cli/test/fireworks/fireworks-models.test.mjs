@@ -735,6 +735,10 @@ describe("fireworks-models serverless catalog", () => {
       assert.equal(persisted.pricingById.size, 0);
       assert.deepEqual(await loadRegisterableModels({ apiKey: "fw_test_key" }), { ids: ["auto"], available: true, served: true });
     }));
+    await withPlanTier("PRO", () => withEnvVar("NEXUS_TEST_PLAN_ALLOW_MODEL_CHOICE", "1", () => withSeededCatalogCache(fetchImpl, async () => {
+      const loaded = await loadServerlessCatalog({ apiKey: "fw_test_key", refresh: true });
+      assert.ok(loaded.catalog.some((entry) => entry.shortId === "glm-5p2"), "a Pro plan with allowModelChoice keeps the full catalog");
+    })));
     await withPlanTier("ENTERPRISE", () => withSeededCatalogCache(fetchImpl, async () => {
       const loaded = await loadServerlessCatalog({ apiKey: "fw_test_key", refresh: true });
       assert.ok(loaded.catalog.some((entry) => entry.shortId === "glm-5p2"), "other plans keep the full catalog");

@@ -52,7 +52,7 @@ export const CREDIT_STANDING_LOCK_TTL_MS = 60_000;
 /** Upper bound on gateway reads during a refresh. */
 export const CREDIT_STANDING_FETCH_TIMEOUT_MS = 5_000;
 /** Upper bound on gateway reads in interactive CLI commands (`usage`, `status`). */
-export const CREDIT_STANDING_CLI_TIMEOUT_MS = 3_000;
+const CREDIT_STANDING_CLI_TIMEOUT_MS = 3_000;
 /** Maximum JSON response body buffered from gateway endpoints (256 KiB). */
 export const MAX_CREDIT_RESPONSE_BYTES = 256 * 1024;
 

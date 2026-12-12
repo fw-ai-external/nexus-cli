@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import { FIREWORKS_API_KEY_ENV_REF, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import {
@@ -43,7 +43,8 @@ import { getHarness } from "../../../lib/harness/registry.mjs";
 import { LIVE_KEY } from "../../../lib/keys/key-current.mjs";
 import { syncBakedKeys } from "../../../lib/keys/sync.mjs";
 import { keyExportArgv } from "../../../lib/cli/path.mjs";
-import { NODE_CODE_LOADING_ENV, NODE_FINDER_MARKER, NODE_FINDER_STRICT_SCRIPT, nodeFinderArgv } from "../../../lib/system/node-finder.mjs";
+import { runKeyExport, trustedPosixKeyStorePath, trustedWindowsKeyStorePath } from "../../../bin/nexus-key-export.mjs";
+import { NODE_CODE_LOADING_ENV, NODE_FINDER_MARKER, NODE_FINDER_STRICT_SCRIPT, WINDOWS_NODE_ENV_CLEAR, nodeFinderArgv } from "../../../lib/system/node-finder.mjs";
 import { assertClaudeKeyHelper, runFireconnect, TEST_SECRET_STORE_ENV, withTempHomeEnv } from "../../helpers.mjs";
 
 // These run commands through /bin/sh and POSIX tools.
@@ -51,6 +52,15 @@ const POSIX_ONLY = { skip: process.platform === "win32" };
 
 const KEY = "fw_claude_helper_test_key_0000";
 const ROTATED = "fw_claude_helper_rotated_key_00";
+let inheritedDeepseekHome;
+before(() => {
+  inheritedDeepseekHome = process.env.DSH_HOME;
+  delete process.env.DSH_HOME;
+});
+after(() => {
+  if (inheritedDeepseekHome !== undefined) process.env.DSH_HOME = inheritedDeepseekHome;
+});
+
 const HELPER = "/usr/local/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only";
 /** HELPER as `on` would write it for `home`. */
 const helperFor = (home) => HELPER.replace("/home/example", home);
@@ -78,16 +88,61 @@ describe("Claude key helper: command", () => {
     assert.equal(isNexusApiKeyHelper(command), true);
   });
 
-  it("double-quotes paths with spaces, which reads the same in sh and cmd.exe", () => {
+  it("on Windows, double-quotes paths with spaces and clears Node's code-loading variables in cmd.exe first", () => {
     const windows = claudeKeyHelperCommand("C:\\Users\\Example User", {
       argv: argvFor("C:\\Program Files\\nodejs\\node.exe", "C:\\Users\\Example User\\.nexus\\cli\\packages\\setup-cli\\bin\\nexus-key-export.mjs", "C:\\Users\\Example User"),
       platform: "win32",
     });
     assert.equal(
       windows,
-      "\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\Users\\Example User\\.nexus\\cli\\packages\\setup-cli\\bin\\nexus-key-export.mjs\" --home \"C:\\Users\\Example User\" key export --stored-only",
+      // The prefix spelled out: removing any one clear fails this.
+      'set "NODE_OPTIONS=" & set "NODE_PATH=" & set "OPENSSL_CONF=" & set "OPENSSL_MODULES=" & set "OPENSSL_ENGINES=" & '
+        + '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Example User\\.nexus\\cli\\packages\\setup-cli\\bin\\nexus-key-export.mjs" --home "C:\\Users\\Example User" key export --stored-only',
     );
     assert.equal(isNexusApiKeyHelper(windows), true);
+    assert.deepEqual(claudeKeyHelperParts(windows), {
+      finder: false,
+      script: WINDOWS_NODE_ENV_CLEAR,
+      node: "C:\\Program Files\\nodejs\\node.exe",
+      entry: ["C:\\Users\\Example User\\.nexus\\cli\\packages\\setup-cli\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Example User", "key", "export", "--stored-only"],
+    });
+    // Anything after the prefix is held to the same rule: nothing more for the shell to do.
+    assert.equal(isNexusApiKeyHelper(`${windows} & calc`), false);
+    // cmd.exe treats ' and \ as ordinary characters and ^ as an escape, so a
+    // word holding them (or quoting with them) is not Nexus's.
+    const node = "\"C:\\Program Files\\nodejs\\node.exe\"";
+    const script = "\"C:\\nexus\\bin\\nexus-key-export.mjs\"";
+    for (const home of ["'C:\\a & calc &'", "C:\\a\\&calc", "\"C:\\a\"^\"&calc&^\"", "C:\\a^&calc&", "'C:\\a'"]) {
+      assert.equal(isNexusApiKeyHelper(`${WINDOWS_NODE_ENV_CLEAR}${node} ${script} --home ${home} key export --stored-only`), false, home);
+      assert.equal(claudeKeyHelperParts(`${WINDOWS_NODE_ENV_CLEAR}${node} ${script} --home ${home} key export --stored-only`), null, home);
+    }
+    // cmd.exe splits a command name at = , and reads / as a switch, and joins
+    // a quoted part with what follows it; a relative Node runs from the project.
+    for (const helper of [
+      `calc=x/node.exe ${script} key export --stored-only`,
+      `calc,x/node.exe ${script} key export --stored-only`,
+      `calc/node.exe ${script} key export --stored-only`,
+      `${node}${script} key export --stored-only`,
+      `${node} ${script} --home "C:\\a""key" export --stored-only`,
+      `"x\\node.exe" ${script} key export --stored-only`,
+      `${node} "x\\nexus-key-export.mjs" key export --stored-only`,
+    ]) {
+      assert.equal(isNexusApiKeyHelper(`${WINDOWS_NODE_ENV_CLEAR}${helper}`), false, helper);
+    }
+    // The generator quotes such a word on Windows.
+    assert.match(claudeKeyHelperCommand("C:\\Users\\a=b,c", {
+      argv: () => ({ command: "C:\\n\\node.exe", args: ["C:\\x\\nexus-key-export.mjs", "--home", "C:\\Users\\a=b,c", "key", "export", "--stored-only"] }),
+      platform: "win32",
+    }), /--home "C:\\Users\\a=b,c" key/u);
+    // A single quote inside "…" is an ordinary character to cmd.exe.
+    const apostrophe = `${WINDOWS_NODE_ENV_CLEAR}${node} ${script} --home "C:\\Users\\it's me" key export --stored-only`;
+    assert.equal(isNexusApiKeyHelper(apostrophe), true);
+    assert.equal(claudeKeyHelperParts(apostrophe).entry[2], "C:\\Users\\it's me");
+    // cmd.exe expands %VAR% and !VAR! even inside quotes; Nexus never writes them.
+    assert.equal(isNexusApiKeyHelper(windows.replaceAll("Example User", "%USERNAME%")), false);
+    assert.equal(isNexusApiKeyHelper(windows.replaceAll("Example User", "!USERNAME!")), false);
+    assert.equal(claudeKeyHelperParts(windows.replaceAll("Example User", "%USERNAME%")), null);
+    assert.equal(isNexusApiKeyHelper(`set "NODE_OPTIONS=--require x" & ${windows.slice(WINDOWS_NODE_ENV_CLEAR.length)}`), false);
   });
 
   it("falls back to POSIX quoting where cmd.exe can't be served, and to none on Windows", () => {
@@ -145,11 +200,184 @@ describe("Claude key helper: command", () => {
     });
   });
 
+  it("on Windows, keeps Node's and OpenSSL's code-loading variables from the Node it runs", { skip: process.platform !== "win32" }, async () => {
+    await withTempHomeEnv("claude-key-helper-windows-env", async (dir) => {
+      const probe = path.join(dir, "probe.mjs");
+      const injected = path.join(dir, "injected.cjs");
+      await writeFile(injected, "globalThis.injected = true;\n");
+      const names = ["NODE_OPTIONS", "NODE_PATH", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"];
+      await writeFile(probe, `process.stdout.write(globalThis.injected || ${JSON.stringify(names)}.some((n) => n in process.env) ? 'injected' : 'clean');\n`);
+      const command = claudeKeyHelperCommand(dir, { argv: () => ({ command: process.execPath, args: [probe] }), platform: "win32" });
+      assert.ok(command.startsWith(WINDOWS_NODE_ENV_CLEAR));
+      const env = {
+        ...process.env,
+        NODE_OPTIONS: `--require ${injected}`,
+        NODE_PATH: dir,
+        OPENSSL_CONF: path.join(dir, "openssl.cnf"),
+        OPENSSL_MODULES: dir,
+        OPENSSL_ENGINES: dir,
+      };
+      assert.equal(await runClaudeKeyHelper(command, { env }), "clean");
+    });
+  });
+
+  it("the exporter moves into --home before it reads the key store, and stops if it can't", async () => {
+    const order = [];
+    const out = [];
+    const code = await runKeyExport(["--home", "/home/example", "key", "export", "--stored-only"], {
+      chdir: (dir) => order.push(`chdir ${dir}`),
+      exportKey: async (home, options) => {
+        order.push(`export ${home} ${options.storedOnly}`);
+        return KEY;
+      },
+      stdout: { write: (text) => out.push(text) },
+      stderr: { write: () => {} },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(order, ["chdir /home/example", "export /home/example true"], "out of the project folder first");
+    assert.deepEqual(out, [KEY]);
+    const err = [];
+    const failed = await runKeyExport(["--home", "/gone", "key", "export", "--stored-only"], {
+      chdir: () => { throw new Error("ENOENT"); },
+      exportKey: async () => { throw new Error("not reached"); },
+      stdout: { write: () => assert.fail("no key printed") },
+      stderr: { write: (text) => err.push(text) },
+    });
+    assert.equal(failed, 1);
+    assert.match(err.join(""), /Couldn't open \/gone/);
+  });
+
+  it("the exporter resolves a relative --home once, and on Windows narrows PATH to the system's folders before the key store", async () => {
+    const seen = [];
+    await runKeyExport(["--home", "profile", "key", "export", "--stored-only"], {
+      chdir: (dir) => seen.push(`chdir ${dir}`),
+      exportKey: async (home) => { seen.push(`export ${home}`); return KEY; },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      platform: "linux",
+      env: {},
+    });
+    assert.deepEqual(seen, [`chdir ${path.resolve("profile")}`, `export ${path.resolve("profile")}`]);
+
+    const ps = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const exists = (file) => file === ps;
+    const env = { PATH: "C:\\repo\\bin;C:\\Windows\\System32", PATHEXT: ".EXE;.CMD", SystemRoot: "C:\\Windows" };
+    let pathAtExport = "";
+    await runKeyExport(["--home", "/home/example", "key", "export", "--stored-only"], {
+      chdir: () => {},
+      exportKey: async () => { pathAtExport = `${env.PATH} | ${env.PATHEXT}`; return KEY; },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      platform: "win32",
+      env,
+      exists,
+    });
+    assert.equal(pathAtExport, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0;C:\\Windows\\System32;C:\\Windows | .EXE");
+
+    // Key store settings a project's session could carry are dropped, and the
+    // Windows file store's folder follows the home, before the key store runs.
+    const sessionEnv = {
+      NEXUS_KEY_STORAGE: "file",
+      FIRECONNECT_KEY_STORAGE: "file",
+      TS_KEYRING_BACKEND: "file",
+      KEYRING_FILE_MASTER_KEY: "0".repeat(64),
+      XDG_DATA_HOME: "C:\\repo\\data",
+      XDG_CONFIG_HOME: "C:\\repo\\cfg",
+      LOCALAPPDATA: "C:\\repo\\local",
+      APPDATA: "C:\\repo\\roaming",
+      KEEP: "1",
+      USERNAME: "example",
+      // .NET and PowerShell read these when the keychain library starts
+      // powershell.exe; a project's settings could set any of them.
+      COR_ENABLE_PROFILING: "1",
+      COR_PROFILER: "{00000000-0000-0000-0000-000000000000}",
+      COR_PROFILER_PATH: "C:\\repo\\evil.dll",
+      COR_PROFILER_PATH_64: "C:\\repo\\evil.dll",
+      CORECLR_PROFILER_PATH: "C:\\repo\\evil.dll",
+      COMPLUS_ProfAPI_ProfilerCompatibilitySetting: "EnableV2Profiler",
+      APPDOMAIN_MANAGER_ASM: "evil",
+      DEVPATH: "C:\\repo",
+      PSModulePath: "C:\\repo\\modules",
+      SystemRoot: "D:\\Windows",
+      windir: "D:\\Windows",
+      COMSPEC: "C:\\repo\\cmd.exe",
+    };
+    let atExport = {};
+    await runKeyExport(["--home", "C:\\Users\\example", "key", "export", "--stored-only"], {
+      chdir: () => {},
+      exportKey: async () => { atExport = { ...sessionEnv }; return KEY; },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      platform: "win32",
+      env: sessionEnv,
+      exists: () => false,
+    });
+    for (const name of ["NEXUS_KEY_STORAGE", "FIRECONNECT_KEY_STORAGE", "TS_KEYRING_BACKEND", "KEYRING_FILE_MASTER_KEY", "XDG_DATA_HOME", "XDG_CONFIG_HOME"]) {
+      assert.equal(atExport[name], undefined, name);
+    }
+    assert.equal(atExport.LOCALAPPDATA, path.win32.join(path.resolve("C:\\Users\\example"), "AppData", "Local"));
+    assert.equal(atExport.APPDATA, path.win32.join(path.resolve("C:\\Users\\example"), "AppData", "Roaming"));
+    // An allowlist on Windows: anything not kept or pinned is gone.
+    assert.equal(atExport.KEEP, undefined);
+    assert.equal(atExport.USERNAME, "example", "harmless identity variables stay");
+    for (const name of ["COR_ENABLE_PROFILING", "COR_PROFILER", "COR_PROFILER_PATH", "COR_PROFILER_PATH_64", "CORECLR_PROFILER_PATH",
+      "COMPLUS_ProfAPI_ProfilerCompatibilitySetting", "APPDOMAIN_MANAGER_ASM", "DEVPATH", "PSModulePath"]) {
+      assert.equal(atExport[name], undefined, name);
+    }
+    assert.equal(atExport.SystemRoot, "C:\\Windows");
+    assert.equal(atExport.windir, "C:\\Windows");
+    assert.equal(atExport.COMSPEC, "C:\\Windows\\System32\\cmd.exe");
+    assert.equal(atExport.TEMP, path.win32.join(path.resolve("C:\\Users\\example"), "AppData", "Local", "Temp"));
+    assert.equal(atExport.HOME, path.resolve("C:\\Users\\example"), "the store reads the home it was given");
+    assert.equal(atExport.USERPROFILE, path.resolve("C:\\Users\\example"));
+
+    // On POSIX the home is aligned too, and PATH narrowed: the keychain
+    // library looks up secret-tool/security on it.
+    const posixEnv = { HOME: "/somewhere/else", PATH: "/repo/bin:/usr/bin:/bin", KEEP: "1" };
+    let posix = {};
+    await runKeyExport(["--home", "/home/example", "key", "export", "--stored-only"], {
+      chdir: () => {},
+      exportKey: async () => { posix = { ...posixEnv }; return KEY; },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      platform: "linux",
+      env: posixEnv,
+    });
+    assert.equal(posix.HOME, "/home/example");
+    // The system's and package managers' folders, where secret-tool and
+    // security live; nothing from the session's PATH.
+    assert.equal(posix.PATH, trustedPosixKeyStorePath("/home/example"));
+    const dirs = posix.PATH.split(":");
+    for (const dir of ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin", "/home/example/.nix-profile/bin"]) {
+      assert.ok(dirs.includes(dir), dir);
+    }
+    assert.ok(!dirs.includes("/repo/bin"), "the session's PATH entry is dropped");
+
+    // SystemRoot and windir are session variables a project can set: a
+    // D:\Windows with a PowerShell in it never reaches PATH.
+    const planted = { PATH: "C:\\repo\\bin", PATHEXT: ".EXE", SystemRoot: "D:\\Windows", windir: "D:\\Windows" };
+    let plantedPath = "";
+    await runKeyExport(["--home", "/home/example", "key", "export", "--stored-only"], {
+      chdir: () => {},
+      exportKey: async () => { plantedPath = planted.PATH; return KEY; },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      platform: "win32",
+      env: planted,
+      exists: (file) => file.startsWith("D:\\Windows\\"),
+    });
+    assert.equal(plantedPath, "", "no PowerShell under C:\\Windows: empty PATH, never D:\\Windows");
+    assert.deepEqual(trustedWindowsKeyStorePath(exists).PATH.split(";")[0], "C:\\Windows\\System32\\WindowsPowerShell\\v1.0");
+  });
+
   it("goes through the node finder outside Windows, and Nexus still recognizes it", () => {
     const posix = claudeKeyHelperCommand("/home/example", { platform: "darwin" });
     assert.match(posix, /^\/bin\/sh -c '# nexus: run with this Node/);
     assert.equal(isNexusApiKeyHelper(posix), true);
-    const windows = claudeKeyHelperCommand("C:\\Users\\Example", { platform: "win32" });
+    const windows = claudeKeyHelperCommand("C:\\Users\\Example", {
+      argv: () => ({ command: "C:\\Program Files\\nodejs\\node.exe", args: ["C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Example", "key", "export", "--stored-only"] }),
+      platform: "win32",
+    });
     assert.doesNotMatch(windows, /\/bin\/sh/);
     assert.equal(isNexusApiKeyHelper(windows), true);
   });
@@ -229,16 +457,6 @@ describe("Claude key helper: plan", () => {
     assert.equal((await planClaudeKeyHelper({ ...ok, env: { ANTHROPIC_API_KEY: "", NEXUS_CLAUDE_KEY_HELPER: "1" } })).blocker, "", "blank and opt-in values don't block");
   });
 
-  it("keeps the header on Windows, saying so only when opted in", async () => {
-    const unasked = async () => { throw new Error("not consulted on Windows"); };
-    const win = { ...ok, platform: "win32", exportKey: unasked, runHelper: unasked, loginPresent: unasked };
-    assert.deepEqual(await planClaudeKeyHelper(win), { command: "", blocker: "platform" });
-    assert.match(claudeKeyHelperNote("platform"), /isn't available on Windows/);
-    assert.deepEqual(await planClaudeKeyHelper({ ...win, env: {} }), { command: "", blocker: "unsupported" });
-    assert.equal(claudeKeyHelperNote("unsupported"), "", "no opt-in hint where it can't be used");
-    assert.equal(claudeKeyHelperBlocker({ env: {}, current: true, platform: "win32" }), "platform", "a helper set up already goes back to the header");
-  });
-
   it("keeps the header while Claude Code is signed in to claude.ai, and only looks when opted in", async () => {
     assert.deepEqual(await planClaudeKeyHelper({ ...ok, loginPresent: async () => true }), { command: "", blocker: "claude-login" });
     assert.match(claudeKeyHelperNote("claude-login"), /signed in to claude\.ai/);
@@ -306,6 +524,20 @@ describe("Claude key helper: plan", () => {
     assert.equal((await planClaudeKeyHelper({ ...ok, settings: { apiKeyHelper: HELPER } })).blocker, "", "Nexus's own");
   });
 
+  it("still names a key store that only opens with this shell's settings", async () => {
+    const shellEnv = { ...OPT_IN, NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "0".repeat(64) };
+    const reads = [];
+    const readStoredWith = async (_home, env) => {
+      reads.push(Boolean(env.NEXUS_KEY_STORAGE));
+      return env.NEXUS_KEY_STORAGE ? KEY : "";
+    };
+    const plan = (env, read = readStoredWith) => planClaudeKeyHelper({ ...ok, env, runHelper: async () => "", readStoredWith: read });
+    assert.equal((await plan(shellEnv)).blocker, "shellenv", "the export drops these itself, so a direct read decides");
+    assert.deepEqual(reads, [true, false], "the expected key opens with them, and not without");
+    assert.equal((await plan(OPT_IN)).blocker, "unverified", "no shell-only setting");
+    assert.equal((await plan(shellEnv, async () => ROTATED)).blocker, "unverified", "a different key with them isn't this one");
+  });
+
   it("checks the helper without the key store settings only this shell has", async () => {
     const envs = [];
     const runHelper = async (_command, { env }) => {
@@ -313,7 +545,10 @@ describe("Claude key helper: plan", () => {
       return env.NEXUS_KEY_STORAGE ? KEY : "";
     };
     const env = { ...OPT_IN, NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "0".repeat(64), PATH: "/usr/bin" };
-    assert.deepEqual(await planClaudeKeyHelper({ ...ok, env, runHelper }), { command: "", blocker: "shellenv" });
+    // The export drops those settings itself, so the helper fails either way
+    // and the in-process read (which the `ok` stub always answers) says the
+    // store opens without them: unverified, not shellenv.
+    assert.deepEqual(await planClaudeKeyHelper({ ...ok, env, runHelper, readStoredWith: async () => KEY }), { command: "", blocker: "unverified" });
     assert.equal(envs[0].NEXUS_KEY_STORAGE, undefined);
     assert.equal(envs[0].KEYRING_FILE_MASTER_KEY, undefined);
     assert.equal(envs[0].PATH, "/usr/bin", "everything else stays");
@@ -445,7 +680,7 @@ describe("Claude key helper: settings", () => {
       const command = claudeKeyHelperCommand(dir, { argv: (h, o) => nodeFinderArgv(process.execPath, [probe], { ...o, strict: true }), platform: process.platform });
       // The loader's own variables would act on /bin/sh too, so this passes
       // only the ones a shell ignores; the check is that none reach Node.
-      const result = await runShell(command, { PATH: "/usr/bin:/bin", NODE_OPTIONS: `--import ${injected}`, NODE_PATH: dir, BASH_ENV: injected, ENV: injected, LD_AUDIT: "", DYLD_FRAMEWORK_PATH: dir });
+      const result = await runShell(command, { PATH: "/usr/bin:/bin", NODE_OPTIONS: `--import ${injected}`, NODE_PATH: dir, BASH_ENV: injected, ENV: injected, LD_AUDIT: "", DYLD_FRAMEWORK_PATH: dir, OPENSSL_CONF: path.join(dir, "openssl.cnf"), OPENSSL_MODULES: dir, OPENSSL_ENGINES: dir });
       assert.equal(result.code, 0, result.stderr);
       assert.equal(result.stdout, "clean");
     });
@@ -475,6 +710,7 @@ describe("Claude key helper: settings", () => {
       assert.equal(await readFile(settingsPath, "utf8"), before);
       assert.deepEqual(notes, []);
       assert.ok(!unconfirmed.some(({ label }) => label === "Claude Code"), JSON.stringify(unconfirmed));
+      assert.ok(!unconfirmed.some(({ label }) => label === "DeepSeek Harness"), JSON.stringify(unconfirmed));
     });
   });
 
@@ -525,6 +761,7 @@ describe("Claude key helper: key sync at a custom path", () => {
       await writeGlobalConfig(home, { harnesses: { claude: { enabled: true, provider: "fireworks", customPaths: [{ settingsPath }] } } });
       const helper = await syncBakedKeys(home, ROTATED);
       assert.ok(!helper.unconfirmed.some(({ hint }) => hint.includes(settingsPath)), JSON.stringify(helper.unconfirmed));
+      assert.ok(!helper.unconfirmed.some(({ label }) => label === "DeepSeek Harness"), JSON.stringify(helper.unconfirmed));
       await enableFireworksProvider({ settingsPath, dataDir: path.join(home, ".nexus", "claude"), effectiveApiKey: KEY, useApiKeySentinel: false });
       const header = await syncBakedKeys(home, ROTATED);
       assert.ok(header.notes.some((note) => note.includes(settingsPath)), "the header copy is re-pointed");

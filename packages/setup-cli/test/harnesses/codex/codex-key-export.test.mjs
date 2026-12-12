@@ -1,5 +1,6 @@
-import { mkdtemp, readFile, writeFile, mkdir } from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { chmod, mkdtemp, readFile, realpath, writeFile, mkdir } from "node:fs/promises";
+import childProcess, { execFile } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import os from "node:os";
 import process from "node:process";
@@ -54,14 +55,18 @@ import {
   reapplyCodexOnUpgrade,
 } from "../../../lib/harnesses/codex/upgrade-reon.mjs";
 import { parseToml } from "../../../lib/harnesses/codex/toml.mjs";
+import { configuredCodexUltrafastServer } from "../../../lib/harnesses/codex/ultrafast-patch.mjs";
 import { keyExportArgv } from "../../../lib/cli/path.mjs";
 import { parseKeyExportArgs } from "../../../bin/nexus-key-export.mjs";
 import { FIREWORKS_API_KEY_KEYCHAIN_REF, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import { getHarness } from "../../../lib/harness/registry.mjs";
 import { LIVE_KEY } from "../../../lib/keys/key-current.mjs";
-import { otherCodexDesktopApps } from "../../../lib/harnesses/codex/stock-models.mjs";
+import { installedCodexDesktopVersions, installedCodexVersion, codexDesktopApps } from "../../../lib/harnesses/codex/stock-models.mjs";
+import { codexUltrafastInstall } from "../../../lib/harnesses/codex/ultrafast.mjs";
 import { syncBakedKeys } from "../../../lib/keys/sync.mjs";
 import { runFireconnect, seedKeychainConfig, TEST_SECRET_STORE_ENV, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
+
+delete process.env.DSH_HOME;
 
 const KEY = "fw_test_key_12345";
 const EXPORT = Object.freeze({
@@ -268,59 +273,109 @@ describe("Codex key export: config shape", () => {
       seen.push(env);
       return env.KEYRING_FILE_MASTER_KEY ? KEY : "";
     };
-    const plan = (env) => planCodexKeyExport({
+    // The export drops shell-only settings itself, so the planner reads the
+    // key directly, with and without them.
+    const reads = [];
+    const shellStore = async (_home, env) => {
+      reads.push(Boolean(env.KEYRING_FILE_MASTER_KEY));
+      return env.KEYRING_FILE_MASTER_KEY ? KEY : "";
+    };
+    const plan = (env, readStoredWith = shellStore) => planCodexKeyExport({
       home: "/home/example", effectiveKey: KEY, baseUrl: "https://api.fireworks.ai/inference/v1", env,
       versions: async () => ({ cli: "0.172.0" }), argv: () => EXPORT, runExport, gatewayStatus: async () => "accepted",
+      readStoredWith,
     });
     assert.deepEqual(await plan(shellEnv), { keyExport: null, blocker: "shellenv" });
     assert.equal(seen[0].KEYRING_FILE_MASTER_KEY, undefined, "first run as Codex started outside the shell would");
+    assert.deepEqual(reads, [true, false], "the key opens with the shell's settings, and not without");
     assert.match(codexKeyInConfigNote("shellenv"), /KEYRING_FILE_MASTER_KEY/);
     seen.length = 0;
+    reads.length = 0;
     assert.deepEqual(await plan({ PATH: "/usr/bin" }), { keyExport: null, blocker: "unstored" });
     assert.equal(seen.length, 1, "no second run without shell-only settings");
+    assert.deepEqual(reads, [], "nothing read without a shell-only setting");
+    // A common XDG setting with nothing stored is unstored, not shellenv.
+    assert.deepEqual(await plan({ PATH: "/usr/bin", XDG_CONFIG_HOME: "/x" }, async () => ""), { keyExport: null, blocker: "unstored" });
   });
 
   it("counts every desktop app that shares Codex's config", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "fc-codex-apps-"));
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "fc-codex-apps-")));
     const home = path.join(root, "home");
     const bundled = path.join(root, "Applications", "Codex.app", "Contents", "Resources", "codex-cli", "bin", "codex");
-    await mkdir(path.dirname(bundled), { recursive: true });
+    await mkdir(path.dirname(bundled), { recursive: true, mode: 0o755 });
     await writeFile(bundled, "#!/bin/sh\n", { mode: 0o755 });
-    await mkdir(path.join(home, "Applications", "Codex.app"), { recursive: true });
+    await mkdir(path.join(home, "Applications", "Codex.app"), { recursive: true, mode: 0o755 });
     const personalChatgpt = path.join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
-    await mkdir(path.dirname(personalChatgpt), { recursive: true });
+    await mkdir(path.dirname(personalChatgpt), { recursive: true, mode: 0o755 });
     await writeFile(personalChatgpt, "#!/bin/sh\n", { mode: 0o755 });
     assert.deepEqual(
-      otherCodexDesktopApps(home, { platform: "darwin", root }),
-      [bundled, "", personalChatgpt],
-      "every copy, including a second ChatGPT app; a bundle with no known binary counts as unreadable",
+      codexDesktopApps(home, { platform: "darwin", root }),
+      process.platform === "win32" ? ["", "", ""] : [bundled, "", ""],
+      "every copy counts; a per-user bundle is unreadable even when its binary exists",
     );
     await mkdir(path.join(home, "AppData", "Local", "Packages", "OpenAI.Codex_abc123"), { recursive: true });
     const installed = path.join(home, "AppData", "Local", "Programs", "OpenAI", "Codex", "bin", "codex.exe");
     await mkdir(path.dirname(installed), { recursive: true });
     await writeFile(installed, "");
-    assert.deepEqual(otherCodexDesktopApps(home, { platform: "win32", root, env: {} }), ["", installed]);
+    assert.deepEqual(codexDesktopApps(home, { platform: "win32", root, env: {} }), ["", ""]);
     await mkdir(path.join(home, "AppImages"), { recursive: true });
     await writeFile(path.join(home, "AppImages", "Codex-1.0.AppImage"), "");
-    assert.deepEqual(otherCodexDesktopApps(home, { platform: "linux", root, env: { PATH: "" } }), [""]);
+    assert.deepEqual(codexDesktopApps(home, { platform: "linux", root, env: { PATH: "" } }), [""]);
     const bin = path.join(root, "bin");
     await mkdir(bin, { recursive: true });
     await writeFile(path.join(bin, "chatgpt"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     assert.deepEqual(
-      otherCodexDesktopApps(path.join(root, "nobody"), { platform: "linux", root: path.join(root, "none"), env: { PATH: bin } }),
+      codexDesktopApps(path.join(root, "nobody"), { platform: "linux", root: path.join(root, "none"), env: { PATH: bin } }),
       [""],
       "a `chatgpt` command counts, unreadable (it is never run)",
     );
-    assert.deepEqual(otherCodexDesktopApps(path.join(root, "nobody"), { platform: "linux", root: path.join(root, "none"), env: { PATH: "" } }), []);
+    assert.deepEqual(codexDesktopApps(path.join(root, "nobody"), { platform: "linux", root: path.join(root, "none"), env: { PATH: "" } }), []);
+    assert.deepEqual(codexDesktopApps("", { platform: "linux", root, env: { PATH: bin } }), []);
+    const localAppData = path.join(home, "AppData", "Local");
+    const windows = { platform: "win32", root, env: {
+      LOCALAPPDATA: process.platform === "win32" ? localAppData : `/${localAppData}`,
+    } };
+    assert.deepEqual(codexDesktopApps(path.join(root, "nobody"), windows), ["", ""]);
+    assert.deepEqual(codexDesktopApps("", windows), []);
+    assert.deepEqual(codexDesktopApps("", { platform: "darwin", root }),
+      process.platform === "win32" ? [""] : [bundled]);
     const versions = await installedCodexVersions(home, {
       env: {},
       cliVersion: async () => "0.172.0",
-      appCommand: () => "",
-      otherApps: () => [bundled, ""],
-      binaryVersion: async (bin) => (bin === bundled ? "0.168.0" : ""),
+      cliCommand: () => "",
+      desktopVersions: async () => ["0.168.0", ""],
     });
     assert.deepEqual(versions.otherApps, ["0.168.0", ""]);
     assert.equal(codexKeyExportBlocker({ ...versions, env: {} }), "old", "the known old app decides");
+  });
+
+  it("reads trusted desktop versions in an isolated home and reports untrusted versions as unknown", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-export-desktop-version-", async (fixture) => {
+      const root = await realpath(fixture);
+      t.mock.method(os, "userInfo", () => ({ homedir: root }));
+      const previousKey = process.env.FIREWORKS_API_KEY;
+      process.env.FIREWORKS_API_KEY = KEY;
+      t.after(() => {
+        if (previousKey === undefined) delete process.env.FIREWORKS_API_KEY;
+        else process.env.FIREWORKS_API_KEY = previousKey;
+      });
+      const bin = path.join(root, "Applications", "Codex.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await writeFile(bin, [
+        "#!/bin/sh",
+        '[ "$1" = "--version" ] && [ "$HOME" = "$CODEX_HOME" ] && [ "$(cd "$HOME" && pwd -P)" = "$(pwd -P)" ] || exit 1',
+        '[ ! -e "$HOME/auth.json" ] && [ -z "$FIREWORKS_API_KEY" ] || exit 1',
+        'printf "codex-cli 0.172.0\\n"',
+      ].join("\n"), { mode: 0o755 });
+      await writeFile(path.join(root, "auth.json"), "example-auth");
+      const options = { root, platform: "darwin" };
+      assert.deepEqual(await installedCodexDesktopVersions(options), ["0.172.0"]);
+      await chmod(bin, 0o775);
+      assert.deepEqual(await installedCodexDesktopVersions(options), [""]);
+      await chmod(bin, 0o755);
+      await chmod(path.join(root, "Applications"), 0o775);
+      assert.deepEqual(await installedCodexDesktopVersions(options), [""]);
+    });
   });
 
   it("probes the gateway the way Codex sends an exported key, and makes no request it shouldn't", async () => {
@@ -531,6 +586,64 @@ describe("Codex key export: config shape", () => {
 });
 
 describe("Codex key export: on, refresh, off", () => {
+  it("does not start a login shell for key export or the Ultrafast footer", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHomeEnv("codex-no-login-profile-", async (fixture) => {
+      const home = await realpath(fixture);
+      t.mock.method(os, "userInfo", () => ({ homedir: home, shell: "/bin/sh", username: "example-user" }));
+      const env = { HOME: home, PATH: home };
+      const spawn = t.mock.method(childProcess, "spawn", () => { throw new Error("unexpected subprocess"); });
+      syncBuiltinESMExports();
+      try {
+        const cliVersion = t.mock.fn(async () => "0.172.0");
+        assert.deepEqual(await installedCodexVersions(home, { env, cliVersion, cliCommand: () => "", desktopVersions: async () => [] }),
+          { cliVersions: ["0.172.0"], otherApps: [] });
+        assert.deepEqual(cliVersion.mock.calls[0].arguments, [{ env, command: "" }]);
+        assert.equal(await codexUltrafastInstall({ env }), null);
+        assert.equal(spawn.mock.callCount(), 0);
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("keeps the key in config.toml when the detected Codex version is unknown", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHomeEnv("codex-key-export-unknown-", async (fixture) => {
+      const home = await realpath(fixture);
+      t.mock.method(os, "userInfo", () => ({ homedir: home }));
+      for (const dir of [".local", "project"]) {
+        const bin = path.join(home, dir, "bin");
+        await mkdir(bin, { recursive: true, mode: 0o755 });
+        await writeFile(path.join(bin, "codex"), [
+          "#!/bin/sh",
+          'printf "codex-cli 0.172.0\\n"',
+        ].join("\n"), { mode: 0o755 });
+      }
+      const env = { PATH: path.join(home, "project", "bin") };
+      const resolverOptions = { platform: "linux", root: home };
+      const versions = (dir) => installedCodexVersions(dir, {
+        env,
+        cliVersion: (options) => installedCodexVersion({ ...options, resolverOptions }),
+        desktopVersions: async () => [],
+      });
+      const runExport = t.mock.fn(async () => KEY);
+      assert.equal(await installedCodexVersion({ env, resolverOptions }), "0.172.0", "trusted install is readable");
+      assert.deepEqual(await versions(home), { cliVersions: [""], otherApps: [] });
+      const { keyExport, blocker } = await planCodexKeyExport({
+        home, env, effectiveKey: KEY, baseUrl: "https://example.com", versions, runExport,
+      });
+      assert.equal(blocker, "unknown");
+      assert.equal(keyExport, null);
+      assert.equal(runExport.mock.callCount(), 0);
+
+      const configPath = codexConfigPath(home);
+      await enableCodexFireworks({ configPath, dataDir: codexDataDir(home), apiKey: KEY, effectiveApiKey: KEY, modelId: "auto", keyExport });
+      const raw = await readFile(configPath, "utf8");
+      assert.equal(codexStoredAuthRef(parseToml(raw)), KEY);
+      assert.equal(codexNexusKeyExport(providerTable(raw)), null);
+    });
+  });
+
   it("writes no key into config.toml, and off restores it byte-for-byte", async () => {
     await withTempHomeEnv("codex-key-export-on", async (home) => {
       const configPath = codexConfigPath(home);
@@ -636,6 +749,7 @@ describe("Codex key export: on, refresh, off", () => {
 
 describe("Codex key export: upgrade", () => {
   const literalTable = { requires_openai_auth: true, http_headers: { "x-fireworks-api-key": KEY } };
+  const supportedVersions = async () => ({ cli: "0.172.0" });
   const keyless = (exportCommand) => ({
     requires_openai_auth: true,
     gateway_oauth: { credential_export: exportCommand, delivery: { kind: "header", name: "x-fireworks-api-key", scheme: "Bearer" } },
@@ -658,7 +772,7 @@ describe("Codex key export: upgrade", () => {
 
   it("re-points an export whose Nexus command moved, and leaves a current one alone", async () => {
     const plan = async () => { throw new Error("not consulted"); };
-    const deps = { plan, argv: () => EXPORT, storedKey: async () => KEY, gatewayStatus: async () => "accepted" };
+    const deps = { plan, argv: () => EXPORT, storedKey: async () => KEY, gatewayStatus: async () => "accepted", versions: supportedVersions };
     assert.equal(await codexKeyExportReonReason(keyless(EXPORT), "/home/example", deps), "");
     const moved = { ...EXPORT, args: ["/old/bin/nexus-key-export.mjs", ...EXPORT.args.slice(1)] };
     assert.equal(await codexKeyExportReonReason(keyless(moved), "/home/example", deps), CODEX_KEY_EXPORT_MOVED_NOTE);
@@ -668,14 +782,20 @@ describe("Codex key export: upgrade", () => {
     const plan = async () => { throw new Error("not consulted"); };
     const finder = keyExportArgv("/home/example", { execPath: "/usr/local/bin/node", platform: "linux" });
     const direct = keyExportArgv("/home/example", { execPath: "/usr/local/bin/node", platform: "win32" });
-    const deps = { plan, argv: () => finder, storedKey: async () => KEY, gatewayStatus: async () => "accepted" };
+    const deps = { plan, argv: () => finder, storedKey: async () => KEY, gatewayStatus: async () => "accepted", versions: supportedVersions };
     assert.equal(await codexKeyExportReonReason(keyless(direct), "/home/example", deps), CODEX_KEY_EXPORT_MOVED_NOTE, "direct Node → finder");
     assert.equal(await codexKeyExportReonReason(keyless(finder), "/home/example", deps), "");
     const otherNode = keyExportArgv("/home/example", { execPath: "/home/example/.nvm/versions/node/v22.1.0/bin/node", platform: "linux" });
     assert.equal(await codexKeyExportReonReason(keyless(otherNode), "/home/example", deps), CODEX_KEY_EXPORT_MOVED_NOTE, "the upgrade's Node becomes the recorded one");
   });
 
-  it("an upgrade never puts the key back into config.toml silently", async () => {
+  it("an upgrade never puts the key back into config.toml silently", async (t) => {
+    const previousVersion = process.env.NEXUS_TEST_CODEX_VERSION;
+    process.env.NEXUS_TEST_CODEX_VERSION = "0.172.0";
+    t.after(() => {
+      if (previousVersion === undefined) delete process.env.NEXUS_TEST_CODEX_VERSION;
+      else process.env.NEXUS_TEST_CODEX_VERSION = previousVersion;
+    });
     await withTempHomeEnv("codex-key-export-silent-", async (home) => {
       await writeGlobalConfig(home, { harnesses: { codex: { enabled: true, provider: "fireworks" } } });
       const configPath = codexConfigPath(home);
@@ -693,7 +813,25 @@ describe("Codex key export: upgrade", () => {
     const deps = { plan, argv: () => EXPORT, storedKey: async () => KEY, gatewayStatus: async () => "accepted" };
     assert.equal(await codexKeyExportReonReason(keyless(EXPORT), "/home/example", { ...deps, versions: async () => ({ cli: "0.168.0" }) }), CODEX_KEY_EXPORT_OLD_CODEX_NOTE);
     assert.equal(await codexKeyExportReonReason(keyless(EXPORT), "/home/example", { ...deps, versions: async () => ({ cli: "0.172.0" }) }), "");
-    assert.equal(await codexKeyExportReonReason(keyless(EXPORT), "/home/example", { ...deps, versions: async () => ({}) }), "", "an unreadable version is not a downgrade");
+    const versions = (home) => installedCodexVersions(home, {
+      env: {},
+      cliCommand: () => "/example/cli/codex",
+      cliVersion: async ({ command }) => command === "/example/cli/codex" ? "0.168.0" : "",
+      desktopVersions: async () => [],
+    });
+    assert.equal(await codexKeyExportReonReason(keyless(EXPORT), "/home/example", { ...deps, versions }), CODEX_KEY_EXPORT_OLD_CODEX_NOTE);
+  });
+
+  it("restores literal auth when any detected Codex version is unknown", async () => {
+    const reason = (versions) => codexKeyExportReonReason(keyless(EXPORT), "/home/example", {
+      argv: () => EXPORT,
+      storedKey: async () => KEY,
+      gatewayStatus: async () => "accepted",
+      versions: async () => versions,
+    });
+    assert.equal(await reason({}), CODEX_KEY_BACK_IN_CONFIG_NOTE);
+    assert.equal(await reason({ cliVersions: ["0.172.0", ""] }), CODEX_KEY_BACK_IN_CONFIG_NOTE);
+    assert.equal(await reason({ cliVersions: ["0.172.0"], otherApps: [""] }), CODEX_KEY_BACK_IN_CONFIG_NOTE);
   });
 
   it("writes the key back only when the gateway definitely refuses an exported key", async () => {
@@ -703,6 +841,7 @@ describe("Codex key export: upgrade", () => {
     const reason = (overrides) => codexKeyExportReonReason(table, "/home/example", {
       plan,
       argv: () => EXPORT,
+      versions: supportedVersions,
       storedKey: async () => KEY,
       gatewayStatus: async (probe) => {
         seen.push(probe);
@@ -721,7 +860,7 @@ describe("Codex key export: upgrade", () => {
 
   it("an upgrade puts the key back into config.toml when the gateway refuses the export, and moves it out again later", async () => {
     await withTempHome("codex-key-export-rollback-", async (home) => {
-      const saved = Object.fromEntries(["HOME", "FIREWORKS_API_KEY", "NEXUS_TEST_CODEX_VERSION", "NEXUS_TEST_CODEX_GATEWAY_KEY_EXPORT"]
+      const saved = Object.fromEntries(["HOME", "FIREWORKS_API_KEY", "NEXUS_TEST_CODEX_VERSION", "NEXUS_TEST_CODEX_GATEWAY_KEY_EXPORT", "NEXUS_CODEX_ULTRAFAST"]
         .map((name) => [name, process.env[name]]));
       const setEnv = (values) => {
         for (const [name, value] of Object.entries(values)) {
@@ -729,7 +868,7 @@ describe("Codex key export: upgrade", () => {
           else process.env[name] = value;
         }
       };
-      setEnv({ HOME: home, FIREWORKS_API_KEY: undefined, NEXUS_TEST_CODEX_VERSION: "0.172.0" });
+      setEnv({ HOME: home, FIREWORKS_API_KEY: undefined, NEXUS_TEST_CODEX_VERSION: "0.172.0", NEXUS_CODEX_ULTRAFAST: undefined });
       try {
         await seedKeychainConfig(home, KEY);
         await writeGlobalConfig(home, { harnesses: { codex: { enabled: true, provider: "fireworks" } } });
@@ -768,6 +907,17 @@ describe("Codex key export: upgrade", () => {
         setEnv({ NEXUS_TEST_CODEX_GATEWAY_KEY_EXPORT: "1", NEXUS_TEST_CODEX_VERSION: "0.168.0" });
         assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_KEY_EXPORT_OLD_CODEX_NOTE]);
         assert.ok((await readFile(configPath, "utf8")).includes(KEY), "a literal header the old Codex can use");
+
+        setEnv({ NEXUS_TEST_CODEX_VERSION: "0.172.0" });
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_KEY_EXPORT_NOTE]);
+        const footer = configuredCodexUltrafastServer(await readFile(configPath, "utf8"));
+        assert.ok(footer, "the exported-key config had the Nexus footer");
+        setEnv({ NEXUS_TEST_CODEX_VERSION: "" });
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_KEY_BACK_IN_CONFIG_NOTE]);
+        const versionUnknown = await readFile(configPath, "utf8");
+        assert.ok(versionUnknown.includes(KEY));
+        assert.equal(codexNexusKeyExport(providerTable(versionUnknown)), null);
+        assert.equal(configuredCodexUltrafastServer(versionUnknown), footer);
       } finally {
         setEnv(saved);
       }

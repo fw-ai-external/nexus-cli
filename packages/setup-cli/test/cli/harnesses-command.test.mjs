@@ -39,10 +39,12 @@ describe("fireconnect harnesses", () => {
     // `grok` (Grok Build, Cursor renamed) shares Cursor's install footprint on
     // every platform, so a second row could only repeat Cursor's install state.
     // It is listed on the cursor row's name and in `nexus cursor help` instead.
-    const unlisted = new Set(["grok"]);
+    // `droid` is Factory's CLI name for the same harness as `factory`.
+    const unlisted = new Set(["grok", "droid"]);
     const listedAliases = Object.keys(HARNESS_ALIASES).filter((alias) => !unlisted.has(alias));
     assert.deepEqual([...commands].sort(), [...HARNESSES, ...listedAliases].sort());
     assert.ok(unlisted.has("grok") && HARNESS_ALIASES.grok === "cursor");
+    assert.equal(HARNESS_ALIASES.droid, "factory");
   });
 
   it("reports nothing connected on a fresh machine", async () => {

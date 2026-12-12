@@ -82,6 +82,7 @@ describe("secret backend detection + file backend", () => {
     home = await mkdtemp(path.join(os.tmpdir(), "fc-backend-"));
     savedEnv = {
       HOME: process.env.HOME,
+      DSH_HOME: process.env.DSH_HOME,
       XDG_DATA_HOME: process.env.XDG_DATA_HOME,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
       [KEY_STORAGE_ENV]: process.env[KEY_STORAGE_ENV],
@@ -90,6 +91,7 @@ describe("secret backend detection + file backend", () => {
       KEYRING_FILE_MASTER_KEY: process.env.KEYRING_FILE_MASTER_KEY,
     };
     process.env.HOME = home;
+    delete process.env.DSH_HOME;
     process.env.XDG_DATA_HOME = path.join(home, "data");
     process.env.XDG_CONFIG_HOME = path.join(home, "cfg");
     process.env[KEY_STORAGE_ENV] = "file";
@@ -427,6 +429,17 @@ describe("key export self-check", () => {
 });
 
 describe("exportFireworksApiKey --stored-only", () => {
+  it("never runs npm install to repair the keychain module; plain `key export` may", async () => {
+    const seen = [];
+    const readStored = async (_home, options) => {
+      seen.push(options.allowDepInstall);
+      return "fw_example_export_key_0000";
+    };
+    assert.equal(await exportFireworksApiKey("/tmp/example-home", { storedOnly: true, readStored }), "fw_example_export_key_0000");
+    await exportFireworksApiKey("/tmp/example-home", { readStored });
+    assert.deepEqual(seen, [false, true]);
+  });
+
   let home;
   let savedEnv;
 

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -43,6 +43,46 @@ if (process.platform === "win32") {
   process.env.LOCALAPPDATA = path.join(profile, "AppData", "Local");
   mkdirSync(process.env.APPDATA, { recursive: true });
   mkdirSync(process.env.LOCALAPPDATA, { recursive: true });
+}
+
+// Provide a throwaway Pi 1.8.0 npm package fixture on PATH for specs that test
+// `nexus pi on` without installing Pi globally. Production Pi version gating
+// inspects real package metadata and never honors `NEXUS_TEST` env bypasses.
+if (!process.env.NEXUS_TEST_PI_FIXTURE_READY) {
+  const piBase = process.platform === "win32" && process.env.LOCALAPPDATA
+    ? process.env.LOCALAPPDATA
+    : os.tmpdir();
+  const piRoot = mkdtempSync(path.join(piBase, "fc-pi-fixture-"));
+  const binDir = path.join(piRoot, "bin");
+  const pkgDir = process.platform === "win32"
+    ? path.join(binDir, "node_modules", "@earendil-works", "pi-coding-agent")
+    : path.join(piRoot, "lib", "node_modules", "@earendil-works", "pi-coding-agent");
+  mkdirSync(path.join(pkgDir, "dist"), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(
+    path.join(pkgDir, "package.json"),
+    JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.0", bin: { pi: "dist/cli.js" } }),
+  );
+  writeFileSync(path.join(pkgDir, "dist", "cli.js"), "#!/bin/sh\nexit 1\n");
+  if (process.platform === "win32") {
+    writeFileSync(
+      path.join(binDir, "pi.cmd"),
+      "@echo off\r\nnode \"%~dp0\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
+    );
+    process.env.NEXUS_TEST_PI_FIXTURE_ROOT = piRoot;
+  } else {
+    chmodSync(pkgDir, 0o755);
+    chmodSync(path.join(pkgDir, "package.json"), 0o644);
+    chmodSync(path.join(pkgDir, "dist", "cli.js"), 0o755);
+    symlinkSync(path.join(pkgDir, "dist", "cli.js"), path.join(binDir, "pi"));
+  }
+  const pathKey = process.platform === "win32"
+    ? Object.keys(process.env).find((key) => key.toLowerCase() === "path") || "PATH"
+    : "PATH";
+  process.env[pathKey] = process.env[pathKey]
+    ? `${binDir}${path.delimiter}${process.env[pathKey]}`
+    : binDir;
+  process.env.NEXUS_TEST_PI_FIXTURE_READY = "1";
 }
 
 // Preloaded via `--import` for every test process (see package.json `test`).

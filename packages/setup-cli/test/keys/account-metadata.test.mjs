@@ -9,6 +9,8 @@ import { getSecret, resetSecretStoreForTests } from "../../lib/keys/secret-store
 import { readMintedKeyState, writeMintedKeyState } from "../../lib/keys/mint-api-key.mjs";
 import { storeApiKey } from "../../lib/auth/login/output.mjs";
 
+delete process.env.DSH_HOME;
+
 it("credential replacement never inherits kind; idempotent config repair retains kind and minted state", async () => {
   await withTempHome("account-metadata-", async (home) => {
     const oldHome = process.env.HOME;

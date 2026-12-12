@@ -348,15 +348,51 @@ const helperWords = (text) => {
   if (word !== null) words.push(word);
   return words;
 };
+// On Windows the helper starts with this (WINDOWS_NODE_ENV_CLEAR in
+// packages/setup-cli/lib/system/node-finder.mjs), then runs Node directly.
+const windowsNodeEnvClear = 'set "NODE_OPTIONS=" & set "NODE_PATH=" & set "OPENSSL_CONF=" & set "OPENSSL_MODULES=" & set "OPENSSL_ENGINES=" & ';
+// A bare word cmd.exe passes through untouched.
+const windowsBare = /^[A-Za-z0-9_.:-]+$/;
+// The words of a Windows helper as cmd.exe reads them, or null unless every
+// word is one Nexus writes (see packages/setup-cli/lib/system/shell-words.mjs).
+const windowsWords = (text) => {
+  const words = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === " " || c === "\t") { i += 1; continue; }
+    if (c === '"') {
+      const close = text.indexOf('"', i + 1);
+      if (close === -1) return null;
+      const inside = text.slice(i + 1, close);
+      if (/[%!\r\n]/.test(inside) || inside.includes("\\\\") || inside.endsWith("\\")) return null;
+      words.push(inside);
+      i = close + 1;
+      if (i < text.length && text[i] !== " " && text[i] !== "\t") return null;
+      continue;
+    }
+    let end = i;
+    while (end < text.length && text[end] !== " " && text[end] !== "\t") end += 1;
+    const word = text.slice(i, end);
+    if (!windowsBare.test(word)) return null;
+    words.push(word);
+    i = end;
+  }
+  return words;
+};
 const runsLeanExporter = (helper) => {
-  const words = helperWords(helper.trim());
+  const text = helper.trim();
+  const windows = text.startsWith(windowsNodeEnvClear);
+  const words = windows ? windowsWords(text.slice(windowsNodeEnvClear.length)) : helperWords(text);
   if (!words || !words.length) return false;
-  const finder = (words[0].split(/[\\/]/).pop() === "sh") && words[1] === "-c"
+  const finder = !windows && (words[0].split(/[\\/]/).pop() === "sh") && words[1] === "-c"
     && typeof words[2] === "string" && words[2].startsWith("# nexus: run with this Node") && Boolean(words[3]);
   const node = finder ? words[3] : words[0];
   const [script = "", ...tail] = finder ? words.slice(4) : words.slice(1);
   const rest = tail[0] === "--home" && tail[1] ? tail.slice(2) : tail;
   const isNode = finder || /^node(?:\.exe)?$/i.test(node.split(/[\\/]/).pop() ?? "");
+  // The Windows form: Node and the script are absolute drive paths.
+  if (windows && !(/^[A-Za-z]:\\/.test(node) && /^[A-Za-z]:\\/.test(script))) return false;
   return isNode && /(?:^|[\\/])nexus-key-export\.mjs$/.test(script)
     && rest.length === 3 && rest.join(" ") === "key export --stored-only";
 };
@@ -411,7 +447,223 @@ confirm_claude_restore() {
   esac
 }
 
+secure_nexus_dir() {
+  local nexus_dir="$1"
+  local create="${2:-1}"
+  if [[ -L "${nexus_dir}" ]]; then
+    echo "Refusing to install into symlinked ${nexus_dir}." >&2
+    exit 1
+  fi
+  if [[ "${create}" == "1" ]]; then
+    mkdir -p -m 700 "${nexus_dir}"
+  elif [[ ! -e "${nexus_dir}" ]]; then
+    return 0
+  fi
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Refusing to install into ${nexus_dir}: node is required to verify directory ownership and permissions." >&2
+    exit 1
+  fi
+  node -e '
+const fs = require("node:fs");
+const dir = process.argv[1];
+if (process.platform === "win32") {
+  const info = fs.lstatSync(dir);
+  if (info.isSymbolicLink() || !info.isDirectory()) process.exit(1);
+  process.exit(0);
+}
+const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+try {
+  const info = fs.fstatSync(fd);
+  if (!info.isDirectory() || info.uid !== process.getuid()) process.exit(1);
+  if ((info.mode & 0o7777) !== 0o700) fs.fchmodSync(fd, 0o700);
+} finally {
+  fs.closeSync(fd);
+}
+' "${nexus_dir}" || { echo "Refusing to install into unsafe ${nexus_dir}." >&2; exit 1; }
+}
+
+run_validated_existing_cli() {
+  local launcher="$1"
+  shift
+  local cli_root="${HOME}/.nexus/cli"
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Installation stopped: node is required to verify the existing CLI before execution." >&2
+    return 1
+  fi
+  node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const launcher = path.resolve(process.argv[1]);
+const cliRoot = path.resolve(process.argv[2]);
+const home = path.resolve(process.argv[3]);
+const isWin = process.platform === "win32";
+const useProcFd = process.platform === "linux" && fs.existsSync("/proc/self/fd");
+const uid = isWin ? null : process.getuid();
+
+function failValidation() {
+  process.stderr.write("Installation stopped because the existing CLI or ~/.nexus/cli failed ownership, symlink, or permission checks.\n");
+  process.exit(126);
+}
+
+function openDirSafe(dirPath, { allowRoot = false } = {}) {
+  if (isWin) {
+    let info;
+    try {
+      info = fs.lstatSync(dirPath);
+    } catch (err) {
+      if (err.code === "ENOENT") return { fd: null, exists: false };
+      failValidation();
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) failValidation();
+    return { fd: null, exists: true };
+  }
+  let fd;
+  try {
+    fd = fs.openSync(dirPath, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    if (err.code === "ENOENT") return { fd: null, exists: false };
+    failValidation();
+  }
+  const info = fs.fstatSync(fd);
+  const ownerOk = info.uid === uid || (allowRoot && info.uid === 0);
+  const stickyRoot = allowRoot && info.uid === 0 && (info.mode & 0o1000) !== 0;
+  if (!info.isDirectory() || !ownerOk || (!stickyRoot && (info.mode & 0o022) !== 0)) {
+    fs.closeSync(fd);
+    failValidation();
+  }
+  return { fd, exists: true };
+}
+
+function validateChain(startDir, segments, { allowRoot = false } = {}) {
+  let { fd, exists } = openDirSafe(startDir, { allowRoot });
+  if (!exists) return { fd: null, exists: false };
+  let cur = startDir;
+  for (const seg of segments) {
+    const nextPath = useProcFd && fd !== null ? `/proc/self/fd/${fd}/${seg}` : path.join(cur, seg);
+    const next = openDirSafe(nextPath, { allowRoot });
+    if (fd !== null) fs.closeSync(fd);
+    if (!next.exists) return { fd: null, exists: false };
+    fd = next.fd;
+    cur = path.join(cur, seg);
+  }
+  return { fd, exists: true };
+}
+
+function validateFileInDir(dirFd, dirPath, name, { allowRoot = false, required = false, readContent = false } = {}) {
+  const target = useProcFd && dirFd !== null ? `/proc/self/fd/${dirFd}/${name}` : path.join(dirPath, name);
+  if (isWin) {
+    let info;
+    try {
+      info = fs.lstatSync(target);
+    } catch (err) {
+      if (err.code === "ENOENT" && !required) return readContent ? null : false;
+      failValidation();
+    }
+    if (info.isSymbolicLink() || !info.isFile()) failValidation();
+    return readContent ? fs.readFileSync(target, "utf8") : true;
+  }
+  let fd;
+  try {
+    fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    if (err.code === "ENOENT" && !required) return readContent ? null : false;
+    failValidation();
+  }
+  try {
+    const info = fs.fstatSync(fd);
+    const ownerOk = info.uid === uid || (allowRoot && info.uid === 0);
+    if (!info.isFile() || !ownerOk || (info.mode & 0o022) !== 0) failValidation();
+    return readContent ? fs.readFileSync(fd, "utf8") : true;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function validateFilePath(filePath) {
+  const resolved = path.resolve(filePath);
+  const dir = path.dirname(resolved);
+  const name = path.basename(resolved);
+  const relFromHome = path.relative(home, dir);
+  const underHome = relFromHome === "" || (!relFromHome.startsWith("..") && !path.isAbsolute(relFromHome));
+  let dirFd = null;
+  try {
+    if (underHome) {
+      const segs = relFromHome ? relFromHome.split(path.sep).filter(Boolean) : [];
+      const res = validateChain(home, segs, { allowRoot: false });
+      if (!res.exists) failValidation();
+      dirFd = res.fd;
+    } else {
+      const rootDir = path.parse(dir).root;
+      const segs = path.relative(rootDir, dir).split(path.sep).filter(Boolean);
+      const res = validateChain(rootDir, segs, { allowRoot: true });
+      if (!res.exists) failValidation();
+      dirFd = res.fd;
+    }
+    return validateFileInDir(dirFd, dir, name, { allowRoot: !underHome, required: true, readContent: true });
+  } finally {
+    if (dirFd !== null) fs.closeSync(dirFd);
+  }
+}
+
+const launcherContent = validateFilePath(launcher);
+const targetMatch = launcherContent && launcherContent.match(
+  /(?:^|\n)\s*(?:exec\s+)?(?:node|"\$NODE_BIN"|"\$\{NODE_BIN\}")(?:\s+(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|--[^\s"]+))*\s+"([^"]+)"/,
+);
+if (targetMatch) {
+  let expanded = targetMatch[1].replace(/\$\{HOME\}|\$HOME/g, home);
+  if (isWin) {
+    expanded = expanded.replace(/^\/([a-z])\//i, (_, d) => `${d.toUpperCase()}:/`);
+  }
+  const homeRes = validateChain(home, [], { allowRoot: false });
+  if (!homeRes.exists) failValidation();
+  if (homeRes.fd !== null) fs.closeSync(homeRes.fd);
+
+  let targetToValidate = path.resolve(expanded);
+  const legacyRoot = path.join(home, ".fireconnect");
+  const nexusRoot = path.join(home, ".nexus");
+  const relFromLegacy = path.relative(legacyRoot, targetToValidate);
+  if (relFromLegacy && !relFromLegacy.startsWith("..") && !path.isAbsolute(relFromLegacy)) {
+    let legacyInfo;
+    try {
+      legacyInfo = fs.lstatSync(legacyRoot);
+    } catch {
+      failValidation();
+    }
+    if (legacyInfo.isSymbolicLink()) {
+      if (!isWin && legacyInfo.uid !== uid) failValidation();
+      let linkTarget;
+      try {
+        linkTarget = path.resolve(home, fs.readlinkSync(legacyRoot));
+      } catch {
+        failValidation();
+      }
+      const sameRoot = isWin
+        ? linkTarget.toLowerCase() === nexusRoot.toLowerCase()
+        : linkTarget === nexusRoot;
+      if (!sameRoot) failValidation();
+      targetToValidate = path.join(nexusRoot, relFromLegacy);
+    }
+  }
+  validateFilePath(targetToValidate);
+}
+
+const binRes = validateChain(cliRoot, ["packages", "setup-cli", "bin"], { allowRoot: false });
+if (binRes.exists) {
+  try {
+    const binDir = path.join(cliRoot, "packages", "setup-cli", "bin");
+    for (const binName of ["nexus.mjs", "fireconnect.mjs"]) {
+      validateFileInDir(binRes.fd, binDir, binName, { allowRoot: false, required: false });
+    }
+  } finally {
+    if (binRes.fd !== null) fs.closeSync(binRes.fd);
+  }
+}
+' "${launcher}" "${cli_root}" "${HOME}" || return 1
+  "${launcher}" "$@"
+}
+
 preflight_existing_install() {
+  secure_nexus_dir "${HOME}/.nexus" 0
   local installed_cli
   installed_cli="$(existing_cli)"
   if [[ -z "${installed_cli}" ]]; then
@@ -450,7 +702,7 @@ preflight_existing_install() {
     off_command=(off)
   fi
   echo "Restoring your original Claude Code settings before upgrading..."
-  if ! "${installed_cli}" "${off_command[@]}"; then
+  if ! run_validated_existing_cli "${installed_cli}" "${off_command[@]}"; then
     echo "Installation stopped because the existing FireConnect CLI could not restore Claude Code settings." >&2
     return 1
   fi
@@ -548,9 +800,15 @@ ensure_durable_source() {
 
   # Download beside the install and swap it in only once it is complete, so a
   # failed download leaves the working CLI (and its launcher) intact.
+  local nexus_dir
+  nexus_dir="$(dirname "${install_dir}")"
+  secure_nexus_dir "${nexus_dir}" 1
   local staging="${install_dir}.download"
+  if [[ -L "${staging}" ]]; then
+    echo "Refusing to use symlinked staging path ${staging}." >&2
+    exit 1
+  fi
   rm -rf "${staging}"
-  mkdir -p "$(dirname "${install_dir}")"
 
   local downloaded=0
   if [[ "${SOURCE}" == "${DEFAULT_SOURCE}" ]]; then
@@ -843,13 +1101,17 @@ EOF
 # CLI's finalize step, which keeps it and sets the old directory aside.
 migrate_legacy_data_dir() {
   local legacy="${HOME}/.fireconnect" target="${HOME}/.nexus"
-  [[ -d "${legacy}" ]] || return 0
-  if [[ -L "${target}" && "$(cd "${target}" 2>/dev/null && pwd -P)" == "$(cd "${legacy}" && pwd -P)" ]]; then
+  if [[ -L "${target}" && -d "${legacy}" && ! -L "${legacy}" && "$(cd "${target}" 2>/dev/null && pwd -P)" == "$(cd "${legacy}" && pwd -P)" ]]; then
     rm -f "${target}"
   fi
   if [[ -e "${target}" || -L "${target}" ]]; then
     return 0
   fi
+  if [[ -L "${legacy}" ]]; then
+    echo "Refusing to migrate symlinked ${legacy} to ${target}. Move the target of ${legacy} to ${target} (or remove the symlink) and rerun." >&2
+    return 1
+  fi
+  [[ -d "${legacy}" ]] || return 0
   if ! mv "${legacy}" "${target}"; then
     echo "Couldn't move ~/.fireconnect to ~/.nexus. Quit any running harnesses, then rerun the installer." >&2
     return 1

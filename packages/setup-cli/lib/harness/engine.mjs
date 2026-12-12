@@ -10,6 +10,7 @@ import {
 } from "../cli/messages.mjs";
 import { assertNotFirerouterModelId, canonicalRequestedModelId } from "../fireworks/model-id.mjs";
 import { assertRequestedModelServable } from "../fireworks/model-servability.mjs";
+import { buildCodexCatalogFromSnapshot, filterPickerCatalogForCodex } from "../harnesses/codex/catalog.mjs";
 import {
   blockedConfiguredModels,
   hasCachedCatalog,
@@ -17,7 +18,7 @@ import {
   offerModelAccessSwitch,
   pickReplacementModel,
 } from "../fireworks/model-access.mjs";
-import { loadServerlessCatalog } from "../fireworks/models.mjs";
+import { loadServerlessCatalog, preferLatestAliases } from "../fireworks/models.mjs";
 import { getServerlessCatalogSnapshot } from "../fireworks/serverless-catalog-cache.mjs";
 import { resolveAzureBaseUrl, resolveAzureOnApiKey } from "../fireworks/azure-core.mjs";
 import { assertResolvedKeyNotRejected } from "../keys/api-key.mjs";
@@ -36,7 +37,9 @@ import {
 import { autoHarnessSupported, nexusProvidersHeaders } from "../config/auto-providers.mjs";
 import { reconcileShellEnvHook } from "../io/shell-env-hook.mjs";
 import { resolveHarnessResidency } from "../fireworks/residency.mjs";
-import { ensureHomeForHarness, harnessPathOverrides, withoutPathOverrides } from "./context.mjs";
+import { deepseekNexusProfile } from "../harnesses/deepseek/core.mjs";
+import { assertNoDeepseekAliasBackup, canonicalDeepseekPaths, codexModelSwitchTarget, deepseekEnvironmentPathOverride, ensureHomeForHarness, harnessPathOverrides, withoutPathOverrides } from "./context.mjs";
+import { DEEPSEEK_HOME_RELATIVE_DIR } from "../harnesses/deepseek/constants.mjs";
 import { defineHarness } from "./types.mjs";
 import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.mjs";
 
@@ -68,6 +71,7 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
  *   restart: (result: object) => void,
  * }} [azure] Complete Foundry capability; omitted means unsupported.
  * @property {(ctx: import("./types.mjs").HarnessContext, paths: object) => Promise<string>} [getExistingHarnessKey]
+ * @property {(paths: object) => Promise<boolean>} [needsRestore]
  * @property {(ctx: import("./types.mjs").HarnessContext, paths: object) => Promise<{ apiKeyRef?: string, effectiveKey: string, reusedExistingKey?: boolean }>} [resolveOnKey]
  *   Custom `on` key resolution (default: resolveHarnessOnApiKey with keyEnvRef + getExistingHarnessKey).
  * @property {(ctx: import("./types.mjs").HarnessContext) => Promise<Array<{ slot: string, model: string }>>} [configuredModels]
@@ -75,7 +79,9 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
  * @property {(modelId: string) => boolean} [servedOutsideCatalog]  `--model` ids this harness
  *   serves that the serverless catalog never lists (Codex's sign-in GPT models); they skip
  *   the catalog check.
- * @property {(args: { ctx: object, paths: object, apiKeyRef: string, effectiveKey: string, modelId: string, byokHeaders: Record<string,string>, telemetryHeaders: Record<string,string>, flags: object }) => Promise<{ model: string, modelsAdded?: string[] }>} enable
+ * @property {(modelId: string) => boolean} [validatesRequestedModel]
+ *   Whether the profile's enable step owns validation for this model.
+ * @property {(args: { ctx: object, paths: object, apiKeyRef: string, effectiveKey: string, modelId: string, residency?: string, byokHeaders: Record<string,string>, telemetryHeaders: Record<string,string>, flags: object }) => Promise<{ model: string, modelsAdded?: string[] }>} enable
  * @property {(ctx: import("./types.mjs").HarnessContext, effectiveKey: string) => Promise<void>} [envHookOn]
  * @property {(args: { ctx: object, paths: object, result: object, reusedExistingKey: boolean }) => void} [printConnected]
  *   Full success-output override (default: connected + restartHint).
@@ -124,7 +130,9 @@ export async function engineOn(profile, ctx) {
     }
   }
 
-  const paths = profile.paths(ctx);
+  const rawPaths = profile.paths(ctx);
+  const paths = profile.id === "deepseek" ? canonicalDeepseekPaths(rawPaths) : rawPaths;
+  if (profile.id === "deepseek") await assertNoDeepseekAliasBackup(rawPaths, paths);
   const { apiKeyRef = "", effectiveKey, reusedExistingKey = false } = await resolveOnKey(profile, ctx, paths);
   // Inference URLs written below use the account's regional endpoint when it
   // has data residency; the gateway refuses the global one for it.
@@ -141,7 +149,7 @@ export async function engineOn(profile, ctx) {
     byokHeaders = await resolveAutoProviderKeyHeaders({ home: ctx.home, settingsEnv });
   }
 
-  if (!profile.servedOutsideCatalog?.(modelId)) {
+  if (!profile.servedOutsideCatalog?.(modelId) && !profile.validatesRequestedModel?.(modelId)) {
     await assertRequestedModelServable(modelId, { apiKey: effectiveKey });
   }
 
@@ -156,31 +164,48 @@ export async function engineOn(profile, ctx) {
   // A config at a custom path holds its own copy of the key: remember it
   // before writing it, so a key rotation re-points (or keeps the key for)
   // that copy too, even if this run dies mid-write.
-  const overrides = customPathOverrides(profile, ctx);
+  const overrides = customPathOverrides(profile, ctx, paths);
   const recordedBefore = await hasHarnessCustomPath(ctx.home, profile.id, overrides);
+  const scopedProfile = profile.id === "deepseek" ? deepseekNexusProfile(paths.settingsPath) : null;
+  const enablePaths = scopedProfile ? { ...paths, profile: scopedProfile } : paths;
+  const targetOverridePath = overrides.settingsPath || overrides.configPath || "";
+  const priorCustomPaths = targetOverridePath
+    ? ((await readGlobalConfig(ctx.home).catch(() => null))?.harnesses?.[profile.id]?.customPaths ?? [])
+    : [];
+  const hadRecordedTargetPathBefore = Boolean(
+    targetOverridePath
+      && priorCustomPaths.some((entry) => {
+        const entryPath = entry?.settingsPath || entry?.configPath;
+        return typeof entryPath === "string" && path.resolve(entryPath) === path.resolve(targetOverridePath);
+      }),
+  );
   await recordHarnessCustomPath(ctx.home, profile.id, overrides, true);
   let result;
   try {
     result = await profile.enable({
       ctx,
-      paths,
+      paths: enablePaths,
       apiKeyRef,
       effectiveKey,
       modelId,
+      residency: residencyState.residency,
+      recordedBefore: recordedBefore || hadRecordedTargetPathBefore,
       byokHeaders: { ...byokHeaders, ...autoHeaders },
       telemetryHeaders: profile.telemetryHeaders
         ? { ...buildFireconnectTelemetryHeaders(profile.id), ...autoHeaders }
         : {},
     });
   } catch (error) {
-    // Nothing routed there after all: drop the new record, or every later
-    // rotation would keep the old key for a config that never held it.
-    if (!recordedBefore && !await isHarnessRouted(profile, ctx).catch(() => true)) {
+    const needsRestore = async () => await profile.needsRestore?.(enablePaths) || await isHarnessRouted(profile, ctx);
+    if (!recordedBefore && !await needsRestore().catch(() => true)) {
       await recordHarnessCustomPath(ctx.home, profile.id, overrides, false).catch(() => {});
     }
     throw error;
   }
 
+  if (scopedProfile && !Object.keys(overrides).length) {
+    await recordHarnessCustomPath(ctx.home, profile.id, { configPath: paths.settingsPath }, true);
+  }
   await setHarnessEnabled(ctx.home, profile.id, true, "fireworks", {
     ...residencyState,
     ...(typeof result.rateHook === "boolean" ? { rateHook: result.rateHook } : {}),
@@ -190,7 +215,7 @@ export async function engineOn(profile, ctx) {
   }
   // An upgrade's re-`on` reports through its own note.
   if (ctx.quiet) {
-    return;
+    return result.unverifiedSelection ? { unverifiedSelection: true } : undefined;
   }
 
   if (!autoHarnessSupported(profile.id)
@@ -243,15 +268,24 @@ export async function offerAllowedModelForBlockedSelection(profile, ctx, apiKey)
     if (!configured.length) {
       return "";
     }
-    const { catalog, entries } = await servedCatalogForOn(apiKey);
+    const { catalog, entries, snapshot, rawModels } = await servedCatalogForOn(apiKey);
     const blocked = blockedConfiguredModels(configured, catalog, {
       servedOutsideCatalog: profile.servedOutsideCatalog,
     });
     if (!blocked.length) {
       return "";
     }
-    const replacement = pickReplacementModel(entries, { exclude: blocked.map(({ model }) => model) });
-    const agreed = await offerModelAccessSwitch({ ctx, harnessCommand: profile.id, blocked, replacement });
+    let candidates = entries;
+    if (profile.id === "codex") {
+      candidates = snapshot
+        ? preferLatestAliases(filterPickerCatalogForCodex(entries, buildCodexCatalogFromSnapshot(snapshot, rawModels)))
+        : [];
+    }
+    const replacement = pickReplacementModel(candidates, { exclude: blocked.map(({ model }) => model) });
+    const switchTarget = profile.id === "codex" && replacement
+      ? codexModelSwitchTarget(ctx, replacement)
+      : undefined;
+    const agreed = await offerModelAccessSwitch({ ctx, harnessCommand: profile.id, blocked, replacement, switchTarget });
     return agreed ? replacement : "";
   } catch {
     return "";
@@ -267,19 +301,20 @@ export async function offerAllowedModelForBlockedSelection(profile, ctx, apiKey)
  * copy. Bounded by the cached-catalog budget; never throws. The one rule for
  * every harness's `on`.
  * @param {string} apiKey
- * @returns {Promise<{ catalog: Array<object>, entries: Array<object> }>}
+ * @returns {Promise<{ catalog: import("../fireworks/models.mjs").CatalogEntry[], entries: import("../fireworks/models.mjs").CatalogEntry[], snapshot: import("../fireworks/serverless-catalog-cache.mjs").ServerlessCatalogSnapshot | null, rawModels: Array<object> }>}
  */
 export async function servedCatalogForOn(apiKey) {
-  const none = { catalog: [], entries: [] };
+  const none = { catalog: [], entries: [], snapshot: null, rawModels: [] };
   if (!apiKey || !hasCachedCatalog()) {
     return none;
   }
   try {
-    const { catalog, source } = await loadServerlessCatalog({ apiKey, bounded: true });
+    const { catalog, rawModels, source } = await loadServerlessCatalog({ apiKey, bounded: true });
     if (source === "stale") {
       return none;
     }
-    return { catalog, entries: getServerlessCatalogSnapshot()?.entries ?? [] };
+    const snapshot = getServerlessCatalogSnapshot();
+    return { catalog, rawModels, snapshot, entries: snapshot?.entries ?? [] };
   } catch {
     return none;
   }
@@ -293,7 +328,7 @@ export async function servedCatalogForOn(apiKey) {
  * Nexus per request, or reads it from the environment, sends
  * `FIREWORKS_API_KEY` when it is set, else `activeKey` when the caller already
  * holds it. Cache only, never throws (see `modelAccessReport`).
- * @param {string | { configuredModels?: HarnessProfile["configuredModels"], servedOutsideCatalog?: (modelId: string) => boolean, keyInUse?: (ctx: object) => Promise<unknown> }} target
+ * @param {string | { id?: string, configuredModels?: HarnessProfile["configuredModels"], servedOutsideCatalog?: (modelId: string) => boolean, keyInUse?: (ctx: object) => Promise<unknown> }} target
  *   a harness id or adapter
  * @param {import("./types.mjs").HarnessContext} ctx
  * @param {{ activeKey?: string }} [options]
@@ -321,6 +356,7 @@ export async function harnessModelAccess(target, ctx, { activeKey = "" } = {}) {
     // Unreadable config: report what could be read.
   }
   return modelAccessReport(configured, {
+    harnessId: adapter?.id,
     servedOutsideCatalog: adapter?.servedOutsideCatalog,
     home: ctx?.home,
     apiKey,
@@ -438,12 +474,17 @@ export async function isHarnessRouted(target, ctx) {
 
 /**
  * The path overrides `ctx` sets for `profile`, or none when they name its
- * default files anyway (`--config-path ~/.codex/config.toml`), so a plain
- * `off` doesn't leave a record behind.
+ * default files anyway (`--config-path ~/.codex/config.toml`).
  * @param {HarnessProfile} profile
  * @param {import("./types.mjs").HarnessContext} ctx
  */
-function customPathOverrides(profile, ctx) {
+function customPathOverrides(profile, ctx, paths) {
+  if (profile.id === "deepseek") {
+    const environmentOverride = deepseekEnvironmentPathOverride(ctx);
+    const defaultPath = path.resolve(profile.paths(withoutPathOverrides(ctx, profile.id)).settingsPath);
+    if (!ctx.dataDir && !environmentOverride && paths.settingsPath === defaultPath) return {};
+    return { configPath: paths.settingsPath, ...(ctx.dataDir ? { dataDir: paths.dataDir } : {}) };
+  }
   const overrides = harnessPathOverrides(ctx, profile.id);
   if (Object.keys(overrides).length === 0) return overrides;
   const files = (c) => JSON.stringify(Object.entries(profile.paths(c))
@@ -477,20 +518,25 @@ async function hasSpecialFile(paths) {
  */
 export async function engineOff(profile, ctx) {
   ensureHomeForHarness(ctx, profile.id);
-  const paths = profile.paths(ctx);
+  const rawPaths = profile.paths(ctx);
+  const paths = profile.id === "deepseek" ? canonicalDeepseekPaths(rawPaths) : rawPaths;
+  if (profile.id === "deepseek") await assertNoDeepseekAliasBackup(rawPaths, paths);
+  const scopedProfile = profile.id === "deepseek" ? deepseekNexusProfile(paths.settingsPath) : null;
   // `wasEnabled` drives restore-vs-strip in `profile.disable`.
   const wasEnabled = await isHarnessRouted(profile, ctx);
   if (profile.prepareOff) {
     await profile.prepareOff(ctx);
   }
-  const outcome = await profile.disable({ ctx, paths, wasEnabled });
-  const overrides = customPathOverrides(profile, ctx);
-  await recordHarnessCustomPath(ctx.home, profile.id, overrides, false);
+  const outcome = await profile.disable({ ctx, paths: scopedProfile ? { ...paths, profile: scopedProfile } : paths, wasEnabled });
+  const overrides = customPathOverrides(profile, ctx, paths);
+  const recorded = scopedProfile && !Object.keys(overrides).length ? { configPath: paths.settingsPath } : overrides;
+  await recordHarnessCustomPath(ctx.home, profile.id, recorded, false);
   // `off` at a custom path leaves the default config alone: while that one
   // is still routed, the harness stays enabled so a key rotation still
   // re-points it. A default file that isn't a regular file (a named pipe)
   // isn't read; the harness stays enabled, the safe side for key sync.
   const defaultCtx = withoutPathOverrides(ctx, profile.id);
+  if (profile.id === "deepseek") defaultCtx.configPath = path.join(ctx.home, DEEPSEEK_HOME_RELATIVE_DIR, "settings.yaml");
   const custom = Object.keys(overrides).length > 0;
   const defaultUnreadable = custom && await hasSpecialFile(profile.paths(defaultCtx));
   const defaultStillRouted = custom && (defaultUnreadable || await isHarnessRouted(profile, defaultCtx));
@@ -499,7 +545,21 @@ export async function engineOff(profile, ctx) {
   // set here: Pi, for one, keeps the Fireworks key next to Azure settings.
   const defaultOnFireworks = defaultStillRouted && !defaultUnreadable && typeof profile.providerStatus === "function"
     && await Promise.resolve().then(() => profile.providerStatus(defaultCtx)).catch(() => "") === "fireworks";
-  await setHarnessEnabled(ctx.home, profile.id, defaultStillRouted, defaultOnFireworks ? "fireworks" : "");
+  let ambientStillRouted = false;
+  if (scopedProfile) {
+    const ambientCtx = withoutPathOverrides(ctx, profile.id);
+    const ambientPaths = profile.paths(ambientCtx);
+    try {
+      const ambientProfile = deepseekNexusProfile(ambientPaths.settingsPath);
+      if (ambientProfile.home !== scopedProfile.home && ambientPaths.settingsPath !== defaultCtx.configPath) {
+        ambientStillRouted = await profile.providerStatus(ambientCtx) === "fireworks";
+      }
+    } catch {
+      // An unverified ambient home does not establish an active connection.
+    }
+  }
+  await setHarnessEnabled(ctx.home, profile.id, defaultStillRouted || ambientStillRouted,
+    defaultOnFireworks || ambientStillRouted ? "fireworks" : "");
   if (profile.envHookOff !== false) {
     await reconcileShellEnvHook(ctx.home);
   }

@@ -14,10 +14,8 @@
  *   NEXUS_CODEX_ULTRAFAST_WIDTH=0  no terminal width probe (the badge follows the text)
  */
 
-import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
 
 import { keyExportEntryArgs } from "../../lib/harnesses/codex/key-export.mjs";
 import { parseToml } from "../../lib/harnesses/codex/toml.mjs";
@@ -25,39 +23,7 @@ import { readText, writeAtomic } from "./files.mjs";
 import { httpFetch } from "./http.mjs";
 import { storedKeyForExport } from "./key-source.mjs";
 import { createStatusServer } from "./server.mjs";
-
-const run = (cmd, args) => new Promise((resolve) => {
-  try {
-    execFile(cmd, args, { timeout: 800, maxBuffer: 1 << 20 }, (error, stdout) => resolve(error ? "" : String(stdout)));
-  } catch {
-    resolve("");
-  }
-});
-
-/**
- * The width of the terminal Codex runs in: Codex doesn't pass it to a status
- * line provider. The Codex TUI is the `codex` process with a terminal; with
- * several, the one whose working directory is the displayed thread's.
- */
-async function probeColumns(cwd) {
-  if (process.platform === "win32") return 0;
-  const ps = await run("ps", ["-A", "-o", "pid=,tty=,comm="]);
-  const tuis = ps.split("\n").map((line) => line.trim().split(/\s+/)).filter(([pid, tty, comm]) =>
-    /^\d+$/.test(pid ?? "") && /^[A-Za-z0-9/]+$/.test(tty ?? "") && tty !== "??" && tty !== "?" && path.basename(comm ?? "") === "codex");
-  if (!tuis.length) return 0;
-  let pick = tuis[0];
-  if (tuis.length > 1 && cwd) {
-    const out = await run("lsof", ["-a", "-d", "cwd", "-Fpn", "-p", tuis.map(([pid]) => pid).join(",")]);
-    let pid = "";
-    for (const line of out.split("\n")) {
-      if (line.startsWith("p")) pid = line.slice(1);
-      else if (line.startsWith("n") && line.slice(1) === cwd) pick = tuis.find(([p]) => p === pid) ?? pick;
-    }
-  }
-  const flag = process.platform === "darwin" ? "-f" : "-F";
-  const size = (await run("stty", [flag, `/dev/${pick[1]}`, "size"])).trim().split(/\s+/).map(Number);
-  return size[1] > 0 ? size[1] : 0;
-}
+import { probeColumns } from "./terminal.mjs";
 
 /** The key Nexus's key export (as named in Codex's config) would print, read in this process. */
 const runKeyExport = (command, args) => storedKeyForExport(keyExportEntryArgs(command, args));

@@ -50,7 +50,7 @@ import { HARNESSES } from "./id.mjs";
  * @typedef {Object} HarnessAdapter
  * @property {HarnessId} id
  * @property {string} label
- * @property {(ctx: HarnessContext) => Promise<void|{ cancelled?: boolean }>} on
+ * @property {(ctx: HarnessContext) => Promise<void|{ cancelled?: boolean, unverifiedSelection?: boolean }>} on
  * @property {(ctx: HarnessContext) => Promise<void>} off
  * @property {(ctx: HarnessContext) => Promise<void>} status
  * @property {(ctx: HarnessContext) => Promise<"fireworks"|"azure"|"none"|"custom"|"default">} [providerStatus]

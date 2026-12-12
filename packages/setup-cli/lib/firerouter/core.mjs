@@ -177,9 +177,9 @@ export function omitHeaders(headers, headerNames) {
  * Build a `settingsEnv`-shaped object (with an ANTHROPIC_CUSTOM_HEADERS string)
  * from a harness's stored provider headers, so a repeat `on` can recover the
  * Anthropic BYOK key that lives only in those headers via
- * resolveFirerouterByokKeys. Returns `{}` when the BYOK header is absent.
- * Stored OpenAI headers ride along as OPENAI_BYOK_HEADER so resolveOpenaiKey
- * can recover them the same way.
+ * resolveAutoProviderKeyHeaders. Returns `{}` when no BYOK header is present.
+ * Stored OpenAI headers ride along as OPENAI_BYOK_HEADER so it can recover
+ * them the same way.
  * @param {Record<string, string>} [headers]
  * @returns {Record<string, string>}
  */

@@ -33,7 +33,7 @@ export const BANNER_MS = 5_000;
 export const ROWS = 2;
 export const MAX_ROWS = 9;
 /** Rows above this stay empty, so nothing touches the text above the band. */
-export const FIRST_SPARK_ROW = 1;
+const FIRST_SPARK_ROW = 1;
 export const LOGO_ROW = 1;
 export const TITLE_ROW = 6;
 export const SUBTITLE_ROW = 8;
@@ -174,7 +174,7 @@ function cellsOf(text, tone, bold = false) {
 }
 
 /** The title cells, in the prototype's pale orange, bold. */
-export function titleCells() {
+function titleCells() {
   return cellsOf(TITLE, "amberHi", true);
 }
 

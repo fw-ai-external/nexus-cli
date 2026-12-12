@@ -361,6 +361,7 @@ describe("Windows uninstall process preflight", () => {
         XDG_CONFIG_HOME: path.join(tempHome, ".config"),
         APPDATA: path.join(tempHome, "AppData", "Roaming"),
         LOCALAPPDATA: path.join(tempHome, "AppData", "Local"),
+        DSH_HOME: path.join(tempHome, ".dsh"),
       };
       const beforeEnv = Object.fromEntries(Object.keys(isolatedEnv).map((name) => [name, process.env[name]]));
       let checks = 0;

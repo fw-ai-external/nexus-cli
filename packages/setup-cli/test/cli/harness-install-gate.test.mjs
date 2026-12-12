@@ -119,8 +119,8 @@ describe("harness install gate", () => {
   it("allows `on` once the command is on PATH", async () => {
     await withTempHome("install-gate-present-", async (home) => {
       const { bin, env } = await gateEnvSignedIn(home);
-      await installFakeCommand(bin, "pi");
-      const result = await runCli(["pi", "on"], { home, env, installGate: true });
+      await installFakeCommand(bin, "codex");
+      const result = await runCli(["codex", "on"], { home, env, installGate: true });
       assert.equal(result.code, 0, result.stderr);
     });
   });
@@ -138,7 +138,7 @@ describe("harness install gate", () => {
   it("--skip-install-check overrides a false negative", async () => {
     await withTempHome("install-gate-skip-", async (home) => {
       const { env } = await gateEnvSignedIn(home);
-      const result = await runCli(["pi", "on", "--skip-install-check"], { home, env, installGate: true });
+      const result = await runCli(["codex", "on", "--skip-install-check"], { home, env, installGate: true });
       assert.equal(result.code, 0, result.stderr);
     });
   });
@@ -146,8 +146,8 @@ describe("harness install gate", () => {
   it("re-applies a harness Nexus already enabled", async () => {
     await withTempHome("install-gate-enabled-", async (home) => {
       const { env } = await gateEnvSignedIn(home);
-      await setHarnessEnabled(home, "pi", true);
-      const result = await runCli(["pi", "on"], { home, env, installGate: true });
+      await setHarnessEnabled(home, "codex", true);
+      const result = await runCli(["codex", "on"], { home, env, installGate: true });
       assert.equal(result.code, 0, result.stderr);
     });
   });

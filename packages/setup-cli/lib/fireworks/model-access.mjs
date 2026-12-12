@@ -13,6 +13,8 @@
  * before switching a model.
  */
 import process from "node:process";
+import { isCodexSignInGptCandidate } from "../harnesses/codex/catalog.mjs";
+import { HARNESS } from "../harness/id.mjs";
 import {
   AUTO_MODEL_ID,
   NEXUS_AUTO_MODEL_ID,
@@ -190,6 +192,7 @@ export function blockedConfiguredModels(configured, catalog, { servedOutsideCata
  *   catalogUpdatedAt: string | null,
  *   stale?: boolean,
  *   blocked: Array<{ slot: string, model: string }>,
+ *   unverified?: Array<{ slot: string, model: string }>,
  * }} ModelAccessReport
  */
 
@@ -203,10 +206,10 @@ export function blockedConfiguredModels(configured, catalog, { servedOutsideCata
  * (signing in refreshes it). `stale` is true when the catalog is older than
  * its refresh interval, so a policy change since may not show yet.
  * @param {Array<{ slot: string, model: string }>} configured
- * @param {{ servedOutsideCatalog?: (modelId: string) => boolean, home?: string, apiKey?: string }} [options]
+ * @param {{ harnessId?: string, servedOutsideCatalog?: (modelId: string) => boolean, home?: string, apiKey?: string }} [options]
  * @returns {ModelAccessReport}
  */
-export function modelAccessReport(configured, { servedOutsideCatalog, home, apiKey } = {}) {
+export function modelAccessReport(configured, { harnessId, servedOutsideCatalog, home, apiKey } = {}) {
   const unchecked = (reason) => ({ checked: false, reason, catalogUpdatedAt: null, blocked: [] });
   if (!(configured ?? []).some((entry) => typeof entry?.model === "string" && entry.model.trim())) {
     return unchecked("nothing-configured");
@@ -221,11 +224,16 @@ export function modelAccessReport(configured, { servedOutsideCatalog, home, apiK
     if (key && cache.keyFingerprint && cache.keyFingerprint !== catalogKeyFingerprint(key)) {
       return unchecked("other-account");
     }
+    const missing = blockedConfiguredModels(configured, entries, { servedOutsideCatalog });
+    const unverified = harnessId === HARNESS.CODEX
+      ? missing.filter(({ model }) => isCodexSignInGptCandidate(model))
+      : [];
     return {
       checked: true,
       catalogUpdatedAt: cache.cachedAt > 0 ? new Date(cache.cachedAt).toISOString() : null,
       stale: !(cache.cachedAt > 0) || Date.now() - cache.cachedAt >= catalogTtlMs(),
-      blocked: blockedConfiguredModels(configured, entries, { servedOutsideCatalog }),
+      blocked: missing.filter((entry) => !unverified.includes(entry)),
+      ...(unverified.length ? { unverified } : {}),
     };
   } catch {
     return unchecked("no-catalog");
@@ -252,17 +260,50 @@ export function formatBlockedModels(blocked) {
   return `${subject} ${verb} available to this account. ${MODEL_ACCESS_POLICY_HINT}`;
 }
 
+function describesUnverifiedCodexPin(harnessCommand, blocked) {
+  return harnessCommand === HARNESS.CODEX && blocked.every(({ model }) => isCodexSignInGptCandidate(model));
+}
+
+function formatUnverifiedCodexPins(blocked) {
+  return `Nexus couldn't verify current access to ${blocked.map(describeBlocked).join(", ")}.`;
+}
+
 /**
  * Status copy for a harness whose configured models include blocked ones.
  * @param {string} harnessCommand e.g. `claude`
  * @param {Array<{ slot: string, model: string }>} blocked
  */
 export function formatBlockedModelsStatusNote(harnessCommand, blocked, {
-  advice = `Run \`nexus ${harnessCommand} on\` to switch to an allowed model.`,
+  advice,
   asOf = "",
 } = {}) {
-  const when = asOf ? ` (per the model catalog from ${asOf}; run \`nexus model list --refresh\` to recheck)` : "";
-  return `${formatBlockedModels(blocked)}${when} Requests to ${blocked.length === 1 ? "it" : "them"} will fail. ${advice}`;
+  const when = catalogDateNote(asOf);
+  const next = advice ?? `Run \`nexus ${harnessCommand} on\` to switch to an allowed model.`;
+  return `${formatBlockedModels(blocked)}${when} Requests to ${blocked.length === 1 ? "it" : "them"} will fail. ${next}`;
+}
+
+function catalogDateNote(asOf) {
+  return asOf ? ` (per the model catalog from ${asOf}; run \`nexus model list --refresh\` to recheck)` : "";
+}
+
+/**
+ * @param {string} harnessCommand
+ * @param {ModelAccessReport | undefined} report
+ * @param {{ advice?: string, codexRecoveryTarget?: string }} [options]
+ */
+export function formatModelAccessStatusNote(harnessCommand, report, {
+  advice,
+  codexRecoveryTarget = "`nexus codex on --model auto`",
+} = {}) {
+  const asOf = staleCatalogDate(report);
+  const notes = [];
+  if (report?.blocked?.length) {
+    notes.push(formatBlockedModelsStatusNote(harnessCommand, report.blocked, { advice, asOf }));
+  }
+  if (report?.unverified?.length) {
+    notes.push(`${formatUnverifiedCodexPins(report.unverified)}${catalogDateNote(asOf)} To try Nexus Auto, run ${codexRecoveryTarget}.`);
+  }
+  return notes.join(" ");
 }
 
 /**
@@ -326,6 +367,7 @@ export function canPromptForModelSwitch(ctx = {}) {
  *   blocked: Array<{ slot: string, model: string }>,
  *   replacement: string,
  *   switchCommand?: string,
+ *   switchTarget?: string,
  *   ask?: (question: string) => Promise<boolean | null>,
  *   note?: (message: string) => void,
  * }} args
@@ -337,6 +379,7 @@ export async function offerModelAccessSwitch({
   blocked,
   replacement,
   switchCommand = `nexus ${harnessCommand} on --model ${replacement}`,
+  switchTarget = switchCommand,
   ask,
   note = (message) => process.stderr.write(`${message}\n`),
 }) {
@@ -344,22 +387,23 @@ export async function offerModelAccessSwitch({
     return false;
   }
   try {
-    const summary = formatBlockedModels(blocked);
+    const unverified = describesUnverifiedCodexPin(harnessCommand, blocked);
+    const summary = unverified ? formatUnverifiedCodexPins(blocked) : formatBlockedModels(blocked);
     const them = blocked.length === 1 ? "it" : "them";
     // A quiet run (an upgrade's re-`on`) still gets one line: it is the only
     // time the user hears about it before requests start failing.
     if (!replacement) {
       note(ctx.quiet
         ? `${summary} Run \`nexus model list --refresh\` to see the models you can use.`
-        : `${summary} This account's catalog lists no model to switch to, so Nexus left your settings as they are. `
+        : `${summary} This account's catalog lists no ${harnessCommand === HARNESS.CODEX ? "Codex-compatible " : ""}model to switch to, so Nexus left your settings as they are. `
           + "Run `nexus model list --refresh` to see the models you can use.");
       return false;
     }
     if (!ask && typeof ctx.askModelSwitch !== "function" && !canPromptForModelSwitch(ctx)) {
       note(ctx.quiet
-        ? `${summary} To switch, run: ${switchCommand}`
-        : `${summary} Nexus left your settings as they are, so requests to ${them} will fail. `
-          + `To switch, run: ${switchCommand}`);
+        ? `${summary} To switch, run: ${switchTarget}`
+        : `${summary} Nexus left your settings as they are${unverified ? "." : `, so requests to ${them} will fail.`} `
+          + `To switch, run: ${switchTarget}`);
       return false;
     }
     note(summary);
@@ -370,7 +414,7 @@ export async function offerModelAccessSwitch({
         ? await ctx.askModelSwitch(question)
       : await (await import("../auth/login/prompts.mjs")).promptYesNo(question);
     if (answer !== true) {
-      note(`Kept as is. To switch later, run: ${switchCommand}`);
+      note(`Kept as is. To switch later, run: ${switchTarget}`);
       return false;
     }
     return true;

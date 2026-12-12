@@ -1,12 +1,9 @@
 /**
  * Reference list pricing for non-Fireworks providers (USD per 1M tokens).
  *
- * Deliberately dependency-free. These tables were part of incumbent-detect.mjs,
- * which imports every harness's config reader (Codex TOML, Cursor SQLite, VS
- * Code, OpenCode, Pi) — so anything wanting a rate lookup pulled that whole
- * graph in, including optional npm packages. The Claude cost engine and the
- * status line only need the table, so it lives here on its own; incumbent
- * detection re-exports it for its existing callers. Its only dependency is
+ * Deliberately dependency-free so the Claude cost engine, the status line and
+ * the demo can look up a rate without pulling in any harness's config reader
+ * (Codex TOML, Cursor SQLite, VS Code, OpenCode, Pi). Its only dependency is
  * the leaf models.dev list-price cache (lib/pricing/list-price-cache.mjs),
  * which wins on key collisions so refreshed prices beat these bundled rows —
  * the tables below stay as the offline fallback.

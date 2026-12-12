@@ -8,6 +8,8 @@ import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { migrateClaudeBakedAnthropicKeyOnUpgrade } from "../../lib/harnesses/claude/upgrade-migrations.mjs";
 import { CLAUDE_KEY_HELPER_FALLBACK_NOTE } from "../../lib/harnesses/claude/upgrade-reon.mjs";
+import { deepseekPathsFor } from "../../lib/harness/context.mjs";
+import { deepseekDataDir, enableDeepseekFireworks } from "../../lib/harnesses/deepseek/core.mjs";
 import { reapplySavedProviderKeysOnUpgrade } from "../../lib/system/provider-keys-upgrade.mjs";
 import { withTempHome } from "../helpers.mjs";
 
@@ -25,6 +27,27 @@ function recorder() {
 }
 
 describe("reapplySavedProviderKeysOnUpgrade", () => {
+  it("never re-runs DeepSeek on for a profile claimed by another installation", async (t) => {
+    await withTempHome("upgrade-keys-foreign-deepseek-", async (home) => {
+      const previousDshHome = process.env.DSH_HOME;
+      t.after(() => {
+        if (previousDshHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = previousDshHome;
+      });
+      process.env.DSH_HOME = path.join(home, "deepseek");
+      const owner = path.join(home, "owner");
+      await mkdir(owner);
+      await enableDeepseekFireworks({
+        ...deepseekPathsFor({ home }), installationHome: owner, dataDir: deepseekDataDir(owner),
+        effectiveApiKey: "fw_test_foreign_upgrade", headers: { "x-anthropic-api-key": ANT },
+      });
+      await writeGlobalConfig(home, { anthropicApiKey: ANT, harnesses: { deepseek: { enabled: true, provider: "fireworks" } } });
+      const { ran, run } = recorder();
+      assert.deepEqual(await reapplySavedProviderKeysOnUpgrade(home, { run }), []);
+      assert.deepEqual(ran, []);
+    });
+  });
+
   it("re-runs on for connected harnesses missing a saved key, skipping those that already carry it", async () => {
     await withTempHome("upgrade-keys-reapply-", async (home) => {
       await writeGlobalConfig(home, {

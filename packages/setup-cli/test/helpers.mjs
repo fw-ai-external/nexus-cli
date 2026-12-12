@@ -77,9 +77,10 @@ export function seedOnCommandCatalog(home, args = []) {
 // claudeCredentialsPath() honors CLAUDE_CONFIG_DIR over home, so a dev
 // machine running Claude Code under a custom config dir leaks real OAuth
 // creds into the tests (e.g. "claude on --opus firerouter" succeeds when it should
-// fail for lack of an Anthropic key). claudeCredentialsPath is the only
-// reader of CLAUDE_CONFIG_DIR, so dropping it here is safe and makes the
-// temp home authoritative.
+// fail for lack of an Anthropic key), and the key helper's claude.ai sign-in
+// check (claudeAiLoginPresent) would read that profile's .claude.json.
+// Dropping it here makes the temp home authoritative; runFireconnect also
+// blanks it for its child unless a test sets it.
 delete process.env.CLAUDE_CONFIG_DIR;
 
 // Attribution header value for the version under test. Read from package.json so
@@ -403,10 +404,11 @@ export function isolatedChildHome(env = {}) {
 export function isolatedProfileEnv(home) {
   return {
     HOME: home,
+    DSH_HOME: "",
     USERPROFILE: home,
     APPDATA: path.join(home, "AppData", "Roaming"),
     LOCALAPPDATA: path.join(home, "AppData", "Local"),
-    ProgramW6432: path.join(home, "Program Files"),
+    ProgramW6432: process.env.NEXUS_TEST_PI_FIXTURE_ROOT || path.join(home, "Program Files"),
     ProgramFiles: path.join(home, "Program Files"),
     "ProgramFiles(x86)": path.join(home, "Program Files (x86)"),
     XDG_CACHE_HOME: path.join(home, ".cache"),
@@ -510,6 +512,7 @@ export function runFireconnect(args, env = {}) {
         ANTHROPIC_AUTH_TOKEN: env.ANTHROPIC_AUTH_TOKEN ?? "",
         CLAUDE_CODE_OAUTH_TOKEN: env.CLAUDE_CODE_OAUTH_TOKEN ?? "",
         NEXUS_CLAUDE_KEY_HELPER: env.NEXUS_CLAUDE_KEY_HELPER ?? "",
+        CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR ?? "",
         NEXUS_CODEX_RATE_HOOK: env.NEXUS_CODEX_RATE_HOOK ?? "",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -529,7 +532,9 @@ export function runFireconnect(args, env = {}) {
 
 export async function seedKeychainConfig(home, apiKey) {
   const prevHome = process.env.HOME;
+  const prevDeepseekHome = process.env.DSH_HOME;
   process.env.HOME = home;
+  delete process.env.DSH_HOME;
   try {
     // The in-memory secret store keeps module-global backend state; reset it so
     // this seed initializes for THIS home (otherwise a prior seed's home stays
@@ -539,6 +544,8 @@ export async function seedKeychainConfig(home, apiKey) {
     const { persistApiKeyToKeychain } = await import("../lib/keys/api-key.mjs");
     await persistApiKeyToKeychain(home, apiKey);
   } finally {
+    if (prevDeepseekHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDeepseekHome;
     if (prevHome === undefined) {
       delete process.env.HOME;
     } else {
@@ -568,6 +575,7 @@ export async function runCli(args, { home = isolatedChildHome(), env = {}, insta
         ANTHROPIC_AUTH_TOKEN: env.ANTHROPIC_AUTH_TOKEN ?? "",
         CLAUDE_CODE_OAUTH_TOKEN: env.CLAUDE_CODE_OAUTH_TOKEN ?? "",
         NEXUS_CLAUDE_KEY_HELPER: env.NEXUS_CLAUDE_KEY_HELPER ?? "",
+        CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR ?? "",
         NEXUS_CODEX_RATE_HOOK: env.NEXUS_CODEX_RATE_HOOK ?? "",
       },
       stdio: ["ignore", "pipe", "pipe"],

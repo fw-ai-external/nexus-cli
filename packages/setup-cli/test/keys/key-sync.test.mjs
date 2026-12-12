@@ -30,6 +30,8 @@ import {
 } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
 import { IS_WINDOWS, itIfSqlite, runCli, withTempHome } from "../helpers.mjs";
 
+delete process.env.DSH_HOME;
+
 const NEW_KEY = "fw_fresh_key_000000000000000000000";
 
 async function enableHarnessesForSync(home, ids) {

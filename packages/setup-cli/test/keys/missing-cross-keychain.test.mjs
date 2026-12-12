@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { describe, it, beforeEach, afterEach } from "node:test";
+import { pathToFileURL } from "node:url";
 import { itIfNpm, seedOnCommandCatalog } from "../helpers.mjs";
 
 import {
@@ -90,6 +91,7 @@ function fileBackendEnv(home) {
   };
   delete env.NEXUS_SECRET_STORE;
   delete env.FIREWORKS_API_KEY;
+  delete env.DSH_HOME;
   return env;
 }
 
@@ -235,5 +237,56 @@ describe("dep-less checkout configure", () => {
       `${res.stdout}\n${res.stderr}`,
       /cross-keychain secret module could not be loaded/,
     );
+  });
+});
+
+describe("stored-only key export with the keychain module missing", () => {
+  it("never runs npm install, while the full CLI's startup repair does", { skip: process.platform === "win32" }, async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-export-norepair-"));
+    const setupDir = await mkdtemp(path.join(os.tmpdir(), "fc-setup-norepair-"));
+    try {
+      await cp(resolveSetupCliDir(), setupDir, { recursive: true });
+      await rm(path.join(setupDir, "node_modules", "cross-keychain"), { recursive: true, force: true });
+      // An npm on PATH that only leaves a marker: any repair attempt shows.
+      const fakeBin = path.join(home, "fake-bin");
+      const marker = path.join(home, "npm-ran");
+      mkdirSync(fakeBin);
+      writeFileSync(path.join(fakeBin, "npm"), `#!/bin/sh\nprintf x >> ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+      const env = {
+        ...process.env,
+        HOME: home,
+        XDG_DATA_HOME: path.join(home, "data"),
+        XDG_CONFIG_HOME: path.join(home, "cfg"),
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+      };
+      for (const name of ["NEXUS_SECRET_STORE", KEY_STORAGE_ENV, "KEYRING_FILE_MASTER_KEY", "FIREWORKS_API_KEY"]) delete env[name];
+      const exported = spawnSync(
+        process.execPath,
+        [path.join(setupDir, "bin/nexus-key-export.mjs"), "--home", home, "key", "export", "--stored-only"],
+        { env, encoding: "utf8", timeout: 30000 },
+      );
+      assert.notEqual(exported.status, 0, "no key stored");
+      assert.equal(exported.stdout, "");
+      await assert.rejects(access(marker), { code: "ENOENT" }, "the export script ran no npm");
+      // The script narrows PATH itself, which would hide the fake npm, so also
+      // call the export function directly with the fake npm on PATH. With the
+      // keychain module missing, both reads fall back to the file store under
+      // the temp home: no real keychain is touched.
+      const exportKey = pathToFileURL(path.join(setupDir, "lib/keys/export-key.mjs")).href;
+      const direct = (storedOnly) => spawnSync(process.execPath, [
+        "--input-type=module", "-e",
+        "const [url, home, only] = process.argv.slice(1); const { exportFireworksApiKey } = await import(url); "
+          + "await exportFireworksApiKey(home, { storedOnly: only === '1' }).catch(() => {});",
+        exportKey, home, storedOnly ? "1" : "0",
+      ], { env: { ...env, [KEY_STORAGE_ENV]: "file", KEYRING_FILE_MASTER_KEY: "c".repeat(64) }, encoding: "utf8", timeout: 30000 });
+      direct(true);
+      await assert.rejects(access(marker), { code: "ENOENT" }, "a stored-only read ran no npm");
+      // Control: the same read allowed to repair reaches the fake npm.
+      direct(false);
+      await assert.doesNotReject(access(marker), "a plain read's repair reached the fake npm");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(setupDir, { recursive: true, force: true });
+    }
   });
 });

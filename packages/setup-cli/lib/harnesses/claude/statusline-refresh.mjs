@@ -23,7 +23,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -98,7 +98,7 @@ function resolvePriceRefreshGatewayUrl(gatewayUrl, defaultGatewayUrl) {
 const MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // Upper bound the pre-print poll waits: slow networks fall back to the cached
 // line while the detached runner heals the next turn. Once per session.
-export const STATUSLINE_HEAL_TIMEOUT_MS = 3000;
+const STATUSLINE_HEAL_TIMEOUT_MS = 3000;
 const STATUSLINE_HEAL_POLL_MS = 100;
 
 /** Session id from a transcript path: basename without `.jsonl`, else "". */
@@ -116,6 +116,41 @@ export function sessionIdFromTranscript(transcriptPath) {
 export function hasUnpricedModels(usage) {
   return Array.isArray(usage?.models)
     && usage.models.some((model) => model == null || model.cost == null);
+}
+
+function ensurePrivateDirSync(dirPath) {
+  try {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+  }
+  if (process.platform === "win32") {
+    let info = lstatSync(dirPath);
+    if (info.isSymbolicLink() && path.basename(dirPath).toLowerCase() === ".nexus") {
+      const target = path.resolve(path.dirname(dirPath), readlinkSync(dirPath));
+      const expected = path.resolve(path.dirname(dirPath), ".fireconnect");
+      if (target.toLowerCase() !== expected.toLowerCase()) {
+        throw new Error("Unsafe private directory");
+      }
+      info = lstatSync(target);
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error("Unsafe private directory");
+    }
+    return;
+  }
+  const fd = openSync(dirPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isDirectory() || info.uid !== process.getuid()) {
+      throw new Error("Unsafe private directory");
+    }
+    if ((info.mode & 0o7777) !== 0o700) {
+      fchmodSync(fd, 0o700);
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function markerDir(home) {
@@ -214,8 +249,9 @@ export function claimSessionPriceHealing({ home = "", transcriptPath = "", usage
     if (!home || !sessionId) {
       return false;
     }
+    ensurePrivateDirSync(path.join(home, ".nexus"));
     const dir = markerDir(home);
-    mkdirSync(dir, { recursive: true });
+    ensurePrivateDirSync(dir);
     const attempted = readAttemptedModels(markerFor(home, sessionId)) ?? [];
     const claimed = [];
     try {

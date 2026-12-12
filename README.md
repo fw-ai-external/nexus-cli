@@ -2,7 +2,7 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/fw-ai-external/nexus-cli/blob/main/LICENSE)
 
-> **One key. Ten harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Cursor, VS Code, GitHub Copilot (app and CLI), and DeepSeek Harness.
+> **One key. Twelve harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Cursor, VS Code, GitHub Copilot (app and CLI), DeepSeek Harness, Hermes Agent, and Factory Droid.
 
 Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd/systemd user unit) and is covered under [Claude Desktop](#claude-desktop).
 
@@ -15,7 +15,7 @@ Nexus CLI points each harness at Fireworks by editing that harness's own setting
 **Contents:** [Quick start](#quick-start) · [Supported harnesses](#supported-harnesses) ·
 [Default models](#default-models) · [Claude Code](#claude-code) · [Codex](#codex) ·
 [OpenCode](#opencode) · [Pi](#pi) · [Cursor](#cursor) · [VS Code Chat](#vs-code-chat) ·
-[GitHub Copilot app](#github-copilot-app) · [GitHub Copilot CLI](#github-copilot-cli) · [DeepSeek Harness](#deepseek-harness) · [Hermes Agent](#hermes-agent) ·
+[GitHub Copilot app](#github-copilot-app) · [GitHub Copilot CLI](#github-copilot-cli) · [DeepSeek Harness](#deepseek-harness) · [Hermes Agent](#hermes-agent) · [Factory Droid](#factory-droid) ·
 [Claude Desktop](#claude-desktop) · [Nexus Auto](#firerouter-is-now-nexus-auto) · [Models](#models) ·
 [Azure / Foundry](#azure-microsoft-foundry-endpoints) · [CLI reference](#cli-reference) ·
 [Keys and storage](#keys-and-storage) · [Troubleshooting](#troubleshooting) ·
@@ -94,11 +94,11 @@ nexus claude off                 # back to exactly how things were
 ```
 
 Use any harness name in place of `claude`: `claude-desktop`, `opencode`, `codex` (or `chatgpt`),
-`pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`. Start with `nexus help`, then use `nexus <harness> help` or `nexus <command> --help` for options.
+`pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`. Start with `nexus help`, then use `nexus <harness> help` or `nexus <command> --help` for options.
 
 ### Install notes
 
-- You need **bash**, **git**, and **Node.js 22+**. If Node is missing or too old, the installer offers to install Node via Homebrew on macOS (asks first), or points you to nvm / nodejs.org / NodeSource elsewhere.
+- The shell installer needs **bash** and **Node.js 22+ with npm**. Default installs download an HTTPS tarball using **curl** or **GNU wget** and extract it using **tar** with gzip support. **git** is only needed for a custom `NEXUS_SOURCE` or the SSH checkout below. If Node is missing or too old, the installer offers to install Node via Homebrew on macOS (asks first), or points you to nvm / nodejs.org / NodeSource elsewhere.
 - The installer puts the CLI in `~/.nexus/cli`, adds the `nexus` launcher to `~/.local/bin` and your shell `PATH`, and runs the same cleanup as `nexus update`. It does not sign you in or change harness settings — that's steps 2 and 3.
 - **Windows:** run the install from Git Bash. Piping it through PowerShell breaks line endings (`set: pipefail\r`).
 
@@ -125,8 +125,9 @@ Every harness supports `on`, `off`, `status`, and `help`, and every model change
 | [VS Code Chat](#vs-code-chat) | `nexus vscode` | `chatLanguageModels.json` + `state.vscdb` | **Quit VS Code first** |
 | [GitHub Copilot app](#github-copilot-app) | `nexus copilot-app` | `~/.copilot/data.db` (SQLite) | **Quit Copilot first** |
 | [GitHub Copilot CLI](#github-copilot-cli) | `nexus copilot-cli` | `~/.copilot/providers.json` + `settings.json` | Restart `copilot` after |
-| [DeepSeek Harness](#deepseek-harness) | `nexus deepseek` | `~/.dsh/settings.yaml` + patch layers | Restart `dsh` after |
+| [DeepSeek Harness](#deepseek-harness) | `nexus deepseek` | `~/.dsh/nexus/profiles/nexus/` | Open with `nexus deepseek launch` |
 | [Hermes Agent](#hermes-agent) | `nexus hermes` | `~/.hermes/config.yaml` + `.env` | Restart `hermes` after |
+| [Factory Droid](#factory-droid) | `nexus factory` | `~/.factory/settings.json` | Picked up live; choose with `/model` |
 | [Claude Desktop](#claude-desktop) (Limited) | `nexus claude-desktop` | Claude-3p provider profile + loopback shim | **Quit and reopen Desktop after** |
 
 `off` restores from a snapshot kept under `~/.nexus/` (files) or removes exactly what Nexus CLI
@@ -185,8 +186,10 @@ instead: Claude Code then gets the Fireworks key from Nexus's key store (the OS 
 where there is one) through an `apiKeyHelper` that runs `nexus key export`, and
 `nexus claude status` shows `Auth: nexus key export hook`. Removing the Node version it was
 set up with doesn't break it (it runs another Node 22+ under your home folder, or Homebrew's
-or the system's), and `nexus claude status` warns if none is left. Not on Windows yet: there
-the key stays in the header. Later runs of `nexus claude on` and upgrades keep it;
+or the system's), and `nexus claude status` warns if none is left. On Windows the helper
+clears `NODE_OPTIONS`/`NODE_PATH` in `cmd.exe` and runs the Node it was set up with: if that
+Node is removed, `nexus claude status` says so, and `nexus claude on` (or `nexus update`, for
+the default settings file) points it at the current one. Later runs of `nexus claude on` and upgrades keep it;
 `NEXUS_CLAUDE_KEY_HELPER=0 nexus claude on` puts the key back in the header. Nexus keeps the header, and says so, while Claude Code is signed in to claude.ai (the
 helper would take over that sign-in and turn off its claude.ai connectors) or has an
 Anthropic key, token or `apiKeyHelper` of your own, since the helper would override it. To
@@ -298,9 +301,13 @@ GPT turns are paid by, in order:
 2. **An OpenAI Provider Key** on your Fireworks account ([Provider Keys](https://docs.fireworks.ai/nexus/provider-keys)).
 
 With neither, GPT models fail but `auto` keeps working on open models. The `/model` picker
-lists stock Codex's GPT models first (read with `codex debug models`, so new ones appear as
-Codex offers them; `NEXUS_CODEX_MODEL_PROBE=0` skips that and keeps the last list), then the
-Fireworks catalog. A re-run keeps the model you're on.
+lists the GPT models bundled with Codex first, then the Fireworks catalog. Nexus reads
+the bundled list without using your sign-in. For the Codex CLI, Nexus verifies only
+direct native binaries in known install locations, Homebrew Cask, npm under the active
+nvm version, and standard npm global prefixes. Volta and Bun shims are not verified.
+Nexus can also read the bundled CLI in the system ChatGPT app on macOS. For other
+layouts, or if no install can be verified, Nexus uses the cached or default list.
+`NEXUS_CODEX_MODEL_PROBE=0` skips the lookup. A re-run keeps the model you're on.
 
 **Notes that matter:**
 
@@ -421,15 +428,35 @@ nexus copilot-cli off
 
 ## DeepSeek Harness
 
-Sends [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) through
-Fireworks: writes the `fireworks` provider and default model into `~/.dsh/settings.yaml`
-plus the `cordis.patch.yml` layers dsh composes over it, and saves your key as
-`FIREWORKS_API_KEY` in `~/.dsh/.credentials.yaml` (owner-only). `--config-path <path>` for a
-`settings.yaml` elsewhere (credentials stay next to that file).
+Connects a dedicated [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
+(`dsh`) profile to Fireworks. Nexus writes the provider, default model, and owner-only
+credential under `~/.dsh/nexus/profiles/nexus/`. The separate DeepSeek home prevents
+the Nexus profile from importing shared legacy settings. Other profiles do not inherit this route or
+credential. Use `nexus deepseek launch` to open the Nexus web profile.
+Launch uses standard installation directories rather than the inherited `PATH`.
+Install `dsh` globally or in your standard user bin directory (such as
+`~/.local/bin` on Unix or the default per-user npm directory on Windows).
+
+Nexus honors `DSH_HOME`. If you use `--config-path <path>`, pass the same
+`settings.yaml` path to `launch`; Nexus uses its containing directory as the harness home.
+Upgrades clean up legacy shared entries only when a Nexus backup verifies ownership.
+Upgrade and uninstall check both `~/.dsh` and the current `DSH_HOME`, plus custom
+locations recorded by Nexus. They cannot discover a previous unrecorded home or
+a backup directory used with only `--data-dir`. For each such setup, run
+`nexus deepseek on` to migrate or `nexus deepseek off` to disconnect, using the
+original `DSH_HOME`, `--config-path`, and `--data-dir` as applicable. If the
+backup is missing, review the old `.env`, `.credentials.yaml`, settings, and
+patches for stale Fireworks or provider keys, remove those copies, and rotate
+the affected keys.
+
+On Windows, setup, launch, and key rotation require a private Nexus profile.
+If Nexus cannot verify the permissions, use a private local DeepSeek home or
+restrict access to your Windows user, SYSTEM, and Administrators before retrying.
 
 ```bash
 nexus deepseek
 nexus deepseek --model glm-latest
+nexus deepseek launch
 nexus deepseek off
 ```
 
@@ -454,6 +481,44 @@ nexus hermes
 nexus hermes --model glm-latest
 nexus hermes off
 ```
+
+## Factory Droid
+
+Sends [Factory](https://factory.ai)'s Droid (the `droid` CLI and the Factory desktop app, which
+share one settings file) through Fireworks. `on` adds one entry to `customModels` in
+`~/.factory/settings.json` for every Fireworks model your account can call, with ids
+`custom:nexus/<model>` and each model's own name, and makes **Nexus Auto**
+(`custom:nexus/auto`) the default model unless you pass `--model`. The entries use Factory's
+`generic-chat-completion-api` provider at `https://api.fireworks.ai/inference/v1` (your
+data-residency endpoint when your account has one), with Nexus Auto's provider keys and
+request attribution in each entry's `extraHeaders`. Your own custom models and
+every other setting are kept. A re-`on` keeps your current Nexus model and brings the list in
+line with your account's models.
+
+Droid reloads the file on its own: pick a Nexus model under Custom Models in `/model`, or use
+`droid exec --model custom:nexus/<model>`. While Nexus is on, `settings.json` is owner-only
+(it can hold keys); `off` puts back the mode it had. A symlinked `settings.json` stays a link:
+Nexus edits the file it points at. Settings comments aren't kept while Nexus is on (the
+file is written as plain JSON; Droid rejects trailing commas). `--config-path <path>` for a
+`settings.json` elsewhere. `off` puts the original file back byte-for-byte, or, if Droid changed
+it in the meantime, removes only the Nexus entries and restores your previous default model.
+
+```bash
+nexus factory
+nexus factory --model <model-id>   # any id from `nexus models`
+nexus factory off
+```
+
+`nexus droid` works too: it is the same command under the name of Factory's CLI.
+
+**Your Fireworks key stays in Nexus's key store.** Each entry names an `apiKeyHelper` that
+fetches the key from Nexus's key store (the macOS Keychain, or your OS's secret store), so
+`settings.json` holds no Fireworks key, and a key you rotate with `nexus login` reaches Droid
+without another `on`. Nexus sets this up only when every Droid it finds (the `droid` command and
+Factory.app's bundled one) is 0.189.0 or newer, the key store holds the key you are connecting
+with, and the helper prints it the way Droid will run it. Otherwise the key goes on each entry
+as before, and `on` says why. `NEXUS_FACTORY_KEY_HELPER=0 nexus factory on` always puts the key
+on the entries. Not on Windows yet.
 
 ## Claude Desktop
 
@@ -658,7 +723,7 @@ nexus opencode      # goes through your Foundry endpoint
 Harness-first: `nexus <harness> <command>`, plus a few global commands.
 `nexus <harness>` with no command runs `on`.
 
-**Per harness** (`claude`, `claude-desktop`, `opencode`, `codex` / `chatgpt`, `pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`)
+**Per harness** (`claude`, `claude-desktop`, `opencode`, `codex` / `chatgpt`, `pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`)
 
 ```text
 nexus <harness> on           Send the harness through Fireworks (the default when no command given).
@@ -785,10 +850,11 @@ Your account's model restrictions always apply first.
 - If a browser sign-in is interrupted before it finishes, an unused key it made may be left on
   your account: it is listed on the API keys page and expires within 7 days.
 - Some harness configs hold their own copy of the key (Claude's header, Codex, OpenCode, Pi,
-  DeepSeek); Cursor and VS Code use IDE `safeStorage`. Files that hold keys are owner-only.
+  DeepSeek, Hermes Agent's `.env`, Factory Droid's `settings.json`); Cursor and VS Code use IDE
+  `safeStorage`. Files that hold keys are owner-only.
 - `nexus auto --unset <key>` clears a saved Anthropic/OpenAI key and removes it from every
   harness that stored a copy (Claude Code keeps an Anthropic key it signs in with).
-- `--home <path>` overrides HOME for config lookup. `--data-dir <path>` moves the backup/state folder, but only on harnesses that take it (Claude Code, OpenCode, Codex/`chatgpt`, Pi, Copilot CLI, and DeepSeek). Handy for sandboxes and tests.
+- `--home <path>` overrides HOME for config lookup. `--data-dir <path>` moves the backup/state folder, but only on harnesses that take it (Claude Code, OpenCode, Codex/`chatgpt`, Pi, Copilot CLI, DeepSeek, Hermes Agent, and Factory Droid). Handy for sandboxes and tests.
 
 **`FIREWORKS_API_KEY` interaction.** Nexus ignores it. Run `nexus login` to sign in.
 `<harness> on` uses the stored key, not `FIREWORKS_API_KEY` from your shell.
@@ -824,6 +890,11 @@ nexus update          # or re-run the installer
 nexus uninstall        # restores every harness, then removes ~/.nexus and the launcher
 nexus uninstall --force   # skip prompts (CI / scripts); safety checks still apply
 ```
+
+Uninstall also restores Factory Droid and Hermes configs set up with `--config-path`
+(or another path flag). Other harnesses' custom-path configs are left as they are,
+so edits you made there aren't lost; uninstall names each one that still points
+at Fireworks so you can remove those settings yourself.
 
 On Windows, uninstall refuses with exit code 1 if Nexus Desktop or another process
 is using `~/.nexus/cli` when uninstall starts. Nothing is restored or removed, even

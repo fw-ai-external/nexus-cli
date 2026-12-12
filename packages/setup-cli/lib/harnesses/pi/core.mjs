@@ -1,7 +1,9 @@
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { ensurePrivateParent } from "../../io/private-files.mjs";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readdir, stat, unlink } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, mkdir, open, readdir, stat, unlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import {
@@ -39,13 +41,14 @@ import {
 import { readGlobalConfig, setHarnessState } from "../../config/global-config.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { piKnownFireworksModelIds } from "./pi-catalog.mjs";
+import { piProjectTrustIssue } from "./pi-version.mjs";
 import { installPiExtension, removePiExtension } from "./nexus-extension.mjs";
 import { catalogWithAutomaticAuto, registerableModelIds } from "../../fireworks/models.mjs";
 import { getServerlessCatalogSnapshot } from "../../fireworks/serverless-catalog-cache.mjs";
 import { activeAccountResidency, fireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
 export const PI_SETTINGS_RELATIVE_PATH = ".pi/agent/settings.json";
-export const PI_MODELS_RELATIVE_PATH = ".pi/agent/models.json";
+const PI_MODELS_RELATIVE_PATH = ".pi/agent/models.json";
 export const PI_DATA_RELATIVE_DIR = ".nexus/pi";
 export const PI_API_KEY_ENV_REF = "$FIREWORKS_API_KEY";
 const PI_PROVIDER = "fireworks";
@@ -191,29 +194,998 @@ export async function removePiSavedProviderKeys({ modelsPath, headerNames }) {
   return true;
 }
 
+const MAX_PI_SETTINGS_BYTES = 1024 * 1024;
+
+export async function readRegularPiSettings(filePath) {
+  let flags = fsConstants.O_RDONLY;
+  if (typeof fsConstants.O_NONBLOCK === "number") flags |= fsConstants.O_NONBLOCK;
+  if (typeof fsConstants.O_NOFOLLOW === "number") flags |= fsConstants.O_NOFOLLOW;
+  let handle;
+  try {
+    handle = await open(filePath, flags);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return {};
+    }
+    if (error?.code === "ELOOP" || error?.code === "ENXIO") {
+      throw new Error(`Refusing to read non-regular Pi settings file: ${filePath}`);
+    }
+    throw error;
+  }
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new Error(`Refusing to read non-regular Pi settings file: ${filePath}`);
+    }
+    if (stats.size > MAX_PI_SETTINGS_BYTES) {
+      throw new Error(`Refusing to read oversized Pi settings file (> 1 MiB): ${filePath}`);
+    }
+    const chunks = [];
+    let total = 0;
+    const buf = Buffer.alloc(64 * 1024);
+    while (true) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_PI_SETTINGS_BYTES) {
+        throw new Error(`Refusing to read oversized Pi settings file (> 1 MiB): ${filePath}`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8").trim();
+    if (!raw) {
+      return {};
+    }
+    try {
+      return JSON.parse(stripJsonComments(raw.replace(/^\uFEFF/, "")));
+    } catch {
+      throw new Error(`${filePath} is not valid JSON`);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Return an actionable project-trust issue for `settingsPath` and, when a
+ * custom settings path is used, Pi's canonical `~/.pi/agent/settings.json`
+ * (probing the installed Pi version at most once).
+ */
+export async function piProjectTrustIssueForPaths({
+  settings,
+  settingsPath,
+  home = "",
+  env = process.env,
+  retryCommand = "nexus pi on",
+}) {
+  const effectiveHome = home || env?.HOME || os.homedir();
+  const resolvedSettings = settings === undefined && settingsPath
+    ? await readRegularPiSettings(settingsPath)
+    : settings;
+  if (resolvedSettings?.defaultProjectTrust === "always") {
+    return piProjectTrustIssue({
+      settings: resolvedSettings,
+      settingsPath,
+      env,
+      home: effectiveHome,
+      retryCommand,
+    });
+  }
+  if (effectiveHome) {
+    const canonical = piSettingsPath(effectiveHome);
+    if (!settingsPath || path.resolve(canonical) !== path.resolve(settingsPath)) {
+      const canonicalSettings = await readRegularPiSettings(canonical);
+      if (canonicalSettings?.defaultProjectTrust === "always") {
+        return piProjectTrustIssue({
+          settings: canonicalSettings,
+          settingsPath: canonical,
+          env,
+          home: effectiveHome,
+          retryCommand,
+        });
+      }
+    }
+  }
+  return piProjectTrustIssue({
+    settings: resolvedSettings,
+    settingsPath,
+    env,
+    home: effectiveHome,
+    retryCommand,
+  });
+}
+
+async function clearPiConfigAfterRevocation(
+  effectiveHome,
+  resolvedSettingsPath,
+  { keepCanonicalEnabled = false } = {},
+) {
+  if (!effectiveHome || !resolvedSettingsPath) return;
+  const config = await readGlobalConfig(effectiveHome).catch(() => null);
+  const entry = config?.harnesses?.[HARNESS.PI];
+  if (!entry) return;
+  const canonicalSettings = path.resolve(piSettingsPath(effectiveHome));
+  const targetSettings = path.resolve(resolvedSettingsPath);
+  if (targetSettings === canonicalSettings) {
+    if (entry.enabled && !keepCanonicalEnabled) {
+      await setHarnessState(effectiveHome, HARNESS.PI, { enabled: false }).catch(() => {});
+    }
+    return;
+  }
+  const updates = {};
+  if (Array.isArray(entry.customPaths) && entry.customPaths.length > 0) {
+    const remaining = entry.customPaths.filter((item) => {
+      const itemPath = item?.settingsPath || item?.configPath;
+      return !itemPath || path.resolve(itemPath) !== targetSettings;
+    });
+    if (remaining.length !== entry.customPaths.length) {
+      updates.customPaths = remaining;
+    }
+  }
+  if (entry.enabled && !keepCanonicalEnabled) {
+    const canonicalAuth = await readJsonFile(piAuthPath(effectiveHome, "", canonicalSettings)).catch(() => ({}));
+    const canonicalSettingsObj = await readRegularPiSettings(canonicalSettings).catch(() => ({}));
+    const canonicalStillRouted = NEXUS_PROVIDERS.includes(canonicalSettingsObj?.defaultProvider)
+      || isNexusAuth(canonicalAuth);
+    if (!canonicalStillRouted) {
+      updates.enabled = false;
+    }
+  }
+  if (Object.keys(updates).length > 0) {
+    await setHarnessState(effectiveHome, HARNESS.PI, updates).catch(() => {});
+  }
+}
+
+function hasRecordedCustomPiPath(piConfig, { settingsPath = "", authPath = "", home = "" } = {}) {
+  if (!Array.isArray(piConfig?.customPaths) || piConfig.customPaths.length === 0) return false;
+  const resolvedSettings = settingsPath ? path.resolve(settingsPath) : "";
+  const resolvedAuth = authPath ? path.resolve(authPath) : "";
+  return piConfig.customPaths.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const rawSettings = entry.settingsPath || entry.configPath || "";
+    if (typeof rawSettings === "string" && path.isAbsolute(rawSettings)) {
+      const entrySettings = path.resolve(rawSettings);
+      if (resolvedSettings && entrySettings === resolvedSettings) return true;
+      if (resolvedAuth && path.resolve(piAuthPath(home, "", entrySettings)) === resolvedAuth) return true;
+    }
+    if (typeof entry.authPath === "string" && path.isAbsolute(entry.authPath) && resolvedAuth) {
+      if (path.resolve(entry.authPath) === resolvedAuth) return true;
+    }
+    return false;
+  });
+}
+
+function hasAuthSnapshotFireworksOwnership(authSnapshot, isAzureContext) {
+  if (!authSnapshot) return false;
+  if (typeof authSnapshot.written === "string" && authSnapshot.written.length > 0) {
+    return true;
+  }
+  return !isAzureContext && authSnapshot.written === undefined && authSnapshot.snapshot?.existed === false;
+}
+
+function evaluatePiOwnership({
+  settings = {},
+  auth = {},
+  authReadable = true,
+  models = {},
+  modelsReadable = true,
+  authSnapshot = null,
+  settingsSnapshot = null,
+  modelsSnapshot = null,
+  piConfig = null,
+  profile = {},
+  settingsPath = "",
+  authPath = "",
+  modelsPath = "",
+  home = "",
+  ignoreSpeculativeCustomPath = false,
+}) {
+  const isCanonicalPath = Boolean(
+    home
+      && settingsPath
+      && path.resolve(settingsPath) === path.resolve(piSettingsPath(home)),
+  );
+  const hasRecordedCustom = ignoreSpeculativeCustomPath
+    ? false
+    : hasRecordedCustomPiPath(piConfig, { settingsPath, authPath, home });
+  const hasAnyCustomPaths = Array.isArray(piConfig?.customPaths) && piConfig.customPaths.length > 0;
+  const hasAnyRecordedAzurePaths = (Array.isArray(profile?.managedAzurePaths) && profile.managedAzurePaths.length > 0)
+    || (Array.isArray(profile?.managedAzureConfigs) && profile.managedAzureConfigs.length > 0);
+  const isCanonicalAzureConfig = isCanonicalPath
+    && piConfig?.enabled === true
+    && piConfig?.provider === "azure"
+    && !hasAnyCustomPaths
+    && !hasAnyRecordedAzurePaths;
+  const isRecordedAzure = hasRecordedManagedAzurePath(profile, modelsPath);
+  const isAzureContext = isRecordedAzure
+    || settings?.defaultProvider === PI_AZURE_PROVIDER
+    || isCanonicalAzureConfig;
+  const hasAuthWriteSnapshot = hasAuthSnapshotFireworksOwnership(authSnapshot, isAzureContext);
+  const hasDurableFireworksEvidence = hasAuthWriteSnapshot
+    || (Boolean(settingsSnapshot) && !isAzureContext)
+    || (hasRecordedCustom && !isAzureContext)
+    || (isCanonicalPath && piConfig?.enabled === true && piConfig?.provider !== "azure");
+  const hasDurableAzureEvidence = isRecordedAzure
+    || Boolean(modelsSnapshot)
+    || settings?.defaultProvider === PI_AZURE_PROVIDER
+    || isCanonicalAzureConfig;
+  const hasManagedFireworks = isNexusAuth(auth) || (
+    (Boolean(auth?.[PI_PROVIDER]) && hasDurableFireworksEvidence)
+    || (!authReadable && hasDurableFireworksEvidence)
+  );
+  const hasManagedByok = Boolean(
+    (models?.providers?.[PI_PROVIDER]?.headers
+      && Object.keys(models.providers[PI_PROVIDER].headers).length > 0
+      && (hasManagedFireworks || modelsSnapshot))
+    || (!modelsReadable && !isAzureContext && (hasManagedFireworks || hasDurableFireworksEvidence || Boolean(modelsSnapshot))),
+  );
+  const hasManagedAzure = (Boolean(models?.providers?.[PI_AZURE_PROVIDER]) || !modelsReadable)
+    && hasDurableAzureEvidence;
+  return {
+    isCanonicalPath,
+    hasRecordedCustom,
+    isRecordedAzure,
+    isAzureContext,
+    hasAuthWriteSnapshot,
+    hasDurableFireworksEvidence,
+    hasManagedFireworks,
+    hasManagedByok,
+    hasManagedAzure,
+  };
+}
+
+function hasRecordedManagedAzurePath(profile, modelsPath) {
+  if (!modelsPath) return false;
+  const resolved = path.resolve(modelsPath);
+  if (Array.isArray(profile?.managedAzurePaths)
+    && profile.managedAzurePaths.some((entry) => typeof entry === "string" && path.resolve(entry) === resolved)) {
+    return true;
+  }
+  if (Array.isArray(profile?.managedAzureConfigs)
+    && profile.managedAzureConfigs.some((entry) => typeof entry?.modelsPath === "string" && path.resolve(entry.modelsPath) === resolved)) {
+    return true;
+  }
+  return false;
+}
+
+async function recordManagedAzurePath(home, config) {
+  const modelsPath = typeof config === "string" ? config : config?.modelsPath;
+  if (!home || !modelsPath) return;
+  const profile = await readPiProfile(home).catch(() => ({}));
+  const resolvedModels = path.resolve(modelsPath);
+  const existingPaths = Array.isArray(profile?.managedAzurePaths) ? profile.managedAzurePaths : [];
+  const nextPaths = existingPaths.some((entry) => typeof entry === "string" && path.resolve(entry) === resolvedModels)
+    ? existingPaths
+    : [...existingPaths, resolvedModels];
+  const existingConfigs = Array.isArray(profile?.managedAzureConfigs) ? profile.managedAzureConfigs : [];
+  let nextConfigs = existingConfigs;
+  if (config && typeof config === "object" && typeof config.settingsPath === "string" && config.settingsPath.trim()) {
+    const resolvedSettings = path.resolve(config.settingsPath.trim());
+    const entry = {
+      settingsPath: resolvedSettings,
+      ...(typeof config.authPath === "string" && config.authPath.trim() ? { authPath: path.resolve(config.authPath.trim()) } : {}),
+      modelsPath: resolvedModels,
+      ...(typeof config.dataDir === "string" && config.dataDir.trim() ? { dataDir: path.resolve(config.dataDir.trim()) } : {}),
+    };
+    const filtered = existingConfigs.filter(
+      (item) => !(typeof item?.settingsPath === "string" && path.resolve(item.settingsPath) === resolvedSettings
+        && typeof item?.modelsPath === "string" && path.resolve(item.modelsPath) === resolvedModels),
+    );
+    nextConfigs = [...filtered, entry];
+  }
+  await writePiProfile(home, {
+    ...profile,
+    managedAzurePaths: nextPaths,
+    ...(nextConfigs.length > 0 ? { managedAzureConfigs: nextConfigs } : {}),
+  });
+}
+
+async function clearManagedAzurePath(home, modelsPath) {
+  if (!home || !modelsPath) return;
+  const profile = await readPiProfile(home).catch(() => ({}));
+  const resolved = path.resolve(modelsPath);
+  const hasPaths = Array.isArray(profile?.managedAzurePaths);
+  const hasConfigs = Array.isArray(profile?.managedAzureConfigs);
+  if (!hasPaths && !hasConfigs) return;
+  const remainingPaths = hasPaths
+    ? profile.managedAzurePaths.filter((entry) => typeof entry === "string" && path.resolve(entry) !== resolved)
+    : [];
+  const remainingConfigs = hasConfigs
+    ? profile.managedAzureConfigs.filter((entry) => typeof entry?.modelsPath === "string" && path.resolve(entry.modelsPath) !== resolved)
+    : [];
+  if ((!hasPaths || remainingPaths.length === profile.managedAzurePaths.length)
+    && (!hasConfigs || remainingConfigs.length === profile.managedAzureConfigs.length)) {
+    return;
+  }
+  const next = { ...profile };
+  if (remainingPaths.length > 0) {
+    next.managedAzurePaths = remainingPaths;
+  } else {
+    delete next.managedAzurePaths;
+  }
+  if (remainingConfigs.length > 0) {
+    next.managedAzureConfigs = remainingConfigs;
+  } else {
+    delete next.managedAzureConfigs;
+  }
+  await writePiProfile(home, next).catch(() => {});
+}
+
+export async function inferPiProviderWhenSettingsUnreadable({
+  settingsPath = "",
+  authPath = "",
+  modelsPath = "",
+  dataDir = "",
+  home = "",
+}) {
+  const effectiveHome = home || os.homedir();
+  const resolvedDataDir = dataDir || piDataDir(effectiveHome);
+  let authReadable = true;
+  const auth = authPath
+    ? await readJsonFile(authPath).catch(() => {
+      authReadable = false;
+      return {};
+    })
+    : {};
+  let modelsReadable = true;
+  const models = modelsPath
+    ? await readJsonFile(modelsPath).catch(() => {
+      modelsReadable = false;
+      return {};
+    })
+    : {};
+  const authSnapshot = authPath
+    ? await readSnapshot(resolvedDataDir, authPath, "auth").catch(() => null)
+    : null;
+  const settingsSnapshot = settingsPath
+    ? await readSnapshot(resolvedDataDir, settingsPath, "settings").catch(() => null)
+    : null;
+  const modelsSnapshot = modelsPath
+    ? await readSnapshot(resolvedDataDir, modelsPath, "models").catch(() => null)
+    : null;
+  const globalConfig = effectiveHome ? await readGlobalConfig(effectiveHome).catch(() => null) : null;
+  const piConfig = globalConfig?.harnesses?.[HARNESS.PI];
+  const profile = effectiveHome ? await readPiProfile(effectiveHome).catch(() => ({})) : {};
+  const ownership = evaluatePiOwnership({
+    auth,
+    authReadable,
+    models,
+    modelsReadable,
+    authSnapshot,
+    settingsSnapshot,
+    modelsSnapshot,
+    piConfig,
+    profile,
+    settingsPath,
+    authPath,
+    modelsPath,
+    home: effectiveHome,
+  });
+  if (ownership.hasManagedFireworks || ownership.hasManagedByok) return "fireworks";
+  if (ownership.hasManagedAzure) return "azure";
+  return "default";
+}
+
+async function revokeManagedPiOnTrustFailure({
+  settingsPath = "",
+  authPath = "",
+  modelsPath = "",
+  dataDir = "",
+  home = "",
+  forceRestoreIfRouted = false,
+  ignoreSpeculativeCustomPath = false,
+  deferConfigClear = false,
+  initialProfile = null,
+  alreadyRestoredAuth = false,
+  alreadyRestoredModels = false,
+}) {
+  const effectiveHome = home || os.homedir();
+  const resolvedSettingsPath = settingsPath || piSettingsPath(effectiveHome);
+  const resolvedAuthPath = authPath || piAuthPath(effectiveHome, "", resolvedSettingsPath);
+  const resolvedModelsPath = modelsPath || piModelsPath(effectiveHome, resolvedSettingsPath);
+  const resolvedDataDir = dataDir || piDataDir(effectiveHome);
+
+  let settingsReadable = true;
+  const settings = resolvedSettingsPath
+    ? await readRegularPiSettings(resolvedSettingsPath).catch(() => {
+      settingsReadable = false;
+      return {};
+    })
+    : {};
+  let authReadable = true;
+  const auth = resolvedAuthPath
+    ? await readJsonFile(resolvedAuthPath).catch(() => {
+      authReadable = false;
+      return {};
+    })
+    : {};
+  let modelsReadable = true;
+  const models = resolvedModelsPath
+    ? await readJsonFile(resolvedModelsPath).catch(() => {
+      modelsReadable = false;
+      return {};
+    })
+    : {};
+  const globalConfig = effectiveHome ? await readGlobalConfig(effectiveHome).catch(() => null) : null;
+  const piConfig = globalConfig?.harnesses?.[HARNESS.PI];
+  const profile = initialProfile ?? (effectiveHome ? await readPiProfile(effectiveHome).catch(() => ({})) : {});
+  const candidateDataDirs = [resolvedDataDir];
+  if (effectiveHome) {
+    const defaultDir = piDataDir(effectiveHome);
+    if (defaultDir && path.resolve(defaultDir) !== path.resolve(resolvedDataDir)) {
+      candidateDataDirs.push(defaultDir);
+    }
+    if (Array.isArray(piConfig?.customPaths) && resolvedSettingsPath) {
+      for (const item of piConfig.customPaths) {
+        const itemSettings = item?.settingsPath || item?.configPath;
+        if (typeof itemSettings === "string" && path.isAbsolute(itemSettings)
+          && path.resolve(itemSettings) === path.resolve(resolvedSettingsPath)
+          && typeof item?.dataDir === "string" && path.isAbsolute(item.dataDir)
+          && !candidateDataDirs.some((d) => path.resolve(d) === path.resolve(item.dataDir))) {
+          candidateDataDirs.push(path.resolve(item.dataDir));
+        }
+      }
+    }
+    if (Array.isArray(profile?.managedAzureConfigs)) {
+      for (const item of profile.managedAzureConfigs) {
+        const matchesSettings = resolvedSettingsPath
+          && typeof item?.settingsPath === "string"
+          && path.isAbsolute(item.settingsPath)
+          && path.resolve(item.settingsPath) === path.resolve(resolvedSettingsPath);
+        const matchesModels = resolvedModelsPath
+          && typeof item?.modelsPath === "string"
+          && path.isAbsolute(item.modelsPath)
+          && path.resolve(item.modelsPath) === path.resolve(resolvedModelsPath);
+        if ((matchesSettings || matchesModels)
+          && typeof item?.dataDir === "string" && path.isAbsolute(item.dataDir)
+          && !candidateDataDirs.some((d) => path.resolve(d) === path.resolve(item.dataDir))) {
+          candidateDataDirs.push(path.resolve(item.dataDir));
+        }
+      }
+    }
+  }
+  const readSnapshotWithFallback = async (filePath, kind) => {
+    if (!filePath) return { snapshot: null, dir: resolvedDataDir };
+    for (const dir of candidateDataDirs) {
+      const snap = await readSnapshot(dir, filePath, kind).catch(() => null);
+      if (snap) return { snapshot: snap, dir };
+    }
+    return { snapshot: null, dir: resolvedDataDir };
+  };
+  const { snapshot: authSnapshot, dir: authSnapshotDir } = await readSnapshotWithFallback(resolvedAuthPath, "auth");
+  const { snapshot: modelsSnapshot, dir: modelsSnapshotDir } = await readSnapshotWithFallback(resolvedModelsPath, "models");
+  const { snapshot: settingsSnapshot, dir: settingsSnapshotDir } = await readSnapshotWithFallback(resolvedSettingsPath, "settings");
+  const {
+    hasAuthWriteSnapshot,
+    hasManagedFireworks,
+    hasManagedByok,
+    hasManagedAzure,
+  } = evaluatePiOwnership({
+    settings,
+    auth,
+    authReadable,
+    models,
+    modelsReadable,
+    authSnapshot,
+    settingsSnapshot,
+    modelsSnapshot,
+    piConfig,
+    profile,
+    settingsPath: resolvedSettingsPath,
+    authPath: resolvedAuthPath,
+    modelsPath: resolvedModelsPath,
+    home: effectiveHome,
+    ignoreSpeculativeCustomPath,
+  });
+  const hasRoutedSettings = forceRestoreIfRouted && (
+    NEXUS_PROVIDERS.includes(settings?.defaultProvider)
+    || Boolean(settingsSnapshot)
+  );
+  if (!hasManagedFireworks && !hasManagedByok && !hasManagedAzure && !hasRoutedSettings) {
+    return { hadManaged: false, revoked: false, settingsPath: resolvedSettingsPath };
+  }
+
+  let restoredAuthFromSnapshot = Boolean(alreadyRestoredAuth);
+  if (!restoredAuthFromSnapshot && !authReadable && hasManagedFireworks && resolvedAuthPath && hasAuthWriteSnapshot && authSnapshot?.snapshot) {
+    try {
+      if (authSnapshot.snapshot.existed && typeof authSnapshot.snapshot.raw === "string") {
+        await mkdir(path.dirname(resolvedAuthPath), { recursive: true });
+        await writeFileAtomic(resolvedAuthPath, authSnapshot.snapshot.raw, { mode: authSnapshot.mode || 0o600 });
+        restoredAuthFromSnapshot = true;
+      } else if (authSnapshot.snapshot.existed === false) {
+        try {
+          await unlink(resolvedAuthPath);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        restoredAuthFromSnapshot = true;
+      }
+    } catch {
+      // Leave restoredAuthFromSnapshot false so final verification fails closed.
+    }
+  }
+
+  let restoredModelsFromSnapshot = Boolean(alreadyRestoredModels);
+  if (!restoredModelsFromSnapshot && !modelsReadable && (hasManagedByok || hasManagedAzure || hasManagedFireworks) && resolvedModelsPath && modelsSnapshot?.snapshot) {
+    try {
+      if (modelsSnapshot.snapshot.existed && typeof modelsSnapshot.snapshot.raw === "string") {
+        await mkdir(path.dirname(resolvedModelsPath), { recursive: true });
+        await writeFileAtomic(resolvedModelsPath, modelsSnapshot.snapshot.raw, { mode: modelsSnapshot.mode || 0o600 });
+        restoredModelsFromSnapshot = true;
+      } else if (modelsSnapshot.snapshot.existed === false) {
+        try {
+          await unlink(resolvedModelsPath);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        restoredModelsFromSnapshot = true;
+      }
+    } catch {
+      // Leave restoredModelsFromSnapshot false so final verification fails closed.
+    }
+  }
+
+  let disabledCleanly = false;
+  if (settingsReadable) {
+    try {
+      const outcome = await disablePiFireworks({
+        settingsPath: resolvedSettingsPath,
+        authPath: resolvedAuthPath,
+        modelsPath: resolvedModelsPath,
+        dataDir: resolvedDataDir,
+        settingsDataDir: settingsSnapshotDir,
+        authDataDir: authSnapshotDir,
+        modelsDataDir: modelsSnapshotDir,
+        skipAuthRestore: restoredAuthFromSnapshot,
+        skipModelsRestore: restoredModelsFromSnapshot,
+        home: effectiveHome,
+      });
+      disabledCleanly = outcome?.changed === true;
+    } catch {
+      // Fall through to ensure managed credentials themselves are still removed.
+    }
+  }
+  if (!disabledCleanly && !alreadyRestoredAuth && restoredAuthFromSnapshot && authSnapshotDir && resolvedAuthPath) {
+    await unlink(backupPath(authSnapshotDir, resolvedAuthPath, "auth")).catch(() => {});
+  }
+  if (!disabledCleanly && !alreadyRestoredModels && restoredModelsFromSnapshot && modelsSnapshotDir && resolvedModelsPath) {
+    await unlink(backupPath(modelsSnapshotDir, resolvedModelsPath, "models")).catch(() => {});
+  }
+  if (!disabledCleanly && settingsReadable && resolvedSettingsPath
+    && (NEXUS_PROVIDERS.includes(settings?.defaultProvider) || Boolean(settingsSnapshot))) {
+    try {
+      await restoreFile(settingsSnapshotDir, resolvedSettingsPath, "settings", (current, before) => {
+        if (!NEXUS_PROVIDERS.includes(current.defaultProvider)) return withDefaults(current, current);
+        return withDefaults(current, settingsSnapshot ? before : (profile.previous ?? {}));
+      });
+      await removePiExtension(resolvedSettingsPath).catch(() => {});
+    } catch {
+      // Best-effort route disable when disablePiFireworks failed on malformed sibling files.
+    }
+  }
+  restoredAuthFromSnapshot = restoredAuthFromSnapshot || (disabledCleanly && isNexusAuth(auth) && Boolean(authSnapshot));
+  restoredModelsFromSnapshot = restoredModelsFromSnapshot || (disabledCleanly && Boolean(modelsSnapshot));
+
+  if (!restoredAuthFromSnapshot && hasManagedFireworks && resolvedAuthPath) {
+    const afterAuth = await readJsonFile(resolvedAuthPath).catch(() => ({}));
+    if (afterAuth?.[PI_PROVIDER]) {
+      const { [PI_PROVIDER]: _removed, ...rest } = afterAuth;
+      if (Object.keys(rest).length === 0) {
+        await unlink(resolvedAuthPath).catch(() => {});
+      } else {
+        await writeJson(resolvedAuthPath, rest, { mode: 0o600 }).catch(() => {});
+      }
+    }
+  }
+
+  if (!restoredModelsFromSnapshot && (hasManagedFireworks || hasManagedByok) && resolvedModelsPath) {
+    const afterModels = await readJsonFile(resolvedModelsPath).catch(() => ({}));
+    if (afterModels?.providers?.[PI_PROVIDER]) {
+      const { [PI_PROVIDER]: _removedFireworks, ...restProviders } = afterModels.providers;
+      const nextModels = { ...afterModels };
+      if (Object.keys(restProviders).length === 0) {
+        delete nextModels.providers;
+      } else {
+        nextModels.providers = restProviders;
+      }
+      if (Object.keys(nextModels).length === 0) {
+        await unlink(resolvedModelsPath).catch(() => {});
+      } else {
+        await writeJson(resolvedModelsPath, nextModels, { mode: 0o600 }).catch(() => {});
+      }
+    }
+  }
+
+  if (!restoredModelsFromSnapshot && hasManagedAzure && resolvedModelsPath) {
+    const afterModels = await readJsonFile(resolvedModelsPath).catch(() => ({}));
+    if (afterModels?.providers?.[PI_AZURE_PROVIDER]) {
+      const { [PI_AZURE_PROVIDER]: _removedAzure, ...restProviders } = afterModels.providers;
+      const nextModels = { ...afterModels };
+      if (Object.keys(restProviders).length === 0) {
+        delete nextModels.providers;
+      } else {
+        nextModels.providers = restProviders;
+      }
+      if (Object.keys(nextModels).length === 0) {
+        await unlink(resolvedModelsPath).catch(() => {});
+      } else {
+        await writeJson(resolvedModelsPath, nextModels, { mode: 0o600 }).catch(() => {});
+      }
+    }
+  }
+
+  if (!settingsReadable && (hasManagedFireworks || hasManagedByok) && resolvedSettingsPath) {
+    await removePiExtension(resolvedSettingsPath).catch(() => {});
+  }
+
+  let finalAuthReadable = true;
+  const finalAuth = resolvedAuthPath
+    ? await readJsonFile(resolvedAuthPath).catch(() => {
+      finalAuthReadable = false;
+      return {};
+    })
+    : {};
+  let finalModelsReadable = true;
+  const finalModels = resolvedModelsPath
+    ? await readJsonFile(resolvedModelsPath).catch(() => {
+      finalModelsReadable = false;
+      return {};
+    })
+    : {};
+  const stillHasFireworks = !restoredAuthFromSnapshot
+    && hasManagedFireworks
+    && (!finalAuthReadable || Boolean(finalAuth?.[PI_PROVIDER]));
+  const stillHasByok = !restoredModelsFromSnapshot
+    && (hasManagedFireworks || hasManagedByok)
+    && (!finalModelsReadable || Boolean(finalModels?.providers?.[PI_PROVIDER]?.headers && Object.keys(finalModels.providers[PI_PROVIDER].headers).length > 0));
+  const stillHasAzure = !restoredModelsFromSnapshot
+    && hasManagedAzure
+    && (!finalModelsReadable || Boolean(finalModels?.providers?.[PI_AZURE_PROVIDER]));
+  const revoked = !stillHasFireworks && !stillHasByok && !stillHasAzure;
+  if (revoked) {
+    const cleanupPairs = [
+      [authSnapshotDir, resolvedAuthPath, "auth"],
+      [modelsSnapshotDir, resolvedModelsPath, "models"],
+      [settingsSnapshotDir, resolvedSettingsPath, "settings"],
+      [resolvedDataDir, resolvedAuthPath, "auth"],
+      [resolvedDataDir, resolvedModelsPath, "models"],
+      [resolvedDataDir, resolvedSettingsPath, "settings"],
+    ];
+    for (const [dir, filePath, label] of cleanupPairs) {
+      if (dir && filePath) {
+        await unlink(backupPath(dir, filePath, label)).catch(() => {});
+      }
+    }
+  }
+  if (revoked && !deferConfigClear) {
+    await clearManagedAzurePath(effectiveHome, resolvedModelsPath);
+    await clearPiConfigAfterRevocation(effectiveHome, resolvedSettingsPath);
+  }
+  return {
+    hadManaged: true,
+    revoked,
+    settingsPath: resolvedSettingsPath,
+    modelsPath: resolvedModelsPath,
+    restoredAuthFromSnapshot,
+    restoredModelsFromSnapshot,
+  };
+}
+
+async function discoverSiblingPiConfigs(effectiveHome, alreadyHandled, initialProfile = null) {
+  if (!effectiveHome) return [];
+  const found = [];
+  const handled = new Set(alreadyHandled);
+  const bySettings = new Map();
+  const add = (candidate, overrides = {}) => {
+    if (typeof candidate !== "string" || !path.isAbsolute(candidate)) return;
+    const resolved = path.resolve(candidate);
+    if (handled.has(resolved)) return;
+    const authPath = typeof overrides.authPath === "string" && path.isAbsolute(overrides.authPath) ? path.resolve(overrides.authPath) : "";
+    const modelsPath = typeof overrides.modelsPath === "string" && path.isAbsolute(overrides.modelsPath) ? path.resolve(overrides.modelsPath) : "";
+    const dataDir = typeof overrides.dataDir === "string" && path.isAbsolute(overrides.dataDir) ? path.resolve(overrides.dataDir) : "";
+    const existing = bySettings.get(resolved);
+    if (existing) {
+      if (!existing.authPath && authPath) existing.authPath = authPath;
+      if (!existing.modelsPath && modelsPath) existing.modelsPath = modelsPath;
+      if (!existing.dataDir && dataDir) existing.dataDir = dataDir;
+      return;
+    }
+    const entry = {
+      settingsPath: resolved,
+      authPath,
+      modelsPath,
+      dataDir,
+    };
+    bySettings.set(resolved, entry);
+    found.push(entry);
+  };
+  const globalConfig = await readGlobalConfig(effectiveHome).catch(() => null);
+  const customPaths = globalConfig?.harnesses?.[HARNESS.PI]?.customPaths;
+  if (Array.isArray(customPaths)) {
+    for (const item of customPaths) {
+      add(item?.settingsPath || item?.configPath, {
+        authPath: item?.authPath,
+        modelsPath: item?.modelsPath,
+        dataDir: item?.dataDir,
+      });
+    }
+  }
+  const dataDir = piDataDir(effectiveHome);
+  const names = await readdir(dataDir).catch(() => []);
+  for (const name of names) {
+    if (!/^settings-backup\.[0-9a-f]{16}\.json$/.test(name)) continue;
+    const fullPath = path.join(dataDir, name);
+    const stats = await stat(fullPath).catch(() => null);
+    if (!stats?.isFile()) continue;
+    const backup = await readJsonFile(fullPath).catch(() => ({}));
+    add(backup?.filePath);
+  }
+  const profile = initialProfile ?? await readPiProfile(effectiveHome).catch(() => ({}));
+  const coveredModels = new Set();
+  if (Array.isArray(profile?.managedAzureConfigs)) {
+    for (const entry of profile.managedAzureConfigs) {
+      if (typeof entry?.modelsPath === "string" && path.isAbsolute(entry.modelsPath)) {
+        coveredModels.add(path.resolve(entry.modelsPath));
+      }
+      if (typeof entry?.settingsPath === "string" && path.isAbsolute(entry.settingsPath)) {
+        add(entry.settingsPath, {
+          authPath: entry.authPath,
+          modelsPath: entry.modelsPath,
+          dataDir: entry.dataDir,
+        });
+      }
+    }
+  }
+  if (Array.isArray(profile?.managedAzurePaths)) {
+    for (const modelsPath of profile.managedAzurePaths) {
+      if (typeof modelsPath === "string" && path.isAbsolute(modelsPath)) {
+        if (coveredModels.has(path.resolve(modelsPath))) continue;
+        add(path.join(path.dirname(modelsPath), "settings.json"), { modelsPath });
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Verify Pi's project-trust gate against `settingsPath` and, when a custom
+ * settings path is used, also against Pi's canonical `~/.pi/agent/settings.json`
+ * (which Pi itself reads when loading extensions). When trust fails and Nexus
+ * previously stored a managed Fireworks or Azure credential, revoke/restore it
+ * so unsafe project extensions cannot read the stale key.
+ */
+export async function assertPiProjectTrustForPaths(options) {
+  let issue = "";
+  let checkError = null;
+  let resolvedSettings = options.settings;
+  try {
+    if (resolvedSettings === undefined && options.settingsPath) {
+      resolvedSettings = await readRegularPiSettings(options.settingsPath);
+    }
+    issue = await piProjectTrustIssueForPaths({ ...options, settings: resolvedSettings });
+  } catch (error) {
+    checkError = error;
+  }
+  if (issue || checkError) {
+    const effectiveHome = options.home || options.env?.HOME || os.homedir();
+    const initialProfile = effectiveHome ? await readPiProfile(effectiveHome).catch(() => ({})) : {};
+    const selectedRevocation = await revokeManagedPiOnTrustFailure({
+      settingsPath: options.settingsPath,
+      authPath: options.authPath,
+      modelsPath: options.modelsPath,
+      dataDir: options.dataDir,
+      home: effectiveHome,
+      ignoreSpeculativeCustomPath: Boolean(options.ignoreSpeculativeCustomPath),
+      deferConfigClear: true,
+      initialProfile,
+    });
+    const canonicalSettings = effectiveHome ? piSettingsPath(effectiveHome) : "";
+    const resolvedSettingsPath = options.settingsPath || canonicalSettings;
+    const selectedAuthPath = options.authPath || (resolvedSettingsPath ? piAuthPath(effectiveHome, "", resolvedSettingsPath) : "");
+    const canonicalAuthPath = canonicalSettings ? piAuthPath(effectiveHome, "", canonicalSettings) : "";
+    const selectedModelsPath = options.modelsPath || (resolvedSettingsPath ? piModelsPath(effectiveHome, resolvedSettingsPath) : "");
+    const canonicalModelsPath = canonicalSettings ? piModelsPath(effectiveHome, canonicalSettings) : "";
+    const revokedStoragePaths = new Set();
+    const restoredAuthPaths = new Set();
+    const restoredModelsPaths = new Set();
+    const recordRevokedStorage = (revocation, authP, modelsP) => {
+      if (!revocation?.hadManaged) return;
+      if (authP) {
+        const resolved = path.resolve(authP);
+        revokedStoragePaths.add(resolved);
+        if (revocation.restoredAuthFromSnapshot) restoredAuthPaths.add(resolved);
+      }
+      if (modelsP) {
+        const resolved = path.resolve(modelsP);
+        revokedStoragePaths.add(resolved);
+        if (revocation.restoredModelsFromSnapshot) restoredModelsPaths.add(resolved);
+      }
+    };
+    const sharesRevokedStorage = (authP, modelsP) => Boolean(
+      (authP && revokedStoragePaths.has(path.resolve(authP)))
+      || (modelsP && revokedStoragePaths.has(path.resolve(modelsP))),
+    );
+    recordRevokedStorage(selectedRevocation, selectedAuthPath, selectedModelsPath);
+    const canonicalRevocation = canonicalSettings
+      && resolvedSettingsPath
+      && path.resolve(canonicalSettings) !== path.resolve(resolvedSettingsPath)
+      ? await revokeManagedPiOnTrustFailure({
+        settingsPath: canonicalSettings,
+        home: effectiveHome,
+        forceRestoreIfRouted: sharesRevokedStorage(canonicalAuthPath, canonicalModelsPath),
+        deferConfigClear: true,
+        initialProfile,
+        alreadyRestoredAuth: Boolean(canonicalAuthPath && restoredAuthPaths.has(path.resolve(canonicalAuthPath))),
+        alreadyRestoredModels: Boolean(canonicalModelsPath && restoredModelsPaths.has(path.resolve(canonicalModelsPath))),
+      })
+      : { hadManaged: false, revoked: false, settingsPath: canonicalSettings };
+    recordRevokedStorage(canonicalRevocation, canonicalAuthPath, canonicalModelsPath);
+    const handledSettings = new Set(
+      [resolvedSettingsPath, canonicalSettings].filter(Boolean).map((p) => path.resolve(p)),
+    );
+    const siblingConfigs = await discoverSiblingPiConfigs(effectiveHome, handledSettings, initialProfile);
+    const siblingRevocations = [];
+    for (const sibling of siblingConfigs) {
+      const siblingAuthPath = sibling.authPath || piAuthPath(effectiveHome, "", sibling.settingsPath);
+      const siblingModelsPath = sibling.modelsPath || piModelsPath(effectiveHome, sibling.settingsPath);
+      const siblingRevocation = await revokeManagedPiOnTrustFailure({
+        settingsPath: sibling.settingsPath,
+        authPath: sibling.authPath,
+        modelsPath: sibling.modelsPath,
+        dataDir: sibling.dataDir,
+        home: effectiveHome,
+        forceRestoreIfRouted: sharesRevokedStorage(siblingAuthPath, siblingModelsPath),
+        deferConfigClear: true,
+        initialProfile,
+        alreadyRestoredAuth: Boolean(siblingAuthPath && restoredAuthPaths.has(path.resolve(siblingAuthPath))),
+        alreadyRestoredModels: Boolean(siblingModelsPath && restoredModelsPaths.has(path.resolve(siblingModelsPath))),
+      });
+      recordRevokedStorage(siblingRevocation, siblingAuthPath, siblingModelsPath);
+      siblingRevocations.push(siblingRevocation);
+    }
+    const allRevocations = [selectedRevocation, canonicalRevocation, ...siblingRevocations];
+    const resolvedCanonicalSettings = canonicalSettings ? path.resolve(canonicalSettings) : "";
+    const canonicalStillManaged = allRevocations.some((r) => (
+      r.hadManaged
+      && !r.revoked
+      && r.settingsPath
+      && resolvedCanonicalSettings
+      && path.resolve(r.settingsPath) === resolvedCanonicalSettings
+    ));
+    for (const r of allRevocations) {
+      if (r.revoked) {
+        if (r.modelsPath) {
+          await clearManagedAzurePath(effectiveHome, r.modelsPath);
+        }
+        if (r.settingsPath) {
+          await clearPiConfigAfterRevocation(effectiveHome, r.settingsPath, {
+            keepCanonicalEnabled: canonicalStillManaged,
+          });
+        }
+      }
+    }
+    const anyRevoked = allRevocations.some((r) => r.revoked);
+    const anyRemaining = allRevocations.some((r) => r.hadManaged && !r.revoked);
+    const revoked = anyRevoked && !anyRemaining;
+    const baseMessage = issue || (checkError instanceof Error ? checkError.message : String(checkError));
+    const error = new Error(
+      revoked ? `${baseMessage} Existing Nexus Pi routing was removed.` : baseMessage,
+    );
+    error.code = revoked ? "PI_PROJECT_TRUST_REVOKED" : "PI_PROJECT_TRUST_FAILED";
+    throw error;
+  }
+  return resolvedSettings ?? {};
+}
+
 /**
  * Re-bake the Fireworks key literal in Pi's `auth.json` after a `login`/
  * rotation. Converts legacy env-reference auth to a literal.
- * @param {{ authPath: string, fireworksKey: string }} opts
+ * @param {{
+ *   authPath: string,
+ *   fireworksKey: string,
+ *   settingsPath?: string,
+ *   modelsPath?: string,
+ *   dataDir?: string,
+ *   home?: string,
+ *   env?: NodeJS.ProcessEnv,
+ * }} opts
  * @returns {Promise<boolean>}
  */
-export async function refreshPiGatewayKey({ authPath, fireworksKey }) {
+export async function refreshPiGatewayKey({
+  authPath,
+  fireworksKey,
+  settingsPath = "",
+  modelsPath = "",
+  dataDir = "",
+  home = "",
+  env = process.env,
+}) {
   const key = fireworksKey?.trim();
   if (!key) return false;
-  const auth = await readJsonFile(authPath);
+  const resolvedSettingsPath = settingsPath || path.join(path.dirname(authPath), "settings.json");
+  let auth;
+  try {
+    auth = await readJsonFile(authPath);
+  } catch (error) {
+    await assertPiProjectTrustForPaths({
+      settingsPath: resolvedSettingsPath,
+      authPath,
+      modelsPath,
+      dataDir,
+      home,
+      env,
+    });
+    throw error;
+  }
   const entry = auth?.[PI_PROVIDER];
   if (entry?.managedBy !== PI_MANAGED_BY) {
+    const resolvedModelsPath = modelsPath || (resolvedSettingsPath ? piModelsPath(home, resolvedSettingsPath) : "");
+    const resolvedDataDir = dataDir || (home ? piDataDir(home) : "");
+    let modelsReadable = true;
+    const models = resolvedModelsPath
+      ? await readJsonFile(resolvedModelsPath).catch(() => {
+        modelsReadable = false;
+        return {};
+      })
+      : {};
+    const settings = resolvedSettingsPath
+      ? await readRegularPiSettings(resolvedSettingsPath).catch(() => ({}))
+      : {};
+    const profile = home ? await readPiProfile(home).catch(() => ({})) : {};
+    const authSnapshot = resolvedDataDir
+      ? await readSnapshot(resolvedDataDir, authPath, "auth").catch(() => null)
+      : null;
+    const settingsSnapshot = resolvedSettingsPath && resolvedDataDir
+      ? await readSnapshot(resolvedDataDir, resolvedSettingsPath, "settings").catch(() => null)
+      : null;
+    const modelsSnapshot = resolvedModelsPath && resolvedDataDir
+      ? await readSnapshot(resolvedDataDir, resolvedModelsPath, "models").catch(() => null)
+      : null;
+    const globalConfig = home ? await readGlobalConfig(home).catch(() => null) : null;
+    const piConfig = globalConfig?.harnesses?.[HARNESS.PI];
+    const {
+      hasManagedFireworks,
+      hasManagedAzure,
+      hasManagedByok,
+    } = evaluatePiOwnership({
+      settings,
+      auth,
+      models,
+      modelsReadable,
+      authSnapshot,
+      settingsSnapshot,
+      modelsSnapshot,
+      piConfig,
+      profile,
+      settingsPath: resolvedSettingsPath,
+      authPath,
+      modelsPath: resolvedModelsPath,
+      home,
+    });
+    if (hasManagedFireworks || hasManagedAzure || hasManagedByok) {
+      await assertPiProjectTrustForPaths({
+        settingsPath: resolvedSettingsPath,
+        authPath,
+        modelsPath: resolvedModelsPath,
+        dataDir: resolvedDataDir,
+        home,
+        env,
+      });
+    }
     return false;
   }
+  await assertPiProjectTrustForPaths({
+    settingsPath: resolvedSettingsPath,
+    authPath,
+    modelsPath,
+    dataDir,
+    home,
+    env,
+  });
   const mode = piAuthKeyMode(typeof entry.key === "string" ? entry.key : "");
-  if (mode === "env-reference") {
-    const next = { ...auth, [PI_PROVIDER]: { ...entry, key } };
-    await writeJson(authPath, next, { mode: 0o600 });
-    return true;
-  }
-  if (typeof entry.key !== "string"
-    || !isFireworksShapedKey(entry.key)
-    || entry.key === key) {
+  const needsUpdate = mode === "env-reference"
+    || (typeof entry.key === "string" && isFireworksShapedKey(entry.key) && entry.key !== key);
+  if (!needsUpdate) {
     return false;
   }
   const next = { ...auth, [PI_PROVIDER]: { ...entry, key } };
@@ -311,7 +1283,7 @@ async function writeJsonFile(filePath, value, mode) {
   await writeFileAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`, mode ? { mode } : {});
 }
 
-async function readPiProfile(home) {
+export async function readPiProfile(home) {
   return home ? ((await readGlobalConfig(home)).harnesses[HARNESS.PI]?.profiles ?? {}) : {};
 }
 
@@ -433,6 +1405,8 @@ function isNexusRouted(settings, auth, profile) {
 
 /** Pi's provider status, counting a `fireworks` default only when Nexus set it up. */
 export async function piNexusProviderStatus({ settingsPath, authPath, home = "" }) {
+  const st = await stat(settingsPath).catch(() => null);
+  if (st && !st.isFile()) return "default";
   const settings = await readJsonFile(settingsPath);
   const status = piProviderStatus(settings);
   if (status !== "fireworks") return status;
@@ -455,9 +1429,24 @@ async function connectPi({ settingsPath, authPath, modelsPath, dataDir, home }, 
   const previous = routed && NEXUS_PROVIDERS.includes(settings.defaultProvider)
     ? (profile.previous ?? {})
     : { defaultProvider: settings.defaultProvider, defaultModel: settings.defaultModel };
+  const resolvedModelsPath = path.resolve(modelsPath);
+  const nextAzurePaths = provider === PI_AZURE_PROVIDER
+    ? (Array.isArray(profile.managedAzurePaths) ? profile.managedAzurePaths : [])
+    : (Array.isArray(profile.managedAzurePaths)
+      ? profile.managedAzurePaths.filter((item) => typeof item === "string" && path.resolve(item) !== resolvedModelsPath)
+      : []);
+  const nextAzureConfigs = provider === PI_AZURE_PROVIDER
+    ? (Array.isArray(profile.managedAzureConfigs) ? profile.managedAzureConfigs : [])
+    : (Array.isArray(profile.managedAzureConfigs)
+      ? profile.managedAzureConfigs.filter((item) => typeof item?.modelsPath === "string" && path.resolve(item.modelsPath) !== resolvedModelsPath)
+      : []);
   // Recorded first: it is what marks a rewritten `fireworks` default as ours,
   // so an `on` that dies after the settings write is still found by `off`.
-  await writePiProfile(home, { previous });
+  await writePiProfile(home, {
+    ...(nextAzurePaths.length > 0 ? { managedAzurePaths: nextAzurePaths } : {}),
+    ...(nextAzureConfigs.length > 0 ? { managedAzureConfigs: nextAzureConfigs } : {}),
+    previous,
+  });
   await writeJsonFile(settingsPath, withDefaults(settings, { defaultProvider: provider, defaultModel: model }, scope));
   await markWritten(dataDir, settingsPath, "settings");
   if (authEntry) {
@@ -475,6 +1464,7 @@ export async function enablePiFireworks({
   modelsPath,
   dataDir,
   home = "",
+  env = process.env,
   apiKey,
   effectiveApiKey = "",
   modelId,
@@ -488,7 +1478,14 @@ export async function enablePiFireworks({
   if (!key?.trim()) {
     throw new Error(MISSING_FIREWORKS_API_KEY_MESSAGE);
   }
-  const settings = await readJsonFile(settingsPath);
+  const settings = await assertPiProjectTrustForPaths({
+    settingsPath,
+    authPath,
+    modelsPath,
+    dataDir,
+    home,
+    env,
+  });
   // A repeat `on` refreshes the key or catalog and keeps the active model —
   // except a FireRouter selection carried over from an earlier `on`, which
   // drops to `auto`. (A FireRouter `--model` is rejected at admission.)
@@ -543,11 +1540,21 @@ export async function enablePiAzure({
   modelsPath,
   dataDir,
   home = "",
+  env = process.env,
   apiKey,
   apiKeyFromFlag = false,
   baseUrl,
   modelId = "",
 }) {
+  const settings = await assertPiProjectTrustForPaths({
+    settingsPath,
+    authPath: authPath || piAuthPath("", "", settingsPath),
+    modelsPath,
+    dataDir,
+    home,
+    env,
+    retryCommand: "nexus pi on --azure",
+  });
   const normalizedBaseUrl = normalizeAzureBaseUrl(baseUrl);
   if (!normalizedBaseUrl) {
     throw new Error(MISSING_AZURE_BASE_URL_MESSAGE);
@@ -558,7 +1565,7 @@ export async function enablePiAzure({
   if (!effectiveApiKey) {
     throw new Error(MISSING_AZURE_API_KEY_MESSAGE);
   }
-  const model = modelId || piAzureCurrentModelId(await readJsonFile(settingsPath)) || DEFAULT_AZURE_MODEL;
+  const model = modelId || piAzureCurrentModelId(settings) || DEFAULT_AZURE_MODEL;
   // Azure traffic doesn't go through Nexus Auto: drop the Fireworks extension.
   await removePiExtension(settingsPath);
   await connectPi({
@@ -577,6 +1584,7 @@ export async function enablePiAzure({
     scope: PI_AZURE_SCOPE,
     modelsMode: apiKeyFromFlag ? 0o600 : undefined,
   });
+  await recordManagedAzurePath(home, { settingsPath, authPath, modelsPath, dataDir });
   return {
     model,
     baseUrl: normalizedBaseUrl,
@@ -584,7 +1592,18 @@ export async function enablePiAzure({
   };
 }
 
-export async function disablePiFireworks({ settingsPath, authPath, modelsPath, dataDir, home = "" }) {
+export async function disablePiFireworks({
+  settingsPath,
+  authPath,
+  modelsPath,
+  dataDir,
+  settingsDataDir = dataDir,
+  authDataDir = dataDir,
+  modelsDataDir = dataDir,
+  skipAuthRestore = false,
+  skipModelsRestore = false,
+  home = "",
+}) {
   // The extension folder is Nexus's alone, so it goes whatever the config
   // holds, and first: an `off` that stops after restoring the config would
   // leave Pi unrouted, and `off` / `uninstall` would never come back for it.
@@ -593,7 +1612,7 @@ export async function disablePiFireworks({ settingsPath, authPath, modelsPath, d
   const settings = await readJsonFile(settingsPath);
   const auth = await readJsonFile(authPath);
   // A Pi the user pointed at Fireworks themselves isn't Nexus's to undo.
-  const hasSnapshot = Boolean(await readSnapshot(dataDir, settingsPath, "settings"));
+  const hasSnapshot = Boolean(await readSnapshot(settingsDataDir, settingsPath, "settings"));
   if (!hasSnapshot && !isNexusRouted(settings, auth, profile)) {
     return { changed: false };
   }
@@ -601,26 +1620,48 @@ export async function disablePiFireworks({ settingsPath, authPath, modelsPath, d
   // settings.json and auth.json are what mark Pi as ours, so they go back last,
   // and every snapshot is kept until all three are back: an `off` that dies part
   // way still leaves Pi routed, with the user's originals, for a retry or uninstall.
-  await restoreFile(dataDir, modelsPath, "models", (current, before) => {
-    let next = withProvider(current);
-    for (const id of NEXUS_PROVIDERS) {
-      if (before.providers?.[id]) next = { ...next, providers: { ...next.providers, [id]: before.providers[id] } };
-    }
-    return next;
-  });
-  await restoreFile(dataDir, authPath, "auth", (current, before) => {
-    if (!isNexusAuth(current)) return current;
-    const { [PI_PROVIDER]: _nexus, ...rest } = current;
-    return before[PI_PROVIDER] ? { ...rest, [PI_PROVIDER]: before[PI_PROVIDER] } : rest;
-  }, 0o600);
-  await restoreFile(dataDir, settingsPath, "settings", (current, before) => {
+  if (!skipModelsRestore) {
+    await restoreFile(modelsDataDir, modelsPath, "models", (current, before) => {
+      let next = withProvider(current);
+      for (const id of NEXUS_PROVIDERS) {
+        if (before.providers?.[id]) next = { ...next, providers: { ...next.providers, [id]: before.providers[id] } };
+      }
+      return next;
+    });
+  }
+  if (!skipAuthRestore) {
+    await restoreFile(authDataDir, authPath, "auth", (current, before) => {
+      if (!isNexusAuth(current)) return current;
+      const { [PI_PROVIDER]: _nexus, ...rest } = current;
+      return before[PI_PROVIDER] ? { ...rest, [PI_PROVIDER]: before[PI_PROVIDER] } : rest;
+    }, 0o600);
+  }
+  await restoreFile(settingsDataDir, settingsPath, "settings", (current, before) => {
     if (!NEXUS_PROVIDERS.includes(current.defaultProvider)) return withDefaults(current, current);
     return withDefaults(current, hasSnapshot ? before : previous);
   });
-  for (const [filePath, label] of [[modelsPath, "models"], [authPath, "auth"], [settingsPath, "settings"]]) {
-    await unlink(backupPath(dataDir, filePath, label)).catch(() => {});
+  for (const [dir, filePath, label] of [
+    [modelsDataDir, modelsPath, "models"],
+    [authDataDir, authPath, "auth"],
+    [settingsDataDir, settingsPath, "settings"],
+    [dataDir, modelsPath, "models"],
+    [dataDir, authPath, "auth"],
+    [dataDir, settingsPath, "settings"],
+  ]) {
+    if (dir && filePath) {
+      await unlink(backupPath(dir, filePath, label)).catch(() => {});
+    }
   }
-  await writePiProfile(home, {});
+  const remainingAzurePaths = Array.isArray(profile?.managedAzurePaths)
+    ? profile.managedAzurePaths.filter((entry) => typeof entry === "string" && path.resolve(entry) !== path.resolve(modelsPath))
+    : [];
+  const remainingAzureConfigs = Array.isArray(profile?.managedAzureConfigs)
+    ? profile.managedAzureConfigs.filter((entry) => typeof entry?.modelsPath === "string" && path.resolve(entry.modelsPath) !== path.resolve(modelsPath))
+    : [];
+  await writePiProfile(home, {
+    ...(remainingAzurePaths.length > 0 ? { managedAzurePaths: remainingAzurePaths } : {}),
+    ...(remainingAzureConfigs.length > 0 ? { managedAzureConfigs: remainingAzureConfigs } : {}),
+  });
   await deleteLegacyFiles(dataDir);
   return { changed: true };
 }
@@ -634,12 +1675,98 @@ export async function disablePiFireworks({ settingsPath, authPath, modelsPath, d
  * @returns {Promise<boolean>} whether Pi's config changed
  */
 export async function refreshPiCatalog({ settingsPath, authPath, modelsPath, dataDir, home = "" }) {
-  const settings = await readJsonFile(settingsPath);
-  if (settings.defaultProvider !== PI_PROVIDER
-    || !isNexusRouted(settings, await readJsonFile(authPath), await readPiProfile(home))) {
+  const modelsSnapshot = modelsPath
+    ? await readSnapshot(dataDir, modelsPath, "models").catch(() => null)
+    : null;
+  const settingsSnapshot = settingsPath
+    ? await readSnapshot(dataDir, settingsPath, "settings").catch(() => null)
+    : null;
+  const authSnapshot = authPath
+    ? await readSnapshot(dataDir, authPath, "auth").catch(() => null)
+    : null;
+  const globalConfig = home ? await readGlobalConfig(home).catch(() => null) : null;
+  const piConfig = globalConfig?.harnesses?.[HARNESS.PI];
+  const profile = home ? await readPiProfile(home).catch(() => ({})) : {};
+  const hasExplicitAzureOwnership = hasRecordedManagedAzurePath(profile, modelsPath);
+  const hasRecordedCustom = hasRecordedCustomPiPath(piConfig, { settingsPath, authPath, home });
+  const isCanonicalPath = Boolean(
+    home
+      && settingsPath
+      && path.resolve(settingsPath) === path.resolve(piSettingsPath(home)),
+  );
+  const hasManagedRecord = Boolean(
+    modelsSnapshot
+      || settingsSnapshot
+      || authSnapshot
+      || hasExplicitAzureOwnership
+      || hasRecordedCustom
+      || (isCanonicalPath && piConfig?.enabled === true),
+  );
+  let auth = {};
+  try {
+    auth = await readJsonFile(authPath);
+  } catch (error) {
+    if (hasManagedRecord) {
+      await assertPiProjectTrustForPaths({ settingsPath, authPath, modelsPath, dataDir, home });
+      throw error;
+    }
+  }
+  let modelsReadable = true;
+  const models = await readJsonFile(modelsPath).catch(() => {
+    modelsReadable = false;
+    return {};
+  });
+  const ownership = evaluatePiOwnership({
+    auth,
+    models,
+    modelsReadable,
+    authSnapshot,
+    settingsSnapshot,
+    modelsSnapshot,
+    piConfig,
+    profile,
+    settingsPath,
+    authPath,
+    modelsPath,
+    home,
+  });
+  const hasRetainedFireworks = ownership.hasManagedFireworks || ownership.hasManagedByok;
+  const hasRetainedAzure = ownership.hasManagedAzure;
+  const hasManagedState = hasRetainedFireworks
+    || hasRetainedAzure
+    || hasRecordedCustom
+    || Boolean(settingsSnapshot || modelsSnapshot || authSnapshot)
+    || (isCanonicalPath && piConfig?.enabled === true);
+
+  let settings;
+  try {
+    settings = await readRegularPiSettings(settingsPath);
+  } catch {
+    if (!hasManagedState) {
+      return false;
+    }
+    await assertPiProjectTrustForPaths({ settingsPath, authPath, modelsPath, dataDir, home });
     return false;
   }
-  const models = await readJsonFile(modelsPath);
+  const isFireworksRouted = settings.defaultProvider === PI_PROVIDER && isNexusRouted(settings, auth, profile);
+  const isAzureRouted = settings.defaultProvider === PI_AZURE_PROVIDER && isNexusRouted(settings, auth, profile);
+  if (!isFireworksRouted && !isAzureRouted && !hasRetainedFireworks && !hasRetainedAzure) {
+    return false;
+  }
+  await assertPiProjectTrustForPaths({
+    settings,
+    settingsPath,
+    authPath,
+    modelsPath,
+    dataDir,
+    home,
+    retryCommand: isAzureRouted || (hasRetainedAzure && !isFireworksRouted && !hasRetainedFireworks)
+      ? "nexus pi on --azure"
+      : "nexus pi on",
+  });
+  if (!isFireworksRouted) {
+    return false;
+  }
   const current = models.providers?.[PI_PROVIDER];
   // Without a cached catalog, our list is the rows Nexus already wrote: the
   // ones Pi still lacks stay, the ones Pi now carries go. FireRouter rows

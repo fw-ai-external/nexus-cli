@@ -80,7 +80,7 @@ export function timeLeft(ms) {
  * zone, 12-hour without AM/PM since the note only shows for minutes, then the
  * zone's short name ("PT", "ET"; "GMT+1" where the generic name is long).
  */
-export function localClock(ms, timeZone = undefined) {
+function localClock(ms, timeZone = undefined) {
   const date = new Date(ms);
   const parts = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone }).formatToParts(date);
   const get = (list, type) => list.find((part) => part.type === type)?.value ?? "";

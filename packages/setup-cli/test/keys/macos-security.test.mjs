@@ -10,6 +10,12 @@ import { it } from "node:test";
 import { MAC_SECRET_UNREAD, MacKeychainAccessError, deleteMacSecret, readMacSecret, runSecurity, securityQuote, writeMacSecret } from "../../lib/keys/macos-security.mjs";
 import { buildLaunchAgentPlist, stableNodeExec } from "../../lib/harnesses/claude-desktop/platform.mjs";
 
+function isolatedHomeEnv(home) {
+  const env = { ...process.env, HOME: home };
+  delete env.DSH_HOME;
+  return env;
+}
+
 it("maps Homebrew Cellar nodes only when the opt binary exists", () => {
   for (const prefix of ["/opt/homebrew", "/usr/local"]) {
     const node = `${prefix}/Cellar/node@24/24.21.0/bin/node`;
@@ -295,7 +301,7 @@ it("login --with-token replaces an unmarked macOS item without a native read", a
     await writeFile(path.join(home, "fake-keychain.json"), JSON.stringify({ "FireworksAI/fireworks-api-key": "old-dummy-key" }));
     const result = spawnSync(process.execPath, ["--import", `data:text/javascript,import{register}from'node:module';register(${JSON.stringify(loader)});`, cli, "login", "--with-token"], {
       input: "fw_replacement_test_key_000000000000\n", encoding: "utf8", timeout: 30000,
-      env: { ...process.env, HOME: home, NEXUS_TEST: "0", NEXUS_NO_UPDATE_CHECK: "1", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
+      env: { ...isolatedHomeEnv(home), NEXUS_TEST: "0", NEXUS_NO_UPDATE_CHECK: "1", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
         FAKE_KEYCHAIN: "working", FAKE_KEYCHAIN_BACKEND: "native-macos", FAKE_KEYCHAIN_UNMARKED: "1", FAKE_KEYCHAIN_LOG: log },
     });
     assert.equal(result.status, 0, result.stderr);
@@ -316,6 +322,7 @@ it("unknown unmarked keys preserve matching minted records but clear different, 
     const home = await mkdtemp(path.join(os.tmpdir(), "nexus-unmarked-mint-"));
     try {
       const result = spawnSync(process.execPath, ["--import", `data:text/javascript,import{register}from'node:module';register(${JSON.stringify(loader)});`, "--input-type=module", "-e", `
+        if (process.env.DSH_HOME !== undefined) throw Error('Inherited DeepSeek home');
         const { persistApiKeyToKeychain } = await import(${JSON.stringify(api)});
         const { writeMintedKeyState, readMintedKeyState } = await import(${JSON.stringify(mint)});
         await writeMintedKeyState(process.env.HOME, { keyId: 'minted-id', userName: 'accounts/test/users/test', displayName: 'test', apiKey: ${JSON.stringify(mintedKey)} });
@@ -327,7 +334,7 @@ it("unknown unmarked keys preserve matching minted records but clear different, 
         await persistApiKeyToKeychain(process.env.HOME, ${JSON.stringify(key)});
         console.log(JSON.stringify({ retained: (await readMintedKeyState(process.env.HOME))?.keyId === 'minted-id' }));
       `], { encoding: "utf8", timeout: 30000, env: {
-        ...process.env, HOME: home, NEXUS_TEST: "0", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
+        ...isolatedHomeEnv(home), NEXUS_TEST: "0", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
         FAKE_KEYCHAIN: "working", FAKE_KEYCHAIN_BACKEND: "native-macos", FAKE_KEYCHAIN_UNMARKED: "1",
       } });
       assert.equal(result.status, 0, result.stderr);
@@ -368,7 +375,7 @@ it("an unread keychain item cannot fall through to a matching stale plaintext co
       await persistApiKeyToKeychain(process.env.HOME, ${JSON.stringify(key)});
       console.log(JSON.stringify({ plaintextDeleted: await readPlaintextSecret(process.env.HOME) === null }));
     `], { encoding: "utf8", timeout: 30000, env: {
-      ...process.env, HOME: home, NEXUS_TEST: "0", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
+      ...isolatedHomeEnv(home), NEXUS_TEST: "0", NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "keychain",
       FAKE_KEYCHAIN: "working", FAKE_KEYCHAIN_BACKEND: "native-macos", FAKE_KEYCHAIN_UNMARKED: "1",
     } });
     assert.equal(result.status, 0, result.stderr);

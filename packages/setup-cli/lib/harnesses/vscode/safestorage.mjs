@@ -18,39 +18,29 @@ try {
 /**
  * Electron `safeStorage`-compatible secret encryption.
  *
- * VS Code Chat's BYOK secrets (the `customendpoint` `apiKey`) are NOT stored as
- * a per-secret OS keychain entry. `LanguageModelsService` resolves the
- * `${input:chat.lm.secret.<id>}` reference via `ISecretStorageService.get(<id>)`,
- * which reads an **encrypted blob from the application-scoped `state.vscdb`**
- * (`ItemTable`, key `secret://<id>`) and decrypts it with Electron `safeStorage`
- * (see VS Code's `BaseSecretStorageService` + `EncryptionMainService`).
+ * VS Code Chat resolves a BYOK `${input:chat.lm.secret.<id>}` reference from
+ * the application-scoped `state.vscdb` (`ItemTable`, key `secret://<id>`), not
+ * a per-secret OS keychain entry (see VS Code's `BaseSecretStorageService` +
+ * `EncryptionMainService`). The cell holds
+ * `JSON.stringify(safeStorage.encryptString(plaintext))`: a Node Buffer in JSON
+ * form (`{"type":"Buffer","data":[...]}`) whose bytes are the platform
+ * ciphertext. This module reproduces that ciphertext.
  *
- * The value stored in `state.vscdb` is exactly
- * `JSON.stringify(safeStorage.encryptString(plaintext))`, i.e. the JSON form of a
- * Node Buffer — `{"type":"Buffer","data":[...]}` — whose bytes are the platform
- * `safeStorage` ciphertext. This module reproduces that ciphertext so the harness
- * can write a key VS Code can actually read.
- *
- * Platform schemes (matching Chromium's OSCrypt, which Electron `safeStorage`
- * wraps — verified against Chromium's `os_crypt/async/common/algorithm.mojom`
- * and `encryptor.cc`):
+ * Platform schemes (Chromium OSCrypt, which `safeStorage` wraps; see its
+ * `os_crypt/async/common/algorithm.mojom` and `encryptor.cc`):
  * - macOS:   `v10` + AES-128-CBC. Key = PBKDF2-HMAC-SHA1(masterPw, "saltysalt",
- *            1003, 16). IV = 16×0x20. The master password is a random value in
- *            the login keychain under service "<AppName> Safe Storage".
- * - Windows: `v10` + AES-256-GCM. Layout: `v10(3) + nonce(12) + ciphertext +
- *            tag(16)`. The 32-byte key is DPAPI-protected
- *            (`CryptProtectData`, CurrentUser) and stored base64-encoded under
- *            `os_crypt.encrypted_key` in the `Local State` JSON file (with a
- *            5-byte `"DPAPI"` prefix before the protected blob).
- * - Linux:   `v11` + AES-128-CBC with **1** PBKDF2 iteration when a keyring
+ *            1003, 16), IV = 16×0x20. The master password is in the login
+ *            keychain under service "<AppName> Safe Storage".
+ * - Windows: `v10` + AES-256-GCM, laid out `v10(3) + nonce(12) + ciphertext +
+ *            tag(16)`. The 32-byte key is DPAPI-protected (CurrentUser) and
+ *            stored base64 under `os_crypt.encrypted_key` in `Local State`,
+ *            behind a 5-byte `"DPAPI"` prefix.
+ * - Linux:   macOS's KDF and cipher with 1 iteration: `v11` when a keyring
  *            (libsecret) holds the master password, else `v10` with the
- *            hardcoded "peanuts" password (the "basic_text" backend) — also
- *            1 iteration. Same KDF/cipher as macOS but with 1 iteration, not
- *            1003 (which is macOS-only).
+ *            hardcoded "peanuts" password (the "basic_text" backend).
  *
- * Test seam: when NEXUS_VSCODE_SECRET_PLAINTEXT is set, encrypt/decrypt are
- * the identity (the raw key is stored verbatim). VS Code does NOT read such a
- * value — this is only for exercising the harness's logic headlessly/in CI.
+ * Test seam: with NEXUS_VSCODE_SECRET_PLAINTEXT=1, encrypt/decrypt are the
+ * identity. VS Code cannot read such a value; it is for headless tests only.
  */
 
 const SALT = "saltysalt";
@@ -61,10 +51,9 @@ const IV = Buffer.alloc(16, 0x20);
 const LINUX_BASIC_PASSWORD = "peanuts";
 
 /**
- * The JSON form of an empty Node Buffer — `JSON.stringify(Buffer.alloc(0))`.
- * This is what `safeStorage.encryptString("")` serializes to, and what
- * VS Code/Cursor leave in a `secret://` cell when the user clears a key in the
- * IDE. Treated as "no secret" by {@link decryptSecret}.
+ * `JSON.stringify(Buffer.alloc(0))`: what `safeStorage.encryptString("")`
+ * serializes to, and what VS Code/Cursor leave in a `secret://` cell when the
+ * user clears a key. {@link decryptSecret} treats it as "no secret".
  */
 const EMPTY_BUFFER_JSON = JSON.stringify({ type: "Buffer", data: [] });
 
@@ -76,10 +65,9 @@ const WIN_KEY_LEN = 32;
 const DPAPI_PREFIX = "DPAPI";
 
 /**
- * @returns {boolean} whether the plaintext test seam is active.
- * Strictly `=== "1"` so that `NEXUS_VSCODE_SECRET_PLAINTEXT=0` (or any
- * other value) does NOT enable plaintext — a common footgun with truthy-string
- * env checks. Exported for unit tests.
+ * Whether the plaintext test seam is active. Strictly `=== "1"`, so
+ * `NEXUS_VSCODE_SECRET_PLAINTEXT=0` does not enable it.
+ * @returns {boolean}
  */
 export function plaintextMode() {
   return process.env.NEXUS_VSCODE_SECRET_PLAINTEXT === "1";
@@ -88,9 +76,7 @@ export function plaintextMode() {
 /** Memoized result of {@link linuxSecretServiceReachable} (process-constant). */
 let secretServiceReachableMemo;
 
-/**
- * Reset memoized Linux Secret Service probes (tests only).
- */
+/** Reset the memoized Linux Secret Service probe (tests only). */
 export function resetLinuxSafeStorageDetectionForTests() {
   secretServiceReachableMemo = undefined;
 }
@@ -205,20 +191,13 @@ export function linuxSafeStorageObfuscatedKeyNote(variant) {
 }
 
 /**
- * On Linux, Electron `safeStorage` (and thus VS Code/Cursor) only encrypts when
- * a Secret Service implementation (libsecret/gnome-keyring/kwallet) is available
- * to hold the master password. Without it, Chromium falls back to the
- * hardcoded "peanuts" password — i.e. the stored secret is **obfuscated, not
- * encrypted**. Detect that so we can warn the user.
+ * Whether Linux `safeStorage` falls back to the hardcoded "peanuts" password
+ * because no Secret Service (libsecret/gnome-keyring/kwallet) holds a master
+ * password, so the stored secret is obfuscated, not encrypted. False on
+ * macOS/Windows, where an OS keychain is always available.
  *
- * Returns false on macOS/Windows (real OS keychain always available) and when
- * a Secret Service appears to be present on Linux. Memoized because platform
- * and Secret Service availability do not change mid-process and this is called
- * 2-4 times per on/status run.
- *
- * Note: this is independent of Nexus's own key storage backend
- * (`nexus status` → cross-keychain). Both may use libsecret, but they
- * store different secrets.
+ * Independent of Nexus's own key storage backend: both may use libsecret, but
+ * they store different secrets.
  * @returns {boolean}
  */
 export function linuxSafeStorageIsObfuscatedFallback() {
@@ -229,8 +208,8 @@ export function linuxSafeStorageIsObfuscatedFallback() {
 }
 
 /**
- * Whether a Linux safeStorage ciphertext JSON blob was produced with the
- * basic_text ("peanuts") backend (v10) rather than a keyring master password (v11).
+ * Whether a Linux safeStorage ciphertext JSON blob used the basic_text
+ * ("peanuts") backend (v10).
  * @param {string} encryptedJson
  * @returns {boolean}
  */
@@ -239,8 +218,8 @@ export function linuxEncryptUsesBasicTextBackend(encryptedJson) {
 }
 
 /**
- * Whether a Linux safeStorage ciphertext JSON blob was encrypted with a keyring
- * master password (v11) rather than the basic_text ("peanuts") backend (v10).
+ * Whether a Linux safeStorage ciphertext JSON blob used a keyring master
+ * password (v11).
  * @param {string} encryptedJson
  * @returns {boolean}
  */
@@ -305,9 +284,10 @@ export function storedSecretHasCiphertext(stored) {
 }
 
 /**
- * Electron app name for the variant. Stable VS Code's keychain item is
- * "Code Safe Storage"; Insiders is "Code - Insiders Safe Storage".
- * @param {"stable" | "insiders"} [variant]
+ * Electron app name for the variant. The keychain item is "Code Safe
+ * Storage" for stable VS Code, "Code - Insiders Safe Storage" for Insiders,
+ * and "Cursor Safe Storage" for Cursor.
+ * @param {"stable" | "insiders" | "cursor"} [variant]
  * @returns {string}
  */
 function appNameFor(variant) {
@@ -587,9 +567,8 @@ function runPowerShell(script) {
 }
 
 /**
- * DPAPI-unprotect a raw byte buffer (buffer-based to preserve binary data).
- * Returns the exact bytes DPAPI produces — no UTF-8 conversion — so 32-byte
- * AES-256 keys survive the round-trip.
+ * DPAPI-unprotect a raw byte buffer. Returns the exact bytes, with no UTF-8
+ * conversion, so 32-byte AES-256 keys survive the round-trip.
  * @param {Buffer} blob
  * @returns {Buffer} the decrypted bytes (empty on failure).
  */
@@ -612,9 +591,7 @@ function windowsUnprotectBuffer(blob) {
 
 /**
  * Read the Chromium/Electron `os_crypt` master key from VS Code's `Local State`
- * JSON file. The key is base64-encoded under `os_crypt.encrypted_key`, prefixed
- * with a 5-byte `"DPAPI"` marker, then DPAPI-protected (CurrentUser). This
- * function loads, decodes, and DPAPI-unprotects it to a raw 32-byte AES-256 key.
+ * JSON file and DPAPI-unprotect it (see the Windows scheme above).
  *
  * @param {string} localStatePath absolute path to VS Code's `Local State` file
  * @returns {Buffer} the 32-byte AES-256-GCM key
@@ -701,9 +678,8 @@ export function windowsAesGcmDecrypt(blob, key32) {
  * Encrypt a secret into the exact string VS Code stores in `state.vscdb`
  * (`JSON.stringify(safeStorage.encryptString(value))`).
  * @param {string} plaintext
- * @param {{ variant?: "stable" | "insiders", localStatePath?: string }} [opts]
- *   `localStatePath` is required on Windows (path to VS Code's `Local State`
- *   file, which holds the DPAPI-protected AES-256 key).
+ * @param {{ variant?: "stable" | "insiders" | "cursor", localStatePath?: string }} [opts]
+ *   `localStatePath` (VS Code's `Local State` file) is required on Windows.
  * @returns {string}
  */
 export function encryptSecret(plaintext, { variant, localStatePath } = {}) {
@@ -726,7 +702,6 @@ export function encryptSecret(plaintext, { variant, localStatePath } = {}) {
   // linux / others
   const keyringPw = linuxReadMasterPassword(variant, { forEncrypt: true });
   if (keyringPw) {
-    // Chromium OSCrypt Linux with a keyring: v11 + 1 PBKDF2 iteration.
     return JSON.stringify(aesEncrypt(plaintext, keyringPw, "v11", LINUX_ITERATIONS));
   }
   // basic_text backend (no keyring): v10 + hardcoded "peanuts" password, 1 iteration.
@@ -737,9 +712,8 @@ export function encryptSecret(plaintext, { variant, localStatePath } = {}) {
  * Decrypt a value read from `state.vscdb` (the JSON form of the safeStorage
  * ciphertext) back to plaintext. Returns "" when it can't be decrypted.
  * @param {string} stored
- * @param {{ variant?: "stable" | "insiders", localStatePath?: string }} [opts]
- *   `localStatePath` is required on Windows (path to VS Code's `Local State`
- *   file, which holds the DPAPI-protected AES-256 key).
+ * @param {{ variant?: "stable" | "insiders" | "cursor", localStatePath?: string }} [opts]
+ *   `localStatePath` (VS Code's `Local State` file) is required on Windows.
  * @returns {string}
  */
 export function decryptSecret(stored, { variant, localStatePath } = {}) {
@@ -747,9 +721,8 @@ export function decryptSecret(stored, { variant, localStatePath } = {}) {
     return "";
   }
   if (plaintextMode()) {
-    // The empty-buffer marker (`{"type":"Buffer","data":[]}`) is the encrypted
-    // form of "" in real mode; treat it as "" here too, so an IDE-cleared key
-    // decrypts to "no key" the same way under the plaintext seam.
+    // The empty-buffer marker is the encrypted form of "" in real mode, so an
+    // IDE-cleared key must read as "no key" under the plaintext seam too.
     return stored === EMPTY_BUFFER_JSON ? "" : stored;
   }
   let blob;
@@ -780,7 +753,6 @@ export function decryptSecret(stored, { variant, localStatePath } = {}) {
       pw = macReadMasterPassword(variant);
       iterations = MAC_ITERATIONS;
     } else if (version === "v11") {
-      // Linux keyring: v11 + keyring master password + 1 iteration.
       pw = linuxReadMasterPassword(variant);
       iterations = LINUX_ITERATIONS;
     } else {
@@ -799,7 +771,7 @@ export function decryptSecret(stored, { variant, localStatePath } = {}) {
 
 /**
  * Whether the harness can produce a blob VS Code will decrypt on this machine.
- * @param {{ variant?: "stable" | "insiders", localStatePath?: string }} [opts]
+ * @param {{ variant?: "stable" | "insiders" | "cursor", localStatePath?: string }} [opts]
  * @returns {boolean}
  */
 export function isSecretEncryptionAvailable({ variant, localStatePath } = {}) {

@@ -4,6 +4,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { readJsonIfExists, writeJson } from "../io/json.mjs";
+import { ensurePrivateParent } from "../io/private-files.mjs";
 import { primary } from "../ui/style.mjs";
 
 export const RELEASE_NOTES_STATE_RELATIVE_PATH = ".nexus/release-notes.json";
@@ -113,6 +114,7 @@ export async function printUnseenReleaseNotes({
 
   const emphasize = (text) => primary(text, output);
   output.write(`\n${releases.map((release) => formatReleaseNotes(release, { emphasize })).join("\n\n")}\n\n`);
+  ensurePrivateParent(statePath);
   await writeJson(statePath, {
     ...state,
     lastShownVersion: latestVersion,

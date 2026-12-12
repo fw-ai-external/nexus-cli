@@ -1,48 +1,298 @@
-import { constants, closeSync, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
+import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { writeFileAtomic } from "./atomic-write.mjs";
 
-export async function writePrivateFileAtomic(filePath, data, { root, ...options } = {}) {
-  ensurePrivateParent(filePath, { root });
-  await writeFileAtomic(filePath, data, { mode: 0o600, ...options });
+const PRIVATE_DIR_ERROR = "Cannot secure private files. Check directory ownership, permissions, and symlinks.";
+
+function supportsProcSelfFd(platform) {
+  return platform === "linux" && existsSync("/proc/self/fd");
 }
 
-export function ensurePrivateParent(filePath, { create = true, chmod = true, root, platform = process.platform, uid = process.getuid?.() } = {}) {
-  const parent = path.dirname(path.resolve(filePath));
-  if (platform === "win32") {
-    if (create) mkdirSync(parent, { recursive: true, mode: 0o700 });
-    return;
+function resolveInDirFd(dirFd, dirPath, name, useProcFd) {
+  return useProcFd && dirFd !== null ? `/proc/self/fd/${dirFd}/${name}` : path.join(dirPath, name);
+}
+
+function resolveWindowsDeferredMigrationJunction(dirPath) {
+  if (path.basename(dirPath).toLowerCase() !== ".nexus") return null;
+  try {
+    const target = path.resolve(path.dirname(dirPath), readlinkSync(dirPath));
+    const expected = path.resolve(path.dirname(dirPath), ".fireconnect");
+    return target.toLowerCase() === expected.toLowerCase() ? target : null;
+  } catch {
+    return null;
   }
+}
+
+function assertNoSymlinkWindowsChain(boundary, parts, create) {
+  let effectiveBoundary = boundary;
+  let info;
+  try {
+    info = lstatSync(effectiveBoundary);
+  } catch (error) {
+    if (error.code === "ENOENT" && create) {
+      try { mkdirSync(effectiveBoundary, { mode: 0o700 }); } catch (mkdirErr) { if (mkdirErr.code !== "EEXIST") throw mkdirErr; }
+      info = lstatSync(effectiveBoundary);
+    } else {
+      throw error;
+    }
+  }
+  if (info.isSymbolicLink()) {
+    const verifiedTarget = resolveWindowsDeferredMigrationJunction(effectiveBoundary);
+    if (!verifiedTarget) {
+      throw new Error(PRIVATE_DIR_ERROR);
+    }
+    effectiveBoundary = verifiedTarget;
+    info = lstatSync(effectiveBoundary);
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(PRIVATE_DIR_ERROR);
+  }
+
+  let current = effectiveBoundary;
+  for (const part of parts) {
+    current = path.join(current, part);
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if (error.code === "ENOENT" && create) {
+        try { mkdirSync(current, { mode: 0o700 }); } catch (mkdirErr) { if (mkdirErr.code !== "EEXIST") throw mkdirErr; }
+        info = lstatSync(current);
+      } else {
+        throw error;
+      }
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(PRIVATE_DIR_ERROR);
+    }
+  }
+  return current;
+}
+
+function validatePrivateLeafStat(info, { platform, uid }) {
+  if (!info.isFile()) {
+    throw new Error(PRIVATE_DIR_ERROR);
+  }
+  if (platform !== "win32") {
+    if (info.uid !== uid || (info.mode & 0o022) !== 0 || info.nlink > 1) {
+      throw new Error(PRIVATE_DIR_ERROR);
+    }
+  }
+}
+
+function applyDirectoryModePolicy(dirFd, info, modePolicy) {
+  if (modePolicy === "tighten") {
+    if ((info.mode & 0o7777) !== 0o700) fchmodSync(dirFd, 0o700);
+  } else if (modePolicy === "strict") {
+    if ((info.mode & 0o077) !== 0) throw new Error("Unsafe private directory");
+  } else if (modePolicy === "no-write") {
+    if ((info.mode & 0o022) !== 0) throw new Error("Unsafe private directory");
+  }
+}
+
+function openPrivateParentFd(
+  filePath,
+  {
+    create = true,
+    chmod = true,
+    modePolicy,
+    root,
+    platform = process.platform,
+    uid = process.getuid?.(),
+  } = {},
+) {
+  const effectivePolicy = modePolicy ?? (chmod ? "tighten" : "strict");
+  const parent = path.dirname(path.resolve(filePath));
   const boundary = root ? path.resolve(root) : parent;
   const relative = path.relative(boundary, parent);
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Invalid private directory boundary");
-  if (create) mkdirSync(path.dirname(boundary), { recursive: true, mode: 0o700 });
-  const dirs = [boundary];
-  for (const part of path.relative(boundary, parent).split(path.sep).filter(Boolean)) {
-    dirs.push(path.join(dirs.at(-1), part));
-  }
-  for (const dir of dirs) {
-    let fd;
+  const parts = relative.split(path.sep).filter(Boolean);
+  if (platform === "win32") {
     try {
-      if (create) {
-        try { mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
-      }
-      fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const info = fstatSync(fd);
-      if (!info.isDirectory() || info.uid !== uid) throw new Error("Unsafe private directory");
-      if (chmod) {
-        if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700);
-      } else if ((info.mode & 0o077) !== 0) {
-        throw new Error("Unsafe private directory");
-      }
+      if (create) mkdirSync(path.dirname(boundary), { recursive: true, mode: 0o700 });
+      const resolvedParent = assertNoSymlinkWindowsChain(boundary, parts, create);
+      return { dirFd: null, parentPath: resolvedParent, hasWritableDir: false };
     } catch (error) {
       if (error.code === "ENOENT" && !create) throw error;
-      throw new Error("Cannot secure private files. Check directory ownership, permissions, and symlinks.");
-    } finally {
-      if (fd !== undefined) closeSync(fd);
+      throw new Error(PRIVATE_DIR_ERROR, { cause: error });
     }
+  }
+  if (create) mkdirSync(path.dirname(boundary), { recursive: true, mode: 0o700 });
+  const useProcFd = supportsProcSelfFd(platform);
+  const openFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  let dirFd = null;
+  let currentPath = boundary;
+  let hasWritableDir = false;
+  try {
+    if (create) {
+      try { mkdirSync(boundary, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
+    }
+    dirFd = openSync(boundary, openFlags);
+    let info = fstatSync(dirFd);
+    if (!info.isDirectory() || info.uid !== uid) throw new Error("Unsafe private directory");
+    if ((info.mode & 0o022) !== 0) hasWritableDir = true;
+    applyDirectoryModePolicy(dirFd, info, effectivePolicy);
+
+    for (const part of parts) {
+      const nextTarget = resolveInDirFd(dirFd, currentPath, part, useProcFd);
+      if (create) {
+        try { mkdirSync(nextTarget, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
+      }
+      const nextFd = openSync(nextTarget, openFlags);
+      try {
+        info = fstatSync(nextFd);
+        if (!info.isDirectory() || info.uid !== uid) throw new Error("Unsafe private directory");
+        if ((info.mode & 0o022) !== 0) hasWritableDir = true;
+        applyDirectoryModePolicy(nextFd, info, effectivePolicy);
+      } catch (error) {
+        closeSync(nextFd);
+        throw error;
+      }
+      closeSync(dirFd);
+      dirFd = nextFd;
+      currentPath = path.join(currentPath, part);
+    }
+    return { dirFd, parentPath: currentPath, hasWritableDir };
+  } catch (error) {
+    if (dirFd !== null) closeSync(dirFd);
+    if (error.code === "ENOENT" && !create) throw error;
+    throw new Error(PRIVATE_DIR_ERROR, { cause: error });
+  }
+}
+
+export async function writePrivateFileAtomic(filePath, data, { root, platform = process.platform, uid = process.getuid?.(), ...options } = {}) {
+  const resolved = path.resolve(filePath);
+  const useProcFd = supportsProcSelfFd(platform);
+  const { dirFd, parentPath } = openPrivateParentFd(resolved, { root, platform, uid });
+  try {
+    const targetPath = resolveInDirFd(dirFd, parentPath, path.basename(resolved), useProcFd);
+    await writeFileAtomic(targetPath, data, { mode: 0o600, ...options });
+  } finally {
+    if (dirFd !== null) closeSync(dirFd);
+  }
+}
+
+export function ensurePrivateParent(filePath, options = {}) {
+  const { dirFd } = openPrivateParentFd(filePath, options);
+  if (dirFd !== null) closeSync(dirFd);
+}
+
+/**
+ * Read a private regular file after validating every directory from `root` to
+ * its parent (no symlinks, owned by `uid`, not group/world-writable when the
+ * file exists) and opening the leaf without following symlinks via the
+ * validated directory fd when supported. Rejects group/world-writable (`0o022`)
+ * or multi-linked (`nlink > 1`) leaf files while preserving restore
+ * compatibility for pre-existing `0644` backups created by older CLI versions.
+ * Returns null when the parent directory or file does not exist, without
+ * modifying directory permissions.
+ */
+export function readPrivateFileIfExists(filePath, { root, platform = process.platform, uid = process.getuid?.() } = {}) {
+  const resolved = path.resolve(filePath);
+  const name = path.basename(resolved);
+  const useProcFd = supportsProcSelfFd(platform);
+  let dirFd = null;
+  let fileFd = null;
+  try {
+    let parentPath;
+    let hasWritableDir;
+    try {
+      ({ dirFd, parentPath, hasWritableDir } = openPrivateParentFd(resolved, {
+        create: false,
+        modePolicy: "none",
+        root,
+        platform,
+        uid,
+      }));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+    const targetPath = path.join(parentPath, name);
+    if (platform === "win32") {
+      let leafInfo;
+      try {
+        leafInfo = lstatSync(targetPath);
+      } catch (error) {
+        if (error.code === "ENOENT") return null;
+        throw new Error(PRIVATE_DIR_ERROR, { cause: error });
+      }
+      if (leafInfo.isSymbolicLink() || !leafInfo.isFile()) {
+        throw new Error(PRIVATE_DIR_ERROR);
+      }
+    }
+    const target = resolveInDirFd(dirFd, parentPath, name, useProcFd);
+    const flags = constants.O_RDONLY | (platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      fileFd = openSync(target, flags);
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw new Error(PRIVATE_DIR_ERROR, { cause: error });
+    }
+    if (platform !== "win32" && hasWritableDir) {
+      throw new Error(PRIVATE_DIR_ERROR);
+    }
+    validatePrivateLeafStat(fstatSync(fileFd), { platform, uid });
+    return readFileSync(fileFd, "utf8");
+  } finally {
+    if (fileFd !== null) closeSync(fileFd);
+    if (dirFd !== null) closeSync(dirFd);
+  }
+}
+
+/**
+ * Revalidate the full directory chain and leaf file (regular, no symlinks,
+ * owned by `uid`, no group/world-writable directories, non-group/world-writable
+ * single-link leaf on POSIX), read its content directly from the validated file
+ * descriptor, then run `fn` with `{ entryPath, dirPath, name, content }`
+ * anchored to the validated directory fd on Linux.
+ */
+export async function withValidatedPrivateFile(filePath, fn, { root, platform = process.platform, uid = process.getuid?.() } = {}) {
+  const resolved = path.resolve(filePath);
+  const name = path.basename(resolved);
+  const useProcFd = supportsProcSelfFd(platform);
+  let dirFd = null;
+  let fileFd = null;
+  try {
+    const { dirFd: openedDirFd, parentPath } = openPrivateParentFd(resolved, {
+      create: false,
+      modePolicy: "no-write",
+      root,
+      platform,
+      uid,
+    });
+    dirFd = openedDirFd;
+    const targetPath = path.join(parentPath, name);
+    if (platform === "win32") {
+      let leafInfo;
+      try {
+        leafInfo = lstatSync(targetPath);
+      } catch (error) {
+        if (error.code === "ENOENT") throw error;
+        throw new Error(PRIVATE_DIR_ERROR, { cause: error });
+      }
+      if (leafInfo.isSymbolicLink() || !leafInfo.isFile()) {
+        throw new Error(PRIVATE_DIR_ERROR);
+      }
+    }
+    const entryPath = resolveInDirFd(dirFd, parentPath, name, useProcFd);
+    const flags = constants.O_RDONLY | (platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      fileFd = openSync(entryPath, flags);
+    } catch (error) {
+      if (error.code === "ENOENT") throw error;
+      throw new Error(PRIVATE_DIR_ERROR, { cause: error });
+    }
+    validatePrivateLeafStat(fstatSync(fileFd), { platform, uid });
+    const content = readFileSync(fileFd, "utf8");
+    closeSync(fileFd);
+    fileFd = null;
+    const dirPath = useProcFd && dirFd !== null ? `/proc/self/fd/${dirFd}` : parentPath;
+    return await fn({ entryPath, dirPath, name, content });
+  } finally {
+    if (fileFd !== null) closeSync(fileFd);
+    if (dirFd !== null) closeSync(dirFd);
   }
 }
 

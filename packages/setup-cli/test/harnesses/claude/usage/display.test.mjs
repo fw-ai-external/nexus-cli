@@ -6,7 +6,6 @@ import {
   formatClaudeUsageSummaryDisplay,
   formatClaudeUsageReportsSummaryDisplay,
   hasClaudeUsageRows,
-  renderSegmentedBar,
   runClaudeUsageInteractiveDisplay,
 } from "../../../../lib/harnesses/claude/usage/display.mjs";
 import { formatUsageCost } from "../../../../lib/harnesses/claude/usage/format.mjs";
@@ -21,24 +20,6 @@ function lastInteractiveFrame(text) {
 }
 
 describe("claude usage display", () => {
-  it("renders proportional segmented bars", () => {
-    const bar = renderSegmentedBar([
-      { value: 3, color: "\u001b[36m", label: "a" },
-      { value: 1, color: "\u001b[32m", label: "b" },
-    ], 8, { isTTY: false });
-    assert.equal(bar.replace(/\u001b\[[0-9;]*m/g, "").length, 8);
-    assert.match(bar, /█/);
-  });
-
-  it("never overflows a segmented bar when there are more segments than cells", () => {
-    const bar = renderSegmentedBar(
-      Array.from({ length: 20 }, (_, index) => ({ value: index + 1, color: "", label: String(index) })),
-      7,
-      { isTTY: false },
-    );
-    assert.equal(bar.length, 7);
-  });
-
   it("formats a single-session summary with cost bar and model sections", () => {
     const report = {
       path: "/tmp/12345678-1234-4234-9234-123456789abc.jsonl",

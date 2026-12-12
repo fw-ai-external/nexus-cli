@@ -63,10 +63,7 @@ export function resolveDemoWizardDefaults({
   saved = {},
 } = {}) {
   // Fresh run (no saved prefs, no CLI overrides): default to the first matchup
-  // option ("Claude Opus vs Fireworks") and its models, so the wizard opens on
-  // the first option — not "custom". (Previously the right model was seeded from
-  // the user's live Claude slot mapping, which drifted to "custom" whenever the
-  // opus slot wasn't the bare "opus" alias.)
+  // option and its models, so the wizard opens on it rather than "custom".
   const freshMatchup = demoMatchupPreset("subscription-vs-fireworks");
 
   let leftModel = cliLeft || saved.leftModel || freshMatchup.leftModel;

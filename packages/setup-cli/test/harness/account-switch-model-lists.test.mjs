@@ -7,7 +7,7 @@ import { codexCatalogPath } from "../../lib/harnesses/codex/core.mjs";
 import { codexModelRef, isCodexOpenaiModelSlug } from "../../lib/harnesses/codex/catalog.mjs";
 import { OPENCODE_FIREWORKS_PROVIDER_ID, opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { copilotProvidersPath } from "../../lib/harnesses/copilot-cli/config.mjs";
-import { deepseekSettingsPath, readDeepseekSettingsIfExists } from "../../lib/harnesses/deepseek/core.mjs";
+import { deepseekNexusProfile, readDeepseekProfilePatch } from "../../lib/harnesses/deepseek/core.mjs";
 import { hermesConfigPath, hermesHomePath, readHermesConfigIfExists } from "../../lib/harnesses/hermes/core.mjs";
 import { isolatedProfileEnv, runFireconnect, withTempHome } from "../helpers.mjs";
 
@@ -53,8 +53,8 @@ const LISTS = {
   },
   deepseek: {
     dir: ".dsh",
-    read: async (home) => (await readDeepseekSettingsIfExists(deepseekSettingsPath(home)))
-      .settings["llm-pi-ai"].providers.fireworks.models.map((row) => row.id),
+    read: async (home) => (await readDeepseekProfilePatch(deepseekNexusProfile(path.join(home, ".dsh", "settings.yaml")).patchPath))
+      .entries.find((entry) => entry.id === "llm-pi-ai").config.providers.fireworks.models.map((row) => row.id),
   },
   hermes: {
     dir: ".hermes",
@@ -88,17 +88,19 @@ async function onWithProAccount(home) {
 describe("model lists after an account switch", () => {
   it("the next `on` lists the new account's models, with or without --model", async () => {
     await withTempHome("acct-switch-lists-", async (home) => {
+      const ambient = { DSH_HOME: path.join(home, "ambient-deepseek") };
       await onWithProAccount(home);
-      await run(home, ["login", "--api-key", ENTERPRISE_KEY]);
+      await run(home, ["login", "--api-key", ENTERPRISE_KEY], ambient);
 
       for (const id of HARNESS_IDS) {
+        const selected = id === "deepseek" ? ["--config-path", path.join(home, ".dsh", "settings.yaml")] : [];
         // What the desktop app runs after an account switch.
-        await run(home, [id, "on", "--model", "auto"]);
+        await run(home, [id, "on", "--model", "auto", ...selected], ambient);
         const withModel = await LISTS[id].read(home);
         assert.ok(withModel.length > 1, `${id}: the Enterprise account's models are listed: ${withModel}`);
         assert.ok(withModel.includes("auto"), `${id}: auto stays`);
 
-        await run(home, [id, "on"]);
+        await run(home, [id, "on", ...selected], ambient);
         assert.deepEqual(await LISTS[id].read(home), withModel, `${id}: --model and a plain on agree`);
       }
     });

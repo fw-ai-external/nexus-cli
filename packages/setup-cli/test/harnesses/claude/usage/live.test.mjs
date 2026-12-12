@@ -545,6 +545,7 @@ describe("runClaudeUsageLive meter UI", () => {
       };
       delete childEnv.NEXUS_SECRET_STORE;
       delete childEnv.FIREWORKS_API_KEY;
+      delete childEnv.DSH_HOME;
       const login = spawnSync(process.execPath, [path.resolve("bin/nexus.mjs"), "login", "--api-key", keyB], {
         env: childEnv,
         encoding: "utf8",

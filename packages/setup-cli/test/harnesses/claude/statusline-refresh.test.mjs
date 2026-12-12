@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import fs, { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -180,6 +180,38 @@ describe("claimSessionPriceHealing", () => {
         assert.equal(claimSessionPriceHealing({ home, transcriptPath, usage: first }), false);
         assert.equal(claimSessionPriceHealing({ home, transcriptPath, usage: second }), true);
         assert.equal(claimSessionPriceHealing({ home, transcriptPath, usage: second }), false);
+      } finally {
+        if (prev === undefined) {
+          delete process.env.NEXUS_TEST;
+        } else {
+          process.env.NEXUS_TEST = prev;
+        }
+      }
+    });
+  });
+
+  it("allows a verified Windows .nexus -> .fireconnect deferred-migration junction and rejects others", { skip: process.platform !== "win32" }, () => {
+    withTempHome((home) => {
+      const prev = process.env.NEXUS_TEST;
+      delete process.env.NEXUS_TEST;
+      try {
+        const legacyDir = path.join(home, ".fireconnect");
+        const nexusDir = path.join(home, ".nexus");
+        mkdirSync(legacyDir, { recursive: true });
+        symlinkSync(legacyDir, nexusDir, "junction");
+        assert.equal(
+          claimSessionPriceHealing({ home, transcriptPath: "/t/win-junction.jsonl", usage: unpricedUsage() }),
+          true,
+        );
+
+        rmSync(nexusDir, { recursive: true, force: true });
+        const outsideDir = path.join(home, "outside-target");
+        mkdirSync(outsideDir, { recursive: true });
+        symlinkSync(outsideDir, nexusDir, "junction");
+        assert.equal(
+          claimSessionPriceHealing({ home, transcriptPath: "/t/win-bad-junction.jsonl", usage: unpricedUsage() }),
+          false,
+        );
       } finally {
         if (prev === undefined) {
           delete process.env.NEXUS_TEST;

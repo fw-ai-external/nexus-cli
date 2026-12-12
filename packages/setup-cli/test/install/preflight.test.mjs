@@ -174,8 +174,8 @@ const HAS_UTIL_LINUX_SCRIPT = spawnSync("script", ["--version"], {
 }).status === 0;
 
 async function writeJson(filePath, value) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 }
 
 async function createRunner(root) {
@@ -193,7 +193,7 @@ async function createRunner(root) {
 
 async function createFakeCli(home) {
   const launcher = path.join(home, ".local/bin/fireconnect");
-  await mkdir(path.dirname(launcher), { recursive: true });
+  await mkdir(path.dirname(launcher), { recursive: true, mode: 0o700 });
   await writeFile(
     launcher,
     `#!/usr/bin/env bash
@@ -225,7 +225,7 @@ async function withFixture(name, callback, { installed = true } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), `fc-install-${name}-`));
   const home = path.join(root, "home");
   const logPath = path.join(root, "fake-cli.log");
-  await mkdir(home, { recursive: true });
+  await mkdir(home, { recursive: true, mode: 0o700 });
   const runner = await createRunner(root);
   if (installed) {
     await createFakeCli(home);
@@ -566,6 +566,218 @@ describe("install.sh Claude upgrade preflight", { skip: GIT_BASH_SKIP }, () => {
       /ensure_node_runtime\n  check_names_are_ours\n  migrate_legacy_data_dir\n  preflight_existing_install\n  ensure_durable_source/,
     );
   });
+
+  it("secure_nexus_dir fails closed when node is missing from PATH", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "nexus-secure-nonode-"));
+    try {
+      const home = path.join(root, "home");
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      const stubBin = path.join(root, "stub-bin");
+      await mkdir(stubBin);
+      for (const command of ["bash", "dirname", "mkdir"]) {
+        const resolved = spawnSync(PATH_BASH, ["-c", `command -v ${command}`], { encoding: "utf8", env: bashEnv() }).stdout.trim();
+        await linkCommand(resolved, path.join(stubBin, command));
+      }
+      const installSource = await readFile(INSTALL_PATH, "utf8");
+      const runner = path.join(root, "secure-only.sh");
+      await writeFile(
+        runner,
+        installSource.replace(/\nmain "\$@"\s*$/, '\nsecure_nexus_dir "${HOME}/.nexus" 0\n'),
+      );
+      const result = spawnSync(PATH_BASH, [runner], {
+        encoding: "utf8",
+        env: childEnv({ HOME: home, PATH: stubBin }),
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /node is required to verify directory ownership and permissions/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to execute a group-writable or symlinked existing CLI during preflight", { skip: IS_WINDOWS }, async () => {
+    await withFixture("unsafe-cli", async (fixture) => {
+      await writeJson(path.join(fixture.home, ".nexus/config.json"), {
+        harnesses: { claude: { enabled: true, provider: "fireworks" } },
+      });
+      await writeJson(
+        path.join(fixture.home, ".nexus/cli/packages/setup-cli/package.json"),
+        { name: "fireconnect", version: "0.8.9" },
+      );
+
+      // Group-writable ~/.nexus/cli fails closed before executing launcher.
+      await chmod(path.join(fixture.home, ".nexus/cli"), 0o775);
+      const resultDir = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultDir.status, 0);
+      assert.match(resultDir.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+
+      // Restoring dir mode and making launcher group-writable also fails closed.
+      await chmod(path.join(fixture.home, ".nexus/cli"), 0o700);
+      await chmod(path.join(fixture.home, ".local/bin/fireconnect"), 0o775);
+      const resultLauncher = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultLauncher.status, 0);
+      assert.match(resultLauncher.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+
+      // Group-writable ancestor directory of the launcher fails closed.
+      await chmod(path.join(fixture.home, ".local/bin/fireconnect"), 0o755);
+      await chmod(path.join(fixture.home, ".local/bin"), 0o775);
+      const resultParentDir = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultParentDir.status, 0);
+      assert.match(resultParentDir.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+
+      // Symlinked launcher fails closed.
+      await chmod(path.join(fixture.home, ".local/bin"), 0o755);
+      const decoyLauncher = path.join(fixture.root, "decoy-launcher");
+      await writeFile(decoyLauncher, "#!/bin/bash\necho pwned\n");
+      await chmod(decoyLauncher, 0o755);
+      await rm(path.join(fixture.home, ".local/bin/fireconnect"));
+      await symlink(decoyLauncher, path.join(fixture.home, ".local/bin/fireconnect"));
+      const resultSymlinkLauncher = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultSymlinkLauncher.status, 0);
+      assert.match(resultSymlinkLauncher.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+
+      // Symlinked ~/.nexus/cli fails closed.
+      await rm(path.join(fixture.home, ".local/bin/fireconnect"));
+      await writeFile(path.join(fixture.home, ".local/bin/fireconnect"), "#!/bin/bash\nexit 0\n");
+      await chmod(path.join(fixture.home, ".local/bin/fireconnect"), 0o755);
+      const decoyCli = path.join(fixture.root, "decoy-cli");
+      await mkdir(decoyCli, { recursive: true });
+      await rm(path.join(fixture.home, ".nexus/cli"), { recursive: true, force: true });
+      await symlink(decoyCli, path.join(fixture.home, ".nexus/cli"), "dir");
+      const resultSymlinkCli = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultSymlinkCli.status, 0);
+      assert.match(resultSymlinkCli.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+
+      // Launcher pointing to a group-writable script outside ~/.nexus/cli fails closed.
+      await rm(path.join(fixture.home, ".nexus/cli"));
+      const customTargetDir = path.join(fixture.home, "custom-cli");
+      const customTarget = path.join(customTargetDir, "fireconnect.mjs");
+      await mkdir(customTargetDir, { recursive: true, mode: 0o700 });
+      await writeFile(customTarget, "process.exit(0);\n");
+      await chmod(customTarget, 0o664);
+      await writeFile(
+        path.join(fixture.home, ".local/bin/fireconnect"),
+        `#!/bin/bash\nexec "$NODE_BIN" \${node_flags} "${customTarget}" "$@"\n`,
+      );
+      await chmod(path.join(fixture.home, ".local/bin/fireconnect"), 0o755);
+      const resultTarget = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultTarget.status, 0);
+      assert.match(resultTarget.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+
+      // Migrated pre-0.9.0 launcher pointing through ~/.fireconnect -> .nexus succeeds.
+      const binDir = path.join(fixture.home, ".nexus/cli/packages/setup-cli/bin");
+      const entryScript = path.join(binDir, "fireconnect.mjs");
+      await mkdir(binDir, { recursive: true, mode: 0o700 });
+      await writeFile(
+        entryScript,
+        `import { appendFileSync, rmSync } from "node:fs";
+import path from "node:path";
+const home = process.env.HOME;
+appendFileSync(${JSON.stringify(fixture.logPath)}, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
+rmSync(path.join(home, ".nexus/config.json"), { force: true });
+rmSync(path.join(home, ".nexus/claude/provider-state.json"), { force: true });
+rmSync(path.join(home, ".nexus/claude/provider-backup.json"), { force: true });
+`,
+      );
+      await chmod(entryScript, 0o644);
+      await symlink(".nexus", path.join(fixture.home, ".fireconnect"), "dir");
+      const migratedTarget = path.join(fixture.home, ".fireconnect/cli/packages/setup-cli/bin/fireconnect.mjs").replaceAll("\\", "/");
+      const nodeBinPosix = process.execPath.replaceAll("\\", "/");
+      await writeFile(
+        path.join(fixture.home, ".local/bin/fireconnect"),
+        `#!/bin/bash\nNODE_BIN="${nodeBinPosix}"\nnode_flags=""\nexec "$NODE_BIN" \${node_flags} "${migratedTarget}" "$@"\n`,
+      );
+      await chmod(path.join(fixture.home, ".local/bin/fireconnect"), 0o755);
+      const resultMigrated = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.equal(resultMigrated.status, 0, resultMigrated.stderr);
+      assert.equal(existsSync(fixture.logPath), true);
+
+      // Malicious ~/.fireconnect -> <outside> symlink fails closed even with a valid launcher.
+      await rm(fixture.logPath);
+      await writeJson(path.join(fixture.home, ".nexus/config.json"), {
+        harnesses: { claude: { enabled: true, provider: "fireworks" } },
+      });
+      const outsideRoot = path.join(fixture.root, "outside-fireconnect");
+      await mkdir(path.join(outsideRoot, "cli/packages/setup-cli/bin"), { recursive: true });
+      await writeFile(path.join(outsideRoot, "cli/packages/setup-cli/bin/fireconnect.mjs"), "process.exit(0);\n");
+      await rm(path.join(fixture.home, ".fireconnect"));
+      await symlink(outsideRoot, path.join(fixture.home, ".fireconnect"), "dir");
+      const resultMaliciousLegacy = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultMaliciousLegacy.status, 0);
+      assert.match(resultMaliciousLegacy.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+    });
+  });
+
+  it("allows migrated ~/.fireconnect -> .nexus preflight launcher (including Windows MSYS paths) and rejects outside links", async () => {
+    await withFixture("migrated-launcher", async (fixture) => {
+      await writeJson(path.join(fixture.home, ".nexus/config.json"), {
+        harnesses: { claude: { enabled: true, provider: "fireworks" } },
+      });
+      await writeJson(
+        path.join(fixture.home, ".nexus/cli/packages/setup-cli/package.json"),
+        { name: "fireconnect", version: "0.8.9" },
+      );
+
+      const binDir = path.join(fixture.home, ".nexus/cli/packages/setup-cli/bin");
+      const entryScript = path.join(binDir, "fireconnect.mjs");
+      await mkdir(binDir, { recursive: true, mode: 0o700 });
+      await writeFile(
+        entryScript,
+        `import { appendFileSync, rmSync } from "node:fs";
+import path from "node:path";
+const home = process.env.HOME;
+appendFileSync(${JSON.stringify(fixture.logPath)}, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
+rmSync(path.join(home, ".nexus/config.json"), { force: true });
+rmSync(path.join(home, ".nexus/claude/provider-state.json"), { force: true });
+rmSync(path.join(home, ".nexus/claude/provider-backup.json"), { force: true });
+`,
+        { mode: 0o600 },
+      );
+
+      const linkType = IS_WINDOWS ? "junction" : "dir";
+      const linkTarget = IS_WINDOWS ? path.join(fixture.home, ".nexus") : ".nexus";
+      await symlink(linkTarget, path.join(fixture.home, ".fireconnect"), linkType);
+
+      const rawTarget = path.join(fixture.home, ".fireconnect/cli/packages/setup-cli/bin/fireconnect.mjs");
+      const launcherTarget = IS_WINDOWS
+        ? rawTarget.replace(/^([a-z]):[\\/]/i, (_, d) => `/${d.toLowerCase()}/`).replaceAll("\\", "/")
+        : rawTarget;
+      const nodeBinPosix = process.execPath.replace(/^([a-z]):[\\/]/i, (_, d) => `/${d.toLowerCase()}/`).replaceAll("\\", "/");
+      await writeFile(
+        path.join(fixture.home, ".local/bin/fireconnect"),
+        `#!/bin/bash\nNODE_BIN="${nodeBinPosix}"\nnode_flags=""\nexec "$NODE_BIN" \${node_flags} "${launcherTarget}" "$@"\n`,
+      );
+      if (!IS_WINDOWS) {
+        await chmod(path.join(fixture.home, ".local/bin/fireconnect"), 0o755);
+      }
+
+      const resultMigrated = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.equal(resultMigrated.status, 0, resultMigrated.stderr);
+      assert.equal(existsSync(fixture.logPath), true);
+
+      await rm(fixture.logPath);
+      await writeJson(path.join(fixture.home, ".nexus/config.json"), {
+        harnesses: { claude: { enabled: true, provider: "fireworks" } },
+      });
+      const outsideRoot = path.join(fixture.root, "outside-fireconnect");
+      await mkdir(path.join(outsideRoot, "cli/packages/setup-cli/bin"), { recursive: true });
+      await writeFile(path.join(outsideRoot, "cli/packages/setup-cli/bin/fireconnect.mjs"), "process.exit(0);\n");
+      await rm(path.join(fixture.home, ".fireconnect"), { recursive: true, force: true });
+      await symlink(outsideRoot, path.join(fixture.home, ".fireconnect"), linkType);
+
+      const resultMalicious = runPreflight(fixture, { NEXUS_AUTO_OFF_CLAUDE: "1" });
+      assert.notEqual(resultMalicious.status, 0);
+      assert.match(resultMalicious.stderr, /failed ownership, symlink, or permission checks/);
+      assert.equal(existsSync(fixture.logPath), false);
+    });
+  });
 });
 
 describe("install.sh finish screen", { skip: GIT_BASH_SKIP }, () => {
@@ -784,7 +996,7 @@ describe("install.sh download", { skip: GIT_BASH_SKIP }, () => {
       const stubBin = path.join(root, "stub-bin");
       await mkdir(stubBin);
       // tar spawns gzip (its "grandchild") for -z, so gzip must be here too.
-      for (const command of ["bash", "curl", "tar", "gzip", "rm", "mkdir", "dirname", "grep", "mv"]) {
+      for (const command of ["bash", "curl", "tar", "gzip", "rm", "mkdir", "dirname", "grep", "mv", "node"]) {
         const resolved = spawnSync(PATH_BASH, ["-c", `command -v ${command}`], { encoding: "utf8", env: bashEnv() }).stdout.trim();
         assert.ok(resolved, `expected ${command} on PATH`);
         await linkCommand(resolved, path.join(stubBin, command));

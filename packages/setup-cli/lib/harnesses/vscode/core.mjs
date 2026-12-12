@@ -22,6 +22,7 @@ import {
   MISSING_FIREWORKS_API_KEY_MESSAGE,
 } from "../../keys/key-type.mjs";
 import { resolveModelDisplayMetadata } from "../../fireworks/model-display.mjs";
+import { isNexusReasoningLadder, reasoningEffortNamesFor } from "../../fireworks/reasoning.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import { autoDisplayName, firerouterDisplayName, prettyModelName } from "../../fireworks/models.mjs";
 import {
@@ -66,20 +67,19 @@ import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl 
  * JSON array of providers). nexus adds a "Fireworks" provider whose
  * `apiKey` is a `${input:chat.lm.secret.<id>}` reference.
  *
- * The real key is NOT a per-secret OS keychain entry: VS Code's
- * `LanguageModelsService` resolves the reference via
- * `ISecretStorageService.get(<id>)`, which reads an Electron `safeStorage`-
- * encrypted blob from the application-scoped `state.vscdb` (`ItemTable`, key
- * `secret://<id>`). The harness therefore writes the key there — encrypted via
- * `vscode-safestorage.mjs` — so VS Code can actually decrypt and use it.
+ * The real key is NOT a per-secret OS keychain entry: VS Code reads it from an
+ * Electron `safeStorage`-encrypted row in the application-scoped `state.vscdb`,
+ * so the harness writes it there (see `safestorage.mjs`).
  *
  * - Provider entry -> array element `{ name, vendor:"customendpoint",
  *   apiType:"chat-completions", apiKey:"${input:<secretId>}", models[] }`
  *   (every route — direct Fireworks, `firerouter`, and Azure — uses the
  *   chat-completions wire).
  * - Model          -> `{ id, name, url, toolCalling, vision,
- *   maxInputTokens, maxOutputTokens, thinking }` (`thinking: true` on
- *   Fireworks rows, see withVscodeThinking). VS Code's `resolveCustomEndpointUrl`
+ *   maxInputTokens, maxOutputTokens, thinking, supportsReasoningEffort,
+ *   defaultReasoningEffort }`
+ *   (`thinking: true` and the model's effort tiers on Fireworks rows, see
+ *   withVscodeThinking and withVscodeReasoningEffort). VS Code's `resolveCustomEndpointUrl`
  *   appends `/v1/chat/completions` (or `/v1/responses`) to `url` per apiType,
  *   so `https://api.fireworks.ai/inference` resolves correctly.
  * - Secret         -> `state.vscdb` `ItemTable` row, key `secret://<secretId>`,
@@ -105,17 +105,15 @@ export const FIRECONNECT_SECRET_PREFIX = "chat.lm.secret.fw-";
 /* -------------------------------------------------------------------------- */
 
 /**
- * Resolve the path to VS Code's chatLanguageModels.json for the current platform.
  * @param {{ home?: string, vscodePath?: string }} opts
- * @returns {string}
+ * @returns {string} VS Code's chatLanguageModels.json for the current platform
  */
 export function chatLanguageModelsPath({ home = "", vscodePath = "" } = {}) {
   if (vscodePath) {
     return path.resolve(vscodePath);
   }
-  // Use the same install detection as the keychain service so the JSON path
-  // and the keychain service always target the same variant (stable vs
-  // Insiders). Falls back to the stable "Code" folder when no install is found.
+  // Same install detection as the keychain service, so both target the same
+  // variant (stable vs Insiders).
   const folder = detectVscodeInstall()?.folder || "Code";
   return vscodeProfileModelsPath(home, folder);
 }
@@ -135,9 +133,8 @@ export function vscodeProfilePaths(vscodePath, home) {
 }
 
 /**
- * Resolve the path to VS Code's application-scoped `state.vscdb` — the same
- * `User` dir as `chatLanguageModels.json` plus `globalStorage/state.vscdb`.
- * This is where VS Code's `ISecretStorageService` persists encrypted secrets.
+ * VS Code's application-scoped `state.vscdb`, where its secret storage
+ * persists encrypted secrets.
  * @param {{ home?: string, vscodePath?: string }} opts
  * @returns {string}
  */
@@ -147,17 +144,14 @@ export function vscodeStateDbPath({ home = "", vscodePath = "" } = {}) {
 }
 
 /**
- * Resolve the path to VS Code's `Local State` file — the Chromium user-data
- * root that holds the OSCrypt `os_crypt.encrypted_key` (DPAPI-protected AES-256
- * key) on Windows. This is the parent of the `User/` directory that contains
- * `chatLanguageModels.json` and `globalStorage/state.vscdb`.
+ * VS Code's `Local State` file, which holds the OSCrypt
+ * `os_crypt.encrypted_key` (DPAPI-protected AES-256 key) on Windows.
  * @param {{ home?: string, vscodePath?: string }} opts
  * @returns {string}
  */
 export function vscodeLocalStatePath({ home = "", vscodePath = "" } = {}) {
   const jsonPath = chatLanguageModelsPath({ home, vscodePath });
-  // jsonPath = <userData>/User/chatLanguageModels.json
-  // Local State = <userData>/Local State  (parent of User/)
+  // <userData>/User/chatLanguageModels.json -> <userData>/Local State
   return path.join(path.dirname(path.dirname(jsonPath)), "Local State");
 }
 
@@ -171,9 +165,8 @@ function secretStorageKey(secretId) {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Parse raw chatLanguageModels.json text into the array shape callers expect:
- * non-arrays coerce to `[]`; a `SyntaxError` becomes a clear "not valid JSON"
- * message naming the file. Single source of truth for the parse/coercion rules.
+ * Parse raw chatLanguageModels.json text: non-arrays coerce to `[]`; a
+ * `SyntaxError` becomes a "not valid JSON" error naming the file.
  * @param {string} raw
  * @param {string} filePath  for error messages
  * @returns {object[]}
@@ -217,8 +210,7 @@ export async function readChatLanguageModels(filePath) {
  */
 export async function writeChatLanguageModels(filePath, arr) {
   await mkdir(path.dirname(filePath), { recursive: true });
-  // Model rows can carry saved provider keys in their request headers, so
-  // the file is owner-only like the other key-bearing harness configs.
+  // Owner-only: model rows can carry saved provider keys in request headers.
   await writeFileAtomic(filePath, `${JSON.stringify(arr, null, "\t")}\n`, { mode: 0o600 });
 }
 
@@ -246,7 +238,6 @@ export function fireconnectSecretId(apiKeyField) {
   if (typeof apiKeyField !== "string") {
     return null;
   }
-  // apiKey is `${input:<secretId>}`; extract the secret id.
   const match = apiKeyField.match(/^\$\{input:(.+)\}$/);
   if (!match) {
     return null;
@@ -269,9 +260,8 @@ export function isFireconnectProvider(provider) {
 }
 
 /**
- * Find the fireconnect-owned provider entry, if any.
  * @param {object[]} arr
- * @returns {object | undefined}
+ * @returns {object | undefined} the fireconnect-owned provider entry, if any
  */
 export function findFireconnectProvider(arr) {
   return (arr ?? []).find((p) => isFireconnectProvider(p));
@@ -440,6 +430,57 @@ export function backfillVscodeThinking(model) {
     : model;
 }
 
+/** Tier VS Code's Effort Level picker starts on for Fireworks models. */
+export const VSCODE_DEFAULT_REASONING_EFFORT = "high";
+
+/**
+ * The effort fields of a Fireworks row. Copilot's custom-endpoint provider
+ * reads `supportsReasoningEffort` into an "Effort Level" picker for the model
+ * and sends the chosen tier as `reasoning_effort` on Chat Completions (a tier
+ * outside the list is dropped). The tiers come from the shared reasoning
+ * table, the same ladder Codex and the Copilot CLI offer.
+ *
+ * `defaultReasoningEffort` is the tier the picker starts on. Without it VS
+ * Code starts most models on Medium and sends that, where before the picker
+ * no effort was sent and Fireworks applied the model's default (high for most
+ * models).
+ * @param {string} modelRef
+ * @returns {{ supportsReasoningEffort: string[], defaultReasoningEffort?: string }}
+ */
+function vscodeReasoningEffortFields(modelRef) {
+  const supportsReasoningEffort = reasoningEffortNamesFor(fullFireworksResourceId(modelRef));
+  return {
+    supportsReasoningEffort,
+    ...(supportsReasoningEffort.includes(VSCODE_DEFAULT_REASONING_EFFORT)
+      ? { defaultReasoningEffort: VSCODE_DEFAULT_REASONING_EFFORT }
+      : {}),
+  };
+}
+
+/**
+ * Give a Fireworks gateway row the model's effort tiers and starting tier
+ * (see vscodeReasoningEffortFields).
+ * @template {{ id?: unknown }} T
+ * @param {T} model
+ * @returns {T & { supportsReasoningEffort: string[], defaultReasoningEffort?: string }}
+ */
+export function withVscodeReasoningEffort(model) {
+  return { ...model, ...vscodeReasoningEffortFields(String(model?.id ?? "")) };
+}
+
+/**
+ * {@link withVscodeReasoningEffort} for a row Nexus didn't just build: only a
+ * Fireworks gateway row with no `supportsReasoningEffort` key changes.
+ * @template {object} T
+ * @param {T} model
+ * @returns {T}
+ */
+export function backfillVscodeReasoningEffort(model) {
+  return isVscodeFireworksRow(model) && !Object.hasOwn(model, "supportsReasoningEffort")
+    ? withVscodeReasoningEffort(model)
+    : model;
+}
+
 /**
  * Build a model object for a Fireworks model id.
  * @param {string} modelId normalized Fireworks model id
@@ -455,6 +496,7 @@ export function buildModelEntry(modelId) {
         : prettyModelName(modelId),
     url: fireworksInferenceUrl(VSCODE_FIREWORKS_MODEL_URL, activeAccountResidency("vscode")),
     ...resolveModelDisplayMetadata(modelId),
+    ...vscodeReasoningEffortFields(modelId),
   });
 }
 
@@ -478,14 +520,10 @@ export function buildAzureModelEntry(modelId, baseUrl) {
 }
 
 /**
- * Add (or update) the fireconnect-owned Fireworks provider with the given
- * models. Replaces an existing nexus provider's models; leaves other
- * providers alone.
- *
- * `apiType` selects VS Code's request/response format for the group: both
- * direct Fireworks and Microsoft Foundry (Azure) use `chat-completions`.
- * VS Code resolves the endpoint path from the model `url` + apiType (bare
- * base → `<url>/v1/chat/completions` etc.), so the base URL is unchanged.
+ * Add the fireconnect-owned Fireworks provider, or replace its models while
+ * keeping its `settings` (where VS Code stores each model's Effort Level pick);
+ * other providers are left alone. `apiType` selects VS Code's wire format, and
+ * VS Code derives the endpoint path from the model `url` + apiType.
  * @param {object[]} arr
  * @param {{ secretId: string, models: object[], apiType?: "chat-completions" | "responses" }} opts
  * @returns {object[]} new array
@@ -493,12 +531,14 @@ export function buildAzureModelEntry(modelId, baseUrl) {
 export function addFireworksProvider(arr, { secretId, models, apiType = "chat-completions" }) {
   const next = [...(arr ?? [])];
   const idx = next.findIndex(isFireconnectProvider);
+  const settings = next[idx]?.settings;
   const provider = {
     name: FIRECONNECT_PROVIDER_NAME,
     vendor: "customendpoint",
     apiType,
     apiKey: `\${input:${secretId}}`,
     models: dedupeModels(models),
+    ...(settings === undefined ? {} : { settings }),
   };
   if (idx >= 0) {
     next[idx] = provider;
@@ -509,7 +549,6 @@ export function addFireworksProvider(arr, { secretId, models, apiType = "chat-co
 }
 
 /**
- * Remove the fireconnect-owned provider entry. Other providers are untouched.
  * @param {object[]} arr
  * @returns {object[]} new array
  */
@@ -521,19 +560,13 @@ export function removeFireconnectProvider(arr) {
 /* Model resolution                                                            */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Default model id nexus registers for VS Code: the shared Fireworks
- * main model (`auto`).
- * @returns {string}
- */
+/** @returns {string} the shared Fireworks main model (`auto`) */
 export function defaultModelIdFor() {
   return fullFireworksResourceId(defaultMainModel());
 }
 
 /**
- * Resolve a user-supplied model id (`--model`), normalized, falling back to
- * the default.
- * @param {string | undefined} modelId
+ * @param {string | undefined} modelId `--model`; empty falls back to the default
  * @returns {string}
  */
 function resolveVscodeModelId(modelId) {
@@ -569,9 +602,7 @@ const VSCODE_PROCESS_SPEC = {
 const VSCODE_RUNNING_MESSAGE =
   `VS Code is running. ${quitInstruction("VS Code")} so the API key write to state.vscdb isn't discarded when VS Code exits, then rerun. Or pass --force to write anyway (not recommended).`;
 
-/**
- * @returns {boolean} true if the VS Code GUI process is currently running.
- */
+/** @returns {boolean} whether the VS Code GUI process is running */
 export function isVscodeRunning() {
   return isIdeRunning(VSCODE_PROCESS_SPEC);
 }
@@ -664,7 +695,7 @@ export async function relocateLegacyVscodeBackups({ home, dataDir }) {
 
 /**
  * Persist a pre-Fireconnect snapshot (raw file text + the secret ids nexus
- * is about to create, for clean keychain cleanup on `off`). Owner-only perms.
+ * is about to create, so `off` can delete them). Owner-only perms.
  * @param {string} dataDir
  * @param {string} filePath
  * @param {{ fileExisted: boolean, fileRaw: string, secretIds: string[] }} snapshot
@@ -743,8 +774,7 @@ export async function enableVscodeFireworks({
   const resolvedModel = shortFireworksModelRef(resolveVscodeModelId(modelId));
 
   const { existed: fileExisted, raw: fileRaw } = await readRawIfExists(vscodePath);
-  // Parse via the shared helper so the snapshot, the in-memory array, and
-  // readChatLanguageModels all use identical coercion/error rules.
+  // Same coercion/error rules as readChatLanguageModels.
   const arr = parseChatLanguageModelsRaw(fileRaw, vscodePath);
 
   const backup = await readVscodeBackup(dataDir, vscodePath);
@@ -787,8 +817,6 @@ export async function enableVscodeFireworks({
   const next = addFireworksProvider(arr, {
     secretId,
     models,
-    // Direct Fireworks gateway uses the chat-completions API in VS Code Chat
-    // (same as Azure; explicit for clarity even though it's the default).
     apiType: "chat-completions",
   });
   await writeChatLanguageModels(vscodePath, next);
@@ -903,8 +931,9 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
   // (display metadata drifts as the serverless catalog evolves) but keep
   // their request headers — the write-time header merge updates telemetry on
   // top of them. An unavailable catalog keeps rows verbatim, except that a
-  // Fireworks gateway row with no `thinking` key gains it (an offline re-`on`
-  // must fix old installs too; see backfillVscodeThinking).
+  // Fireworks gateway row with no `thinking` or `supportsReasoningEffort` key
+  // gains it (an offline re-`on` must fix old installs too; see
+  // backfillVscodeThinking and backfillVscodeReasoningEffort).
   const ids = planModelList({
     currentIds: [...byId.keys()],
     freshIds: catalogModelIds.map((id) => shortFireworksModelRef(id)).filter(Boolean),
@@ -916,7 +945,7 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
   return ids.map((id) => {
     const previous = byId.get(id);
     if (previous && !catalogAvailable) {
-      return backfillVscodeThinking(previous);
+      return backfillVscodeReasoningEffort(backfillVscodeThinking(previous));
     }
     const fresh = buildModelEntry(id);
     if (previous?.requestHeaders) {
@@ -926,6 +955,19 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
     // of reasoning replay included); only rows without one take the default.
     if (typeof previous?.thinking === "boolean") {
       fresh.thinking = previous.thinking;
+    }
+    // Likewise a user's own tier list, with the starting tier written next to
+    // it. A ladder Nexus wrote (maybe from an older table or a cold catalog)
+    // takes the current one.
+    if (
+      Array.isArray(previous?.supportsReasoningEffort)
+      && !isNexusReasoningLadder(previous.supportsReasoningEffort)
+    ) {
+      fresh.supportsReasoningEffort = previous.supportsReasoningEffort;
+      delete fresh.defaultReasoningEffort;
+      if (previous.defaultReasoningEffort !== undefined) {
+        fresh.defaultReasoningEffort = previous.defaultReasoningEffort;
+      }
     }
     return fresh;
   });
@@ -1141,10 +1183,9 @@ export async function readVscodeStoredKeyWithoutKeychain(vscodePath, stateDbPath
 }
 
 /**
- * Read and decrypt the `secret://<secretId>` row from `state.vscdb`, returning it
- * verbatim (no Fireworks-shape filter). Returns "" when the row is absent or
- * cannot be decrypted. Unlike `readVscodeStoredKey`, this does not filter by key
- * shape, so Azure credentials can be read as well.
+ * Read and decrypt the `secret://<secretId>` row from `state.vscdb`; "" when
+ * the row is absent or cannot be decrypted. Unlike `readVscodeStoredKey`, this
+ * does not filter by key shape, so Azure credentials can be read as well.
  * @param {{ vscodePath: string, stateDbPath?: string, secretId: string }} opts
  * @returns {Promise<string>}
  */
@@ -1188,7 +1229,5 @@ function dedupeModels(models) {
   return out;
 }
 
-// prettyModelName is shared across harnesses — see fireworks-models.mjs for the
-// canonical implementation. Re-exported here so existing vscode imports resolve
-// to the single source of truth.
+// Re-exported from lib/fireworks/models.mjs for existing vscode imports.
 export { prettyModelName };

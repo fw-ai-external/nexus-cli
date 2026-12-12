@@ -6,7 +6,7 @@
 import process from "node:process";
 import { ANSI } from "../ui/palette.mjs";
 
-export const ESC = "\x1b[";
+const ESC = "\x1b[";
 export const RESET = ANSI.reset;
 export const BOLD = ANSI.bold;
 /** Color guide: `✓` and the one key message. */
@@ -42,16 +42,8 @@ export const CLEAR_LINE = ANSI.clearLine;
  * @param {string} s
  * @returns {string}
  */
-export function stripAnsi(s) {
+function stripAnsi(s) {
   return s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
-}
-
-/**
- * @param {string} s
- * @returns {number}
- */
-export function visibleWidth(s) {
-  return stripAnsi(s).length;
 }
 
 /**

@@ -20,10 +20,11 @@ import {
 } from "../../lib/harnesses/claude/ultrafast-badge.mjs";
 import { NEXUS_OWNED_FILENAMES } from "../../lib/system/data-dir.mjs";
 import { FLAG_MAX_AGE_MS, boostsModel, formatRemaining } from "../../mods/ultrafast-fireworks/hooks/frames.mjs";
-import { FIREWORKS_GATEWAY_URL, fireworksKeyFromEnv, keyFromHelperOutput, nexusKeyHelperArgv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
+import { FIREWORKS_GATEWAY_URL, WINDOWS_BARE as MOD_WINDOWS_BARE, WINDOWS_NODE_ENV_CLEAR as MOD_WINDOWS_NODE_ENV_CLEAR, fireworksKeyFromEnv, keyFromHelperOutput, nexusKeyHelperArgv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
 import { keyExportArgv } from "../../lib/cli/path.mjs";
 import { claudeKeyHelperCommand } from "../../lib/harnesses/claude/key-helper.mjs";
-import { nodeFinderArgv } from "../../lib/system/node-finder.mjs";
+import { WINDOWS_NODE_ENV_CLEAR, nodeFinderArgv } from "../../lib/system/node-finder.mjs";
+import { WINDOWS_BARE_WORD } from "../../lib/system/shell-words.mjs";
 
 const REGISTER = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../mods/ultrafast-fireworks/hooks/register.tsx");
 
@@ -89,6 +90,20 @@ describe("the banner mod's copies of CLI rules", () => {
       ["/usr/local/bin/my-key-helper", null, "a user's own helper"],
       ["", null, "none"],
     ];
+    rows.push(
+      [`${windows} & calc`, null, "Windows form with a second command"],
+      [windows.replace("C:\\Users\\Me", "C:\\Users\\%USERNAME%"), null, "Windows form with a cmd.exe expansion"],
+      [`${WINDOWS_NODE_ENV_CLEAR}"C:\\node.exe" "C:\\nexus-key-export.mjs" --home 'C:\\a & calc &' key export --stored-only`, null, "single quotes are ordinary to cmd.exe"],
+      [`${WINDOWS_NODE_ENV_CLEAR}"C:\\node.exe" "C:\\nexus-key-export.mjs" --home C:\\a\\&calc key export --stored-only`, null, "backslash is not an escape to cmd.exe"],
+      [`${WINDOWS_NODE_ENV_CLEAR}"C:\\node.exe" "C:\\nexus-key-export.mjs" --home "C:\\a"^"&calc&^" key export --stored-only`, null, "cmd.exe's ^ escape"],
+      [`${WINDOWS_NODE_ENV_CLEAR}calc=x/node.exe "C:\\nexus-key-export.mjs" key export --stored-only`, null, "a command name cmd.exe splits at ="],
+      [`${WINDOWS_NODE_ENV_CLEAR}"C:\\node.exe""C:\\nexus-key-export.mjs" key export --stored-only`, null, "a quoted part joined to the next"],
+      [`${WINDOWS_NODE_ENV_CLEAR}"/opt/node.exe" "C:\\nexus-key-export.mjs" key export --stored-only`, null, "not a drive path"],
+      [windows.slice(WINDOWS_NODE_ENV_CLEAR.length), ["C:\\Program Files\\nodejs\\node.exe", "C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Me", "key", "export", "--stored-only"], "an older Windows helper without the prefix"],
+    );
+    assert.equal(MOD_WINDOWS_NODE_ENV_CLEAR, WINDOWS_NODE_ENV_CLEAR, "the mod's Windows prefix is the CLI's");
+    assert.equal(MOD_WINDOWS_BARE.source, WINDOWS_BARE_WORD.source, "and its Windows bare-word rule");
+    assert.ok(windows.startsWith(WINDOWS_NODE_ENV_CLEAR));
     for (const [apiKeyHelper, argv, why] of rows) {
       assert.deepEqual(nexusKeyHelperArgv({ apiKeyHelper }), argv, why);
       if (argv) assert.equal(isNexusApiKeyHelper(apiKeyHelper), true, `${why}: the CLI counts it as Nexus's too`);

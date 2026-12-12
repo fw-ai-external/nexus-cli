@@ -433,12 +433,9 @@ export async function runDemoCommand(ctx) {
   }
 
   // The static server has to outlive `open <url>` long enough for the browser to
-  // fetch compare.html — but the old fixed 60s timer pinned the event loop open,
-  // so the CLI appeared to hang for a full minute after printing every result.
-  // Hold under the user's control instead: wait for a keypress, then close and
-  // return so the process exits at once. The timeout is the unattended-run
-  // backstop — it resolves the wait (not just the server) so the process always
-  // exits, at worst 5 minutes later.
+  // fetch compare.html, so wait for a keypress, then close and return so the
+  // process exits at once. The timeout is the unattended-run backstop: it
+  // resolves the wait (not just the server), so the process always exits.
   if (server) {
     await pressAnyKeyToExit({
       stdin: process.stdin,

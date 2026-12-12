@@ -9,7 +9,7 @@ import {
 import { lookupModelSpec, resolveFireworksCatalog } from "../../fireworks/model-specs.mjs";
 import { loadServerlessCatalog } from "../../fireworks/models.mjs";
 
-export const CLAUDE_CODE_1M_CONTEXT_THRESHOLD = 1_000_000;
+const CLAUDE_CODE_1M_CONTEXT_THRESHOLD = 1_000_000;
 
 const CLAUDE_CODE_1M_SUFFIX = "[1m]";
 

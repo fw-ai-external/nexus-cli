@@ -82,7 +82,7 @@ const STATUSLINE_MARKER = "bin/claude-statusline.mjs";
  *
  * `process.execPath` rather than a bare `node`: Claude Code spawns the status
  * line through a shell whose PATH may not include the Node that runs the CLI
- * (same reason apiKeyHelper embeds it — see fireconnectExportCommand).
+ * (same reason apiKeyHelper embeds it — see keyExportArgv).
  */
 export function claudeStatusLineCommand() {
   return `${shellQuote(stableNodeExec(process.execPath))} ${shellQuote(statusLineScript())}`;

@@ -24,6 +24,7 @@ const HARNESS_TITLES = Object.freeze({
   [HARNESS.COPILOT_CLI]: "GitHub Copilot CLI",
   [HARNESS.DEEPSEEK]: "DeepSeek Harness",
   [HARNESS.HERMES]: "Hermes Agent",
+  [HARNESS.FACTORY]: "Factory Droid",
 });
 
 function normalizedVersion(value) {

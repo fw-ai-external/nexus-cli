@@ -7,8 +7,8 @@
 
 import { fireworksKeyFromCustomHeaders } from "../../firerouter/custom-headers.mjs";
 import { fireworksKeyOrEmpty, isFireworksShapedKey } from "../../keys/key-type.mjs";
-import { parseNodeFinderArgv } from "../../system/node-finder.mjs";
-import { shellWords } from "../../system/shell-words.mjs";
+import { parseNodeFinderArgv, withoutWindowsNodeEnvClear } from "../../system/node-finder.mjs";
+import { shellWords, windowsHelperWords } from "../../system/shell-words.mjs";
 
 /**
  * Extract the active Fireworks key from Claude Code's settings environment:
@@ -79,13 +79,21 @@ export function isLeanExporterTail(args) {
  * other program, or wrapping it, doesn't count.
  * @param {string} helper
  */
+const WINDOWS_ABSOLUTE = /^[A-Za-z]:\\/u;
+
 function runsLeanExporter(helper) {
-  const words = shellWords(helper.trim());
+  const text = helper.trim();
+  // On Windows: WINDOWS_NODE_ENV_CLEAR, then Node directly.
+  const windows = withoutWindowsNodeEnvClear(text);
+  const words = windows === null ? shellWords(text) : windowsHelperWords(windows);
   if (!words?.length) return false;
-  const finder = parseNodeFinderArgv(words[0], words.slice(1));
+  const finder = windows === null ? parseNodeFinderArgv(words[0], words.slice(1)) : null;
   const node = finder ? finder.node : words[0];
   const [script = "", ...tail] = finder ? finder.args : words.slice(1);
   const isNode = finder !== null || /^node(?:\.exe)?$/iu.test(node.split(/[\\/]/u).pop() ?? "");
+  // The Windows form runs from the project folder: Node and the script it
+  // names must be absolute (a drive path), as `on` writes them.
+  if (windows !== null && !(WINDOWS_ABSOLUTE.test(node) && WINDOWS_ABSOLUTE.test(script))) return false;
   return isNode && /(?:^|[\\/])nexus-key-export\.mjs$/u.test(script) && isLeanExporterTail(tail);
 }
 

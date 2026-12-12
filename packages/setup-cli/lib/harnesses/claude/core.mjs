@@ -1,9 +1,9 @@
 import { ensurePrivateParent } from "../../io/private-files.mjs";
-import { mkdir, readFile, unlink } from "node:fs/promises";
+import { unlink } from "node:fs/promises";
 import path from "node:path";
 
-import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { readRawSnapshotIfExists, writeRawSnapshot } from "../../io/raw-snapshot.mjs";
 
 import {
   applyClaudeCodeContextPolicy,
@@ -34,7 +34,6 @@ import {
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import {
-  fireworksKeyOrEmpty,
   isFirePassKey,
   isFireworksShapedKey,
   MISSING_FIREWORKS_API_KEY_MESSAGE,
@@ -318,33 +317,15 @@ export function providerStatusFromEnv(env) {
 }
 
 /**
- * Raw-text snapshot of a settings file (not parsed JSON) so `off` can restore it
- * byte-for-byte, preserving the user's formatting and key order — the same
- * approach the other harnesses use.
- * @param {string} filePath
- * @returns {Promise<{ existed: boolean, raw: string }>}
- */
-export async function readRawIfExists(filePath) {
-  try {
-    return { existed: true, raw: await readFile(filePath, "utf8") };
-  } catch (error) {
-    if (error.code === "ENOENT") {
-      return { existed: false, raw: "" };
-    }
-    throw error;
-  }
-}
-
-/**
  * Snapshot the settings file at `settingsPath` into `backupPath` as raw text,
  * recording the absolute path it was taken for. Owner-private (0600 file in a
  * 0700 dir) since the settings can hold credentials.
  * @param {{ settingsPath: string, backupPath: string }} opts
- * @returns {Promise<{ configPath: string, snapshot: { existed: boolean, raw: string } }>} the backup written
+ * @returns {Promise<{ configPath: string, snapshot: import("../../io/raw-snapshot.mjs").RawSnapshot }>} the backup written
  */
 export async function writeSettingsSnapshotBackup({ settingsPath, backupPath }) {
   ensurePrivateParent(backupPath);
-  const snapshot = await readRawIfExists(settingsPath);
+  const snapshot = await readRawSnapshotIfExists(settingsPath);
   const backup = { configPath: path.resolve(settingsPath), snapshot };
   await writeJson(backupPath, backup, { mode: 0o600 });
   return backup;
@@ -372,8 +353,7 @@ export async function restoreSettingsSnapshotBackup({ settingsPath, backupPath, 
   }
   assertSnapshotBackupMatchesPath({ settingsPath, backupPath, backup });
   if (backup.snapshot.existed) {
-    await mkdir(path.dirname(settingsPath), { recursive: true });
-    await writeFileAtomic(settingsPath, backup.snapshot.raw);
+    await writeRawSnapshot(settingsPath, backup.snapshot);
   } else {
     await unlink(settingsPath).catch((error) => {
       if (error.code !== "ENOENT") throw error;

@@ -82,13 +82,10 @@ export function resolveHarnessCommand(name, home = os.homedir(), options = {}) {
       ? { ...env, PATHEXT: String(env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter((ext) => !/^\.(cmd|bat)$/i.test(ext)).join(";") || ".EXE" }
       : env;
     const search = { ...options, env: executableEnv, platform };
-    // Callers run what this returns. On Windows a relative PATH entry (`.`)
-    // would run whatever file of that name sits in the current directory, so
-    // entries are read as safeCommand reads them and only drive-letter and UNC
-    // ones count.
+    // Callers run what this returns; never select an executable relative to the checkout.
     const dirs = platform === "win32"
       ? windowsPathEntries(env).filter(isAbsoluteWindowsPath)
-      : splitPath(env.PATH ?? env.Path, platform);
+      : splitPath(env.PATH ?? env.Path, platform).filter(path.isAbsolute);
     const bin = findCommandIn(dirs, name, search)
       || findCommandIn(commandFallbackDirs(home, search), name, search);
     return bin ? path.resolve(bin) : "";
@@ -126,7 +123,7 @@ export function harnessCommandEnv(bin, env = process.env, platform = process.pla
   if (!path.isAbsolute(bin)) return env;
   const key = platform === "win32" ? Object.keys(env).find((name) => name.toLowerCase() === "path") || "PATH" : "PATH";
   const delimiter = platform === "win32" ? ";" : ":";
-  const dirs = String(env[key] || "").split(delimiter).filter(Boolean);
+  const dirs = String(env[key] || "").split(delimiter).filter(platform === "win32" ? isAbsoluteWindowsPath : path.isAbsolute);
   for (const dir of [path.dirname(bin), path.dirname(stableNodeExec(process.execPath))]) {
     if (!dirs.includes(dir)) dirs.push(dir);
   }
@@ -351,13 +348,15 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
       path.join(copilotHome, "session-state"),
       path.join(copilotHome, "history-session-state"),
     ]),
-    // dsh creates a profile under $DSH_HOME/profiles on first run. Nexus only
-    // patches profiles that already exist, and $DSH_HOME itself doesn't count:
-    // `on` creates it for settings.yaml.
-    [HARNESS.DEEPSEEK]: spec("the `dsh` command or DeepSeek Harness's profiles", ["dsh"], [path.join(dshHome, "profiles")]),
+    [HARNESS.DEEPSEEK]: spec("the `dsh` command or DeepSeek Harness's profiles", ["dsh"], [], [
+      { dir: path.join(dshHome, "profiles"), pattern: /.+/ },
+    ]),
     // Hermes writes a session per chat under $HERMES_HOME/sessions. Not
     // config.yaml or .env: those are the files `on` writes.
     [HARNESS.HERMES]: spec("the `hermes` command or Hermes Agent's sessions", ["hermes"], [path.join(hermesHome, "sessions")]),
+    // The Droid CLI and the Factory desktop app both keep sessions under
+    // ~/.factory/sessions. Not settings.json: that's the file `on` writes.
+    [HARNESS.FACTORY]: spec("the `droid` command or Factory's sessions", ["droid"], [path.join(home, ".factory", "sessions")]),
   };
 }
 
@@ -442,6 +441,8 @@ export function readLoginShellPath({ env = process.env, platform = process.platf
     return Promise.resolve("");
   }
   const shellPath = shell || env.SHELL || "/bin/sh";
+  if (!path.isAbsolute(shellPath)) return Promise.resolve("");
+  const loginEnv = { ...env, PATH: splitPath(env.PATH ?? env.Path, platform).filter(path.isAbsolute).join(":") || "/usr/bin:/bin" };
   return new Promise((resolve) => {
     let settled = false;
     let output = "";
@@ -461,10 +462,18 @@ export function readLoginShellPath({ env = process.env, platform = process.platf
       finish("");
     }, timeoutMs);
     try {
-      // `printenv` prints the exported, colon-joined PATH in any shell (fish
-      // included); the markers skip whatever the profile itself prints.
-      child = spawn(shellPath, ["-l", "-c", `echo ${LOGIN_PATH_START}; printenv PATH; echo ${LOGIN_PATH_END}`], {
-        env,
+      // The markers skip whatever the profile itself prints.
+      const shellName = path.basename(shellPath);
+      const printPath = shellName === "fish"
+        ? 'string join : -- $PATH'
+        : /^(?:t?csh)$/.test(shellName) ? 'echo "$PATH"' : 'printf "%s\\n" "$PATH"';
+      const script = shellName === "nu"
+        ? `print ${LOGIN_PATH_START}; print (if ($env.PATH | describe) == "string" { $env.PATH } else { $env.PATH | str join (char esep) }); print ${LOGIN_PATH_END}`
+        : shellName === "pwsh"
+          ? `[Console]::WriteLine('${LOGIN_PATH_START}'); [Console]::WriteLine([string]$env:PATH); [Console]::WriteLine('${LOGIN_PATH_END}')`
+          : `echo ${LOGIN_PATH_START}; ${printPath}; echo ${LOGIN_PATH_END}`;
+      child = spawn(shellPath, ["-l", "-c", script], {
+        env: loginEnv,
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {

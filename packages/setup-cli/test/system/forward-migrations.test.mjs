@@ -35,7 +35,15 @@ import { piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
 import { chatLanguageModelsPath } from "../../lib/harnesses/vscode/core.mjs";
 import { copilotCliPathsFor } from "../../lib/harness/context.mjs";
 import { ensureAutoCatalogEntry } from "../../lib/harness/auto-catalog.mjs";
-import { migrateRetiredRoutingPreferenceNotes, runHarnessForwardMigrations } from "../../lib/system/forward-migrations.mjs";
+import {
+  HARNESS_FORWARD_MIGRATIONS,
+  migrateRetiredRoutingPreferenceNotes,
+  runHarnessForwardMigrations,
+} from "../../lib/system/forward-migrations.mjs";
+import {
+  migrateVscodeReasoningEffortOnUpgrade,
+  migrateVscodeThinkingOnUpgrade,
+} from "../../lib/harnesses/vscode/upgrade-migrations.mjs";
 import { warmTestCatalogSnapshot, withTempHome, withTempHomeEnv } from "../helpers.mjs";
 import { setServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
@@ -43,16 +51,29 @@ import {
   setModelsDevFireworksRegistry,
 } from "../../lib/fireworks/models-dev-registry.mjs";
 
+describe("HARNESS_FORWARD_MIGRATIONS", () => {
+  it("runs the VS Code effort-tier backfill after the thinking backfill", () => {
+    const runs = HARNESS_FORWARD_MIGRATIONS.map((migration) => migration.run);
+    const thinking = runs.indexOf(migrateVscodeThinkingOnUpgrade);
+    const effort = runs.indexOf(migrateVscodeReasoningEffortOnUpgrade);
+    assert.ok(thinking >= 0, "thinking backfill registered");
+    assert.ok(effort > thinking, "effort backfill registered after thinking");
+  });
+});
+
 describe("runHarnessForwardMigrations", () => {
+  const ambientDeepseekHome = process.env.DSH_HOME;
   let prevCodexRateHookEnv;
 
   before(() => {
+    delete process.env.DSH_HOME;
     prevCodexRateHookEnv = process.env[CODEX_RATE_HOOK_ENV];
     delete process.env[CODEX_RATE_HOOK_ENV];
     warmTestCatalogSnapshot();
   });
 
   after(() => {
+    if (ambientDeepseekHome !== undefined) process.env.DSH_HOME = ambientDeepseekHome;
     setServerlessCatalogSnapshot(null);
     if (prevCodexRateHookEnv === undefined) {
       delete process.env[CODEX_RATE_HOOK_ENV];
@@ -548,8 +569,9 @@ describe("runHarnessForwardMigrations", () => {
         const dataDir = opencodeDataDir(home);
         const original = '{  "model": "example/original" }\r\n';
         const backupPath = opencodeBackupPath(dataDir, configPath);
-        await mkdir(dataDir, { recursive: true });
-        await writeFile(backupPath, JSON.stringify({ configPath, snapshot: { existed: true, raw: original } }));
+        await mkdir(path.join(home, ".nexus"), { recursive: true, mode: 0o700 });
+        await mkdir(dataDir, { recursive: true, mode: 0o700 });
+        await writeFile(backupPath, JSON.stringify({ configPath, snapshot: { existed: true, raw: original } }), { mode: 0o600 });
         const backup = await readFile(backupPath, "utf8");
         assert.equal(await installOpencodePlugin(configPath), true);
         const plugin = path.join(opencodePluginDir(configPath), "ultrafast.mjs");
@@ -637,8 +659,9 @@ describe("runHarnessForwardMigrations", () => {
         customPaths: [{ configPath: broken }, { configPath: custom }],
       } } });
       await writeFile(broken, "{");
-      await mkdir(dataDir, { recursive: true });
-      await writeJson(opencodeBackupPath(dataDir, custom), { configPath: custom, snapshot: { existed: true, raw: original } });
+      await mkdir(path.join(home, ".nexus"), { recursive: true, mode: 0o700 });
+      await mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await writeJson(opencodeBackupPath(dataDir, custom), { configPath: custom, snapshot: { existed: true, raw: original } }, { mode: 0o600 });
       await writeFile(custom, JSON.stringify({
         model: "fireworks-ai/auto",
         provider: { "fireworks-ai": { options: { headers: { "HTTP-Referer": "nexus/v1.0.0" } } } },

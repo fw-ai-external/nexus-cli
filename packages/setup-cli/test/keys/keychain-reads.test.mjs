@@ -29,6 +29,7 @@ function env(home, backend = "native-macos") {
   const vars = {
     ...process.env,
     HOME: home,
+    DSH_HOME: path.join(home, ".dsh"),
     FAKE_KEYCHAIN: "working",
     FAKE_KEYCHAIN_BACKEND: backend,
     FAKE_KEYCHAIN_LOG: path.join(home, "keychain-calls.log"),
@@ -98,10 +99,10 @@ describe("keychain reads during a desktop refresh", () => {
     });
   }
 
-  it("`deepseek status` still reports the stored key", () => {
+  it("`deepseek status` reports the profile key without querying the global keychain", () => {
     const result = nexus(home, ["deepseek", "status", "--json"]);
     assert.equal(JSON.parse(result.stdout).hasAuthToken, true);
-    assert.deepEqual(result.calls, ["itemExists"]);
+    assert.deepEqual(result.calls, []);
   });
 
   it("`model list` reads the key only to fetch a stale catalog", async () => {

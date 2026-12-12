@@ -4,9 +4,6 @@ import { patchCodexUltrafastRaw, stripCodexUltrafastRaw } from "./ultrafast-patc
 import { parseToml, tomlString } from "./toml.mjs";
 import { codexKeyExportLine, codexNexusKeyExport } from "./key-export.mjs";
 
-// Re-exported for callers that already import it from here.
-export { tomlString };
-
 /**
  * Surgical edits to Codex config.toml — only touches Nexus-owned keys/tables
  * so array-of-tables and other non-flat TOML is preserved.

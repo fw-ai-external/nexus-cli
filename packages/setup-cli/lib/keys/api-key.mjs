@@ -203,10 +203,13 @@ const HARNESS_KEY_SOURCE = {
     readsFrom: "literal key in auth.json",
   },
   deepseek: {
-    readsFrom: "FIREWORKS_API_KEY in ~/.dsh/.credentials.yaml",
+    readsFrom: "the Nexus DeepSeek profile's credential store",
   },
   hermes: {
     readsFrom: "FIREWORKS_API_KEY in ~/.hermes/.env",
+  },
+  factory: {
+    readsFrom: "literal apiKey on the Nexus rows in ~/.factory/settings.json",
   },
   vscode: {
     readsFrom: "VS Code safeStorage (state.vscdb)",
@@ -349,7 +352,9 @@ export async function persistApiKeyToKeychain(home, apiKey, options = {}) {
   // independently of the keychain (that staleness is the 401 this exists to
   // fix), and the sync is a cheap no-op when everything already matches.
   const onNote = options.onNote ?? ((line) => console.log(line));
-  const { notes, unconfirmed } = await syncBakedKeys(home, trimmed);
+  const { notes, unconfirmed } = await syncBakedKeys(home, trimmed, {
+    previousKey: previousUnreadable ? "" : existing ?? "",
+  });
   for (const note of notes) {
     onNote(note);
   }

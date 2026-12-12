@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { autoTagline, firerouterTagline } from "../../firerouter/core.mjs";
 import {
   MODEL_API_OVERRIDES as MODEL_OVERRIDES,
@@ -18,7 +19,6 @@ import {
   isAutoModelId,
   isFirerouterModelPattern,
   isFirerouterModel,
-  OPENAI_MODEL_FAMILIES,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import { rowSupportsImageInput } from "../../fireworks/vision.mjs";
@@ -359,25 +359,11 @@ export function buildCodexFirerouterCatalogEntry(modelId = FIREROUTER_ROUTER_ID)
   };
 }
 
-/**
- * GPT families listed for Codex's sign-in when stock Codex's own list can't be
- * read (no Codex on PATH, or the probe failed), newest model of each.
- * The Fireworks gateway hands `gpt-*` IDs to FireRouter, which bills them to
- * that sign-in. models.dev can't say which models a ChatGPT plan pays for, so
- * the families are fixed here and models.dev picks the model.
- */
-const CODEX_OPENAI_FAMILIES = OPENAI_MODEL_FAMILIES;
-// Each family's newest model when this release shipped. Used until the
-// models.dev cache is warm (first run offline, or a cache from an older release).
-const CODEX_OPENAI_FALLBACK_IDS = Object.freeze({
-  astra: "gpt-6-astra",
-  sol: "gpt-6.1-sol",
-  luna: "gpt-6-luna",
-});
-// A versioned family model (`gpt-6.1-sol`); aliases such as `gpt-5.6` share
-// the family on models.dev but aren't listed.
-const CODEX_OPENAI_ID_RE = /^gpt-(\d+(?:\.\d+)*)-([a-z]+)$/;
+// Shipped defaults for when the bundled Codex picker cannot be read. Pricing
+// data can supply metadata for these models, but cannot establish access.
+const CODEX_OPENAI_FALLBACK_IDS = Object.freeze(["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"]);
 const CODEX_OPENAI_FALLBACK_CONTEXT_WINDOW = 1_050_000;
+const CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT = "medium";
 // Effort tiers for a GPT row built without stock Codex's own row, in Codex's
 // wording. Every GPT model stock Codex lists accepts these; `max` and above
 // vary by model, so they come only from stock Codex's rows.
@@ -388,25 +374,12 @@ export const CODEX_OPENAI_FALLBACK_LEVELS = Object.freeze([
   { effort: "xhigh", description: "Extra high reasoning depth for complex problems" },
 ]);
 
-/** Compare dotted versions numerically: "6.1" > "6" > "5.6". */
-function compareVersions(a, b) {
-  const left = a.split(".").map(Number);
-  const right = b.split(".").map(Number);
-  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-    const diff = (left[i] ?? 0) - (right[i] ?? 0);
-    if (diff !== 0) {
-      return diff;
-    }
-  }
-  return 0;
-}
-
 /**
  * GPT models from stock Codex's own catalog, in its picker order (priority).
  * The gateway hands only `gpt-*` IDs to FireRouter, so other rows are left out.
  * @param {Array<{ id: string }> | null} stock
  */
-function stockGptIds(stock) {
+export function bundledCodexGptIds(stock) {
   return (stock ?? [])
     .filter((row) => row.slug.startsWith("gpt-"))
     .toSorted((a, b) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
@@ -414,47 +387,50 @@ function stockGptIds(stock) {
 }
 
 /**
- * The OpenAI model IDs Codex's picker lists: the GPT models stock Codex lists
- * for the user's sign-in, else the highest-versioned models.dev model in each
- * family, else that family's fallback.
- * @param {Record<string, { family?: string }>} [modelsDev] models.dev's OpenAI rows, keyed by model ID
- * @param {Array<{ id: string }> | null} [stock] stock Codex's model list
+ * Bundled GPT model IDs, or the shipped fallback IDs if none are bundled.
+ * Neither source establishes access to account-specific models.
+ * @param {Array<{ slug: string }> | null} [stock] stock Codex's bundled rows
  * @returns {string[]}
  */
-export function codexOpenaiModelIds(modelsDev = cachedListRateTable("openai"), stock = cachedCodexStockModels()) {
-  const fromCodex = stockGptIds(stock);
-  if (fromCodex.length) {
-    return fromCodex;
-  }
-  const newest = new Map();
-  for (const [id, row] of Object.entries(modelsDev ?? {})) {
-    const match = CODEX_OPENAI_ID_RE.exec(id);
-    if (!match || row?.family !== `gpt-${match[2]}`) {
-      continue;
-    }
-    const [, version, family] = match;
-    const current = newest.get(family);
-    if (!current || compareVersions(version, current.version) > 0) {
-      newest.set(family, { id, version });
-    }
-  }
-  return CODEX_OPENAI_FAMILIES.map(
-    (family) => newest.get(family)?.id ?? CODEX_OPENAI_FALLBACK_IDS[family],
-  );
+export function codexOpenaiModelIds(stock = cachedCodexStockModels()) {
+  const fromCodex = bundledCodexGptIds(stock);
+  return fromCodex.length ? fromCodex : [...CODEX_OPENAI_FALLBACK_IDS];
 }
 
 /**
  * Whether `slug` is one of the OpenAI models Codex's sign-in pays for: a
  * listed one, or a shipped fallback so a model picked from an older list stays on.
  * @param {string} slug
- * @param {Record<string, { family?: string }>} [modelsDev]
  */
-export function isCodexOpenaiModelSlug(slug, modelsDev = cachedListRateTable("openai")) {
+export function isCodexOpenaiModelSlug(slug) {
   if (typeof slug !== "string" || !slug) {
     return false;
   }
-  return Object.values(CODEX_OPENAI_FALLBACK_IDS).includes(slug)
-    || codexOpenaiModelIds(modelsDev).includes(slug);
+  return CODEX_OPENAI_FALLBACK_IDS.includes(slug)
+    || bundledCodexGptIds(cachedCodexStockModels()).includes(slug);
+}
+
+export function isCodexSignInGptCandidate(slug) {
+  return typeof slug === "string" && slug.startsWith("gpt-") && !slug.startsWith("gpt-oss-");
+}
+
+function codexSignInDescription(label) {
+  return `Every turn on ${label}, paid by your Codex sign-in.`;
+}
+
+function isCodexSignInRow(row) {
+  return isCodexSignInGptCandidate(row?.slug)
+    && (Boolean(row.base_instructions)
+      || (Number.isFinite(row.priority) && row.priority !== CODEX_FIREWORKS_PRIORITY)
+      || row.description === codexSignInDescription(row.display_name));
+}
+
+export function isCodexFireworksPickerRow(row) {
+  return row?.priority === CODEX_FIREWORKS_PRIORITY && !isCodexSignInRow(row);
+}
+
+export function isUnverifiedCodexSignInRow(row) {
+  return isCodexSignInRow(row) && !isCodexOpenaiModelSlug(row.slug);
 }
 
 /** `gpt-6.1-sol` -> `GPT-6.1 Sol`, for when models.dev has no name yet. */
@@ -465,9 +441,9 @@ function fallbackOpenaiLabel(id) {
 
 /**
  * Stock Codex's own row for `id`, unchanged except for what the Fireworks route
- * needs: the transport fields and a reviewer Fireworks serves. A GPT model
- * behaves as it does in stock Codex. Without a stock row, one built from
- * models.dev.
+ * needs: the transport fields, a reviewer Fireworks serves, and a copy of the
+ * bundled default effort so it can be distinguished from a user override.
+ * Without a stock row, one built from models.dev.
  * @param {string} id
  * @param {Record<string, { label?: string, contextWindow?: number, imageInput?: boolean }>} [modelsDev]
  *   models.dev's OpenAI rows, keyed by model ID
@@ -483,6 +459,8 @@ export function buildCodexOpenaiCatalogEntry(
     return {
       ...native,
       ...CODEX_TRANSPORT_FIELDS,
+      ...(typeof native.default_reasoning_level === "string"
+        ? { nexus_bundled_default_reasoning_level: native.default_reasoning_level } : {}),
       // Codex's auto-review model isn't served on Fireworks; review with this one.
       auto_review_model_override: id,
     };
@@ -493,7 +471,7 @@ export function buildCodexOpenaiCatalogEntry(
     ...buildCodexCatalogEntry({
       name: id,
       displayName: label,
-      description: `Every turn on ${label}, paid by your Codex sign-in.`,
+      description: codexSignInDescription(label),
       contextLength: row.contextWindow ?? CODEX_OPENAI_FALLBACK_CONTEXT_WINDOW,
       supportsImageInput: row.imageInput ?? true,
       supportsTools: true,
@@ -501,7 +479,8 @@ export function buildCodexOpenaiCatalogEntry(
     slug: id,
     auto_review_model_override: id,
     supported_reasoning_levels: CODEX_OPENAI_FALLBACK_LEVELS.map((level) => ({ ...level })),
-    default_reasoning_level: "medium",
+    default_reasoning_level: CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT,
+    nexus_bundled_default_reasoning_level: CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT,
   };
 }
 
@@ -523,29 +502,64 @@ export function isCodexStaleFirerouterRow(row) {
     && row.slug !== CODEX_FIREROUTER_ROUTE;
 }
 
+function refreshedCodexSignInRows(ids, savedModels, modelsDev, stock) {
+  const savedBySlug = new Map(savedModels.map((row) => [row?.slug, row]));
+  return ids.map((id) => {
+    const row = buildCodexOpenaiCatalogEntry(id, modelsDev, stock);
+    const saved = savedBySlug.get(id);
+    const savedDefault = saved?.default_reasoning_level;
+    const previousDefault = saved?.nexus_bundled_default_reasoning_level
+      ?? (saved && !saved.base_instructions && saved.description === codexSignInDescription(saved.display_name)
+        ? CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT : undefined);
+    const levels = row.supported_reasoning_levels;
+    const savedOverride = savedDefault === saved?.nexus_user_default_reasoning_level;
+    if (typeof savedDefault === "string"
+      && (savedOverride || (previousDefault !== undefined && savedDefault !== previousDefault))
+      && Array.isArray(levels) && levels.some((level) => level?.effort === savedDefault)) {
+      if (savedDefault === row.nexus_bundled_default_reasoning_level) {
+        row.nexus_user_default_reasoning_level = savedDefault;
+      }
+      row.default_reasoning_level = savedDefault;
+    }
+    return row;
+  });
+}
+
 /**
  * `models` with the OpenAI models Codex's sign-in can use, rebuilt as one
- * block at the top (their metadata is static, so a re-`on` refreshes it); the
+ * block at the top with current metadata and any still-supported effort override; the
  * remaining rows keep their order. No FireRouter row: Nexus no longer puts
  * Codex on FireRouter by default, and a FireRouter row only appears when the
  * user explicitly selects one (`addCodexSelectedModel`).
  * @param {Array<{ slug?: string }>} models
+ * @param {Array<{ slug?: string, default_reasoning_level?: string }>} [savedModels]
  */
-export function withCodexSignInRows(models = []) {
-  const block = codexOpenaiModelIds().map((id) => buildCodexOpenaiCatalogEntry(id));
+export function withCodexSignInRows(models = [], savedModels = models) {
+  const stock = cachedCodexStockModels();
+  const modelsDev = cachedListRateTable("openai");
+  const block = refreshedCodexSignInRows(codexOpenaiModelIds(stock), savedModels, modelsDev, stock);
   const blockSlugs = new Set(block.map((row) => row.slug));
   return [...block, ...models.filter((row) => !blockSlugs.has(row?.slug))];
 }
 
 /**
- * The sign-in block's model IDs that `models` lacks: the newest OpenAI model
- * of each family. Empty when the picker is current.
+ * The bundled or shipped sign-in model IDs that `models` lacks.
  * @param {Array<{ slug?: string }>} models
  * @returns {string[]}
  */
 export function missingCodexSignInRows(models = []) {
   const slugs = new Set(models.map((row) => row?.slug));
   return codexOpenaiModelIds().filter((id) => !slugs.has(id));
+}
+
+export function hasStaleCodexBundledMetadata(models) {
+  const savedBySlug = new Map(models.map((row) => [row?.slug, row]));
+  const stock = cachedCodexStockModels();
+  const block = refreshedCodexSignInRows(bundledCodexGptIds(stock), models, {}, stock);
+  return withCodexConstantFields(block, stock).some((row) => {
+    const saved = savedBySlug.get(row.slug);
+    return saved && !isDeepStrictEqual(row, saved);
+  });
 }
 
 

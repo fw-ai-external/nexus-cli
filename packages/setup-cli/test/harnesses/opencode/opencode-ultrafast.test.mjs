@@ -52,6 +52,8 @@ import { migrateOpencodePluginOnUpgrade } from "../../../lib/harnesses/opencode/
 import { runHarnessForwardMigrations } from "../../../lib/system/forward-migrations.mjs";
 import { itIfSymlinks, withTempHomeEnv } from "../../helpers.mjs";
 
+delete process.env.DSH_HOME;
+
 const KEY = "fw_example_test_key";
 const ON = { apiKey: KEY, modelId: "auto", catalogModelIds: ["auto"] };
 const MOD_HOOKS = new URL("../../../mods/ultrafast-fireworks/hooks/", import.meta.url);

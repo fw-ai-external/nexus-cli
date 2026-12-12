@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -170,11 +170,14 @@ describe("Claude FireRouter via --model", () => {
     }, null, 2)}\n`;
     await writeFile(settingsPath, original);
 
+    if (process.platform !== "win32") await chmod(settingsPath, 0o640);
     const on = await (await runFireconnect(["login", "--api-key", FIREWORKS_KEY], cliEnv(home)), await runFireconnect(["claude", "on"], cliEnv(home)));
     assert.equal(on.code, 0, on.stderr);
+    await unlink(settingsPath);
     const off = await runFireconnect(["claude", "off"], cliEnv(home));
     assert.equal(off.code, 0, off.stderr);
     assert.equal(await readFile(settingsPath, "utf8"), original);
+    if (process.platform !== "win32") assert.equal((await stat(settingsPath)).mode & 0o777, 0o640);
   });
 
   it("plain re-on drops a stored FireRouter default from the picker and moves it to auto", async () => {

@@ -13,8 +13,11 @@ import { createGatewayKeyLoader, createShimServer, createTokenFingerprintLoader 
 import { claudeDesktopProfileUsesToken, disableProfileLane, enableProfileLane, readClaudeDesktopProfileKey, readProfileState, refreshClaudeDesktopGatewayKey } from "../../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { thirdPartyDir } from "../../../lib/harnesses/claude-desktop/lineup.mjs";
 import desktop from "../../../lib/harnesses/claude-desktop/index.mjs";
+import { FIREWORKS_API_KEY_KEYCHAIN_REF, readGlobalConfig, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import { persistApiKeyToKeychain } from "../../../lib/keys/api-key.mjs";
-import { getSecret } from "../../../lib/keys/secret-store.mjs";
+import { harnessKeyCurrent } from "../../../lib/keys/key-current.mjs";
+import { getSecret, resetSecretStoreForTests, setSecret, useMemorySecretStore } from "../../../lib/keys/secret-store.mjs";
+import { syncBakedKeys } from "../../../lib/keys/sync.mjs";
 import { cacheServerlessCatalogSnapshot, readCatalogCache } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { IS_WINDOWS, seedKeychainConfig, seedServerlessCatalogCache, withoutEnvFireworksKey } from "../../helpers.mjs";
 
@@ -29,9 +32,10 @@ const key = "fw_example_stored_key";
 async function fixture(fn) {
   const home = await mkdtemp(path.join(os.tmpdir(), "desktop-token-"));
   const dataDir = path.join(home, ".nexus/claude-desktop");
-  const priorEnv = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  const priorEnv = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, DSH_HOME: process.env.DSH_HOME };
   process.env.HOME = home;
   process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+  delete process.env.DSH_HOME;
   try {
     await mkdir(path.join(dataDir, "catalog"), { recursive: true, mode: 0o700 });
     await writeFile(path.join(dataDir, "catalog/catalog.json"), "{}");
@@ -335,6 +339,7 @@ test("stored key loader retains successful reads without expiry and retries empt
 
 test("a real login store changes the config stamp and reloads the shim key", async () => {
   await fixture(async (home) => {
+    assert.equal(process.env.DSH_HOME, undefined);
     await seedKeychainConfig(home, key);
     let calls = 0;
     const loader = createStoredGatewayKeyLoader({ home, readKey: async () => { calls++; return getSecret(home, { fresh: true }); } });
@@ -836,5 +841,230 @@ test("a fingerprint read that fails while the file exists is retried, not cached
     assert.equal(await loader(), "");
     fail = false;
     assert.equal(await loader(), "a".repeat(64));
+  });
+});
+
+async function appliedProfile(home) {
+  const lib = path.join(thirdPartyDir(home), "configLibrary");
+  const { profileId } = await readProfileState(home);
+  const file = path.join(lib, `${profileId}.json`);
+  return { file, read: async () => JSON.parse(await readFile(file, "utf8")) };
+}
+
+async function editJson(file, edit) {
+  const value = JSON.parse(await readFile(file, "utf8"));
+  edit(value);
+  await writeFile(file, JSON.stringify(value, null, 2));
+}
+
+async function seedDesktopRenewal(t, home) {
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  useMemorySecretStore();
+  t.after(resetSecretStoreForTests);
+  await setSecret(key, home);
+  await writeGlobalConfig(home, { apiKey: FIREWORKS_API_KEY_KEYCHAIN_REF });
+}
+
+test("a key refresh re-binds Desktop when the app resaved our profile without its provider fields", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home, dataDir) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const profile = await appliedProfile(home);
+      await editJson(profile.file, (p) => { delete p.inferenceProvider; delete p.inferenceCredentialKind; });
+      const before = await readDesktopToken(dataDir);
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      assert.equal(await claudeDesktopProfileUsesToken(home, { key: next }), false);
+      assert.equal(await harnessKeyCurrent(desktop, { home }, next), null);
+      assert.equal(await refreshClaudeDesktopGatewayKey({ home, fireworksKey: next, readServiceKey: async () => next }), true);
+      const after = await profile.read();
+      assert.notEqual(after.inferenceGatewayApiKey, before);
+      assert.equal(after.inferenceGatewayApiKey, await readDesktopToken(dataDir));
+      // Only the credential changes: what Desktop saved is left as it is.
+      assert.equal(after.inferenceProvider, undefined);
+      assert.equal(after.inferenceCredentialKind, undefined);
+      assert.equal(await claudeDesktopProfileUsesToken(home, { key: next }), true);
+      assert.equal(await harnessKeyCurrent(desktop, { home }, next), true);
+    });
+  });
+});
+
+test("login re-points Desktop when its lane is on but the global harness flag was lost", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const before = (await (await appliedProfile(home)).read()).inferenceGatewayApiKey;
+      const { harnesses } = await readGlobalConfig(home);
+      delete harnesses["claude-desktop"];
+      await writeGlobalConfig(home, { harnesses });
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const options = { readDesktopServiceKey: async () => next };
+      const { notes, unconfirmed } = await syncBakedKeys(home, next, options);
+      assert.ok(notes.some((note) => note.startsWith("Updated Claude Desktop's Fireworks settings")), notes.join("\n"));
+      assert.deepEqual(unconfirmed.filter(({ label }) => label === "Claude Desktop"), []);
+      assert.notEqual((await (await appliedProfile(home)).read()).inferenceGatewayApiKey, before);
+      // Signing in again with the same key finds Desktop current and says nothing.
+      const again = await syncBakedKeys(home, next, options);
+      assert.deepEqual(again.notes.filter((note) => /Claude Desktop/.test(note)), []);
+      assert.deepEqual(again.unconfirmed, []);
+    });
+  });
+});
+
+test("login says how to fix Desktop when it can't re-point the profile", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      // The profile no longer points at the shim's port: login can't tell it is ours.
+      await editJson((await appliedProfile(home)).file, (p) => { p.inferenceGatewayBaseUrl = "http://127.0.0.1:1"; });
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const { notes, unconfirmed } = await syncBakedKeys(home, next, { readDesktopServiceKey: async () => next });
+      assert.ok(notes.some((note) => /Couldn't update Claude Desktop.*nexus claude-desktop on.*quit and reopen/.test(note)), notes.join("\n"));
+      assert.deepEqual(unconfirmed.filter(({ label }) => label === "Claude Desktop"), [{ label: "Claude Desktop", hint: "nexus claude-desktop on" }]);
+    });
+  });
+});
+
+test("an independent Desktop gateway is not rewritten, warned about, or counted against renewal", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      await writeGlobalConfig(home, { harnesses: {} });
+      const profile = await appliedProfile(home);
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const readDesktopServiceKey = t.mock.fn(async () => "");
+      for (const [url, hasProviderFields] of [
+        ["http://127.0.0.1", true], ["http://127.0.0.1", false],
+        ["http://127.0.0.1:1", false], ["https://gateway.example.com", false],
+      ]) {
+        await editJson(profile.file, (p) => {
+          p.inferenceGatewayBaseUrl = url;
+          p.inferenceGatewayApiKey = "fw_example_independent_key";
+          if (!hasProviderFields) {
+            delete p.inferenceProvider;
+            delete p.inferenceCredentialKind;
+          }
+        });
+        const before = await readFile(profile.file, "utf8");
+        const { notes, unconfirmed } = await syncBakedKeys(home, next, { previousKey: key, readDesktopServiceKey });
+        assert.deepEqual(notes.filter((note) => /Claude Desktop/.test(note)), []);
+        assert.deepEqual(unconfirmed.filter(({ label }) => label === "Claude Desktop"), []);
+        assert.equal(await readFile(profile.file, "utf8"), before);
+      }
+      assert.equal(readDesktopServiceKey.mock.callCount(), 0);
+    });
+  });
+});
+
+test("newly eligible Desktop profiles don't get a literal key when the shim can't read storage", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home, dataDir) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const profile = await appliedProfile(home);
+      const { harnesses } = await readGlobalConfig(home);
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const token = await readDesktopToken(dataDir);
+      for (const enabled of [false, true]) {
+        await writeGlobalConfig(home, { harnesses: enabled ? harnesses : {} });
+        if (enabled) await editJson(profile.file, (p) => { delete p.inferenceProvider; delete p.inferenceCredentialKind; });
+        const before = await readFile(profile.file, "utf8");
+        const { notes, unconfirmed } = await syncBakedKeys(home, next, { readDesktopServiceKey: async () => "" });
+        assert.deepEqual(unconfirmed, [{ label: "Claude Desktop", hint: "nexus claude-desktop on" }]);
+        assert.match(notes.join("\n"), /Couldn't update Claude Desktop/);
+        assert.equal(await readFile(profile.file, "utf8"), before);
+        assert.equal(await readDesktopToken(dataDir), token);
+      }
+    });
+  });
+});
+
+test("renewal keeps the old key when a recorded remote Desktop gateway still uses it", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const { file } = await appliedProfile(home);
+      await editJson(file, (p) => {
+        p.inferenceGatewayBaseUrl = "https://gateway.example.com";
+        p.inferenceGatewayApiKey = key;
+      });
+      const before = await readFile(file, "utf8");
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const readDesktopServiceKey = t.mock.fn(async () => next);
+      const { notes, unconfirmed } = await syncBakedKeys(home, next, { previousKey: key, readDesktopServiceKey });
+      assert.deepEqual(unconfirmed, [{ label: "Claude Desktop", hint: "nexus claude-desktop on" }]);
+      assert.deepEqual(notes, []);
+      assert.equal(readDesktopServiceKey.mock.callCount(), 0);
+      assert.equal(await readFile(file, "utf8"), before);
+    });
+  });
+});
+
+test("renewal ignores a Desktop profile confirmed deleted by the profile library", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home, dataDir) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const { file } = await appliedProfile(home);
+      await writeGlobalConfig(home, { harnesses: { "claude-desktop": { enabled: true, provider: "fireworks" } } });
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const readDesktopServiceKey = t.mock.fn(async () => next);
+      await rm(file);
+      const sync = () => syncBakedKeys(home, next, { previousKey: key, readDesktopServiceKey });
+      assert.deepEqual((await sync()).unconfirmed, [{ label: "Claude Desktop", hint: "nexus claude-desktop on" }]);
+      await writeFile(path.join(path.dirname(file), "_meta.json"), JSON.stringify({ appliedId: null, entries: [] }));
+      assert.deepEqual(await sync(), { notes: [], unconfirmed: [] });
+      await rm(path.join(dataDir, "profile-state.json"));
+      assert.deepEqual(await sync(), { notes: [], unconfirmed: [] });
+      assert.equal(readDesktopServiceKey.mock.callCount(), 0);
+    });
+  });
+});
+
+test("renewal keeps an unreadable enabled Desktop profile unconfirmed", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const { file } = await appliedProfile(home);
+      await rm(file);
+      await mkdir(file);
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const readDesktopServiceKey = t.mock.fn(async () => next);
+      const { unconfirmed } = await syncBakedKeys(home, next, { readDesktopServiceKey });
+      assert.deepEqual(unconfirmed, [{ label: "Claude Desktop", hint: "nexus claude-desktop on" }]);
+      assert.equal(readDesktopServiceKey.mock.callCount(), 0);
+      assert.ok((await lstat(file)).isDirectory());
+    });
+  });
+});
+
+test("a full Nexus profile on another loopback name is still re-bound on renewal", DESKTOP_FLOW, async (t) => {
+  await fixture(async (home, dataDir) => {
+    await seedDesktopRenewal(t, home);
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, { allowSystemChanges: false, log: () => {}, readServiceKey: async () => key });
+      const profile = await appliedProfile(home);
+      const { port } = await readProfileState(home);
+      await editJson(profile.file, (p) => { p.inferenceGatewayBaseUrl = `http://localhost:${port}`; });
+      const next = "fw_example_renewed_key";
+      await setSecret(next, home);
+      const { notes, unconfirmed } = await syncBakedKeys(home, next, { readDesktopServiceKey: async () => next });
+      assert.ok(notes.some((note) => note.startsWith("Updated Claude Desktop's Fireworks settings")), notes.join("\n"));
+      assert.deepEqual(unconfirmed, []);
+      assert.equal((await profile.read()).inferenceGatewayApiKey, await readDesktopToken(dataDir));
+    });
   });
 });

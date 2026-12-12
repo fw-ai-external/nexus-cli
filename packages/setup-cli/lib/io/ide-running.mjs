@@ -13,10 +13,9 @@ import { promptYesNo } from "../auth/login/prompts.mjs";
  * clobbered by its in-memory/WAL cache, so the harness refuses — with a
  * `--force` escape that downgrades to a stderr warning.
  *
- * Each harness supplies its own process-name matchers via {@link IdeProcessSpec}
- * and its own human-readable warning message. The harness-specific
- * `isXxxRunning`/`assertXxxStopped` wrappers live next to their harness code and
- * delegate here so the per-platform pgrep/tasklist logic has one source of truth.
+ * Each harness supplies its process-name matchers via {@link IdeProcessSpec}
+ * and its own warning message; its `isXxxRunning`/`assertXxxStopped` wrappers
+ * delegate here.
  */
 
 /**
@@ -28,13 +27,10 @@ import { promptYesNo } from "../auth/login/prompts.mjs";
  *   ignore Electron helper processes that share the IDE binary but do not own
  *   the on-disk store (VS Code `--type=utility` children, etc.).
  * @property {(cmdline: string) => boolean} [darwinCmdlineMatches] Optional filter
- *   applied to each macOS `pgrep -f` hit via `ps -o args=`. macOS `pgrep -f`
- *   does NOT exclude the searching `pgrep` itself — its argv carries the
- *   pattern text verbatim, so every `pgrep -f` reports itself as a hit — and
- *   Electron `--type=` helpers share the app binary path, so a bare pgrep hit
- *   can never prove the GUI is open. The default verifier (see
- *   {@link darwinSpecCmdlineMatches}) drops both; override only for a matcher
- *   that also rules out `pgrep` invocations.
+ *   applied to each macOS `pgrep -f` hit via `ps -o args=`. A bare hit never
+ *   proves the GUI is open (see {@link darwinSpecCmdlineMatches}, the
+ *   default); override only with a matcher that also rules out `pgrep`
+ *   invocations.
  * @property {string} windowsImage   Regex fragment for a whole `tasklist` image
  *   name, e.g. `Cursor\\.exe` or `Code(- Insiders)?\\.exe`. Matched anchored at
  *   the start of a line (tasklist lists the image name in column 0) so it isn't
@@ -213,8 +209,6 @@ export function isIdeRunning(spec, { platform = os.platform(), spawn = spawnSync
       return anyLinuxPgrepHitMatches(r.stdout, spec.linuxCmdlineMatches);
     }
     if (platform === "darwin") {
-      // Every macOS hit is re-verified: pgrep reports its own invocation (the
-      // pattern text is in its argv) and Electron helpers share the binary.
       const cmdlineMatches = spec.darwinCmdlineMatches ?? darwinSpecCmdlineMatches(pattern);
       return anyDarwinPgrepHitMatches(r.stdout, cmdlineMatches);
     }
@@ -292,18 +286,14 @@ function waitForEnterConfirm({
 }
 
 /**
- * Wait for the IDE GUI process to stop before writing. Unlike the sync
- * `assertIdeStopped` (which throws if the IDE is running), this is interactive:
- * when the IDE is running and stdin is a TTY, it asks the user to quit, then
- * **both** auto-polls for exit **and** lets them press Enter to confirm.
- * After {@link IDE_QUIT_WAIT_MS}, it offers continue-anyway (same as `--force`)
- * instead of looping forever. nexus does not close or reopen the IDE —
- * the user does. Ctrl-C cancels the wait.
+ * Interactive counterpart of `assertIdeStopped`: when the IDE is running and
+ * stdin is a TTY, ask the user to quit, then both auto-poll for exit and let
+ * them press Enter to confirm. After {@link IDE_QUIT_WAIT_MS} it offers
+ * continue-anyway (same as `--force`) instead of looping forever. nexus never
+ * closes or reopens the IDE itself. Ctrl-C cancels the wait.
  *
- * `force` skips the wait (downgrades to a stderr warning, like `assertIdeStopped`).
- * Non-interactive (no TTY) throws `runningMessage`, matching the historical
- * behavior. Deps (`isRunning`, `stdin`, `sleep`, `now`, `confirm`, `prompt`,
- * `log`) are injectable so the logic is unit-testable without a real IDE.
+ * `force` skips the wait (stderr warning, like `assertIdeStopped`); without a
+ * TTY it throws `runningMessage`. Deps are injectable for tests.
  *
  * @param {IdeProcessSpec} spec
  * @param {string} runningMessage  used for the `--force` warning and the non-TTY error

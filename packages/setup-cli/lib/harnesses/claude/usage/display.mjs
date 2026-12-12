@@ -197,34 +197,6 @@ function horizontalRule(width, stream = stdout) {
   return dim("─".repeat(width), stream);
 }
 
-/**
- * Render a fully filled bar split proportionally across segments. Uses the
- * largest-remainder method so the rendered bar is always exactly `width` cells.
- * @param {{ value: number, color: string, label?: string }[]} segments
- * @param {number} width
- * @param {NodeJS.WriteStream} [stream]
- */
-export function renderSegmentedBar(segments, width, stream = stdout) {
-  const safeWidth = Math.max(0, Math.floor(width));
-  const positive = segments.filter((segment) => Number.isFinite(segment.value) && segment.value > 0);
-  const total = positive.reduce((sum, segment) => sum + segment.value, 0);
-  if (total <= 0 || safeWidth <= 0) {
-    return dim("░".repeat(safeWidth), stream);
-  }
-
-  const allocations = positive.map((segment, index) => {
-    const exact = (segment.value / total) * safeWidth;
-    return { ...segment, index, cells: Math.floor(exact), remainder: exact - Math.floor(exact) };
-  });
-  let remaining = safeWidth - allocations.reduce((sum, segment) => sum + segment.cells, 0);
-  const byRemainder = [...allocations].sort((a, b) => b.remainder - a.remainder || a.index - b.index);
-  for (let index = 0; index < remaining; index += 1) {
-    byRemainder[index % byRemainder.length].cells += 1;
-  }
-
-  return allocations.map((segment) => paint(segment.color, "█".repeat(segment.cells), stream)).join("");
-}
-
 function renderShareBar(fraction, width, stream = stdout) {
   const safeWidth = Math.max(0, Math.floor(width));
   const filled = Math.min(safeWidth, Math.max(fraction > 0 ? 1 : 0, Math.round(fraction * safeWidth)));

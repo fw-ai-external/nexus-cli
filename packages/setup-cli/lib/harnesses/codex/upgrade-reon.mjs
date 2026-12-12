@@ -2,6 +2,7 @@ import { runHarnessCommand } from "../../cli/commands/harness.mjs";
 import { parseCli } from "../../cli/parse-args.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
 import { autoProviderKeysInScope } from "../../config/auto-providers.mjs";
+import { codexModelSwitchTarget } from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { readJsonIfExists } from "../../io/json.mjs";
 import { isRetiredModelId } from "../../fireworks/model-id.mjs";
@@ -10,9 +11,12 @@ import {
   isStaleCodexAutoLabel,
   isStaleCodexAutoLadder,
   isStaleCodexOpenaiFallbackLadder,
+  isUnverifiedCodexSignInRow,
+  hasStaleCodexBundledMetadata,
   missingCodexSignInRows,
 } from "./catalog.mjs";
 import {
+  CODEX_DEFAULT_MODEL,
   CODEX_PROVIDER_TABLE,
   codexCatalogPath,
   codexChatgptLoginFireworksKey,
@@ -22,6 +26,7 @@ import {
   codexCurrentModelId,
   fireconnectManagedVariant,
   readCodexTomlIfExists,
+  snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
 import { keyExportArgv } from "../../cli/path.mjs";
@@ -83,6 +88,12 @@ export const CODEX_AUTO_EFFORT_NOTE =
 
 export const CODEX_GPT_EFFORT_NOTE =
   "Added Extra High effort to the GPT models in Codex. Restart Codex to pick it up.";
+
+export const CODEX_BUNDLED_METADATA_NOTE =
+  "Refreshed Codex's model picker with the bundled model settings. Restart Codex to pick it up.";
+
+export const CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE =
+  "Refreshed Codex's model picker to remove saved GPT entries that Nexus can't verify. Restart Codex to pick it up.";
 
 export const CODEX_AUTO_SLUG_NOTE =
   "Nexus Auto now shows in the ChatGPT app's model picker as a regular model, with its effort "
@@ -161,7 +172,7 @@ async function codexReonReason(home) {
   if (isLegacyCodexAutoSlug(doc.root.model)) {
     return CODEX_AUTO_SLUG_NOTE;
   }
-  const ultrafast = await codexUltrafastReonReason(raw, home);
+  const ultrafast = await codexUltrafastReonReason(raw);
   if (ultrafast) {
     return ultrafast;
   }
@@ -176,6 +187,9 @@ async function codexReonReason(home) {
   if (models.some((row) => isLegacyCodexAutoSlug(row?.slug))) {
     return CODEX_AUTO_SLUG_NOTE;
   }
+  if (snapshotReferencesFireworksCatalog(raw) && models.some(isUnverifiedCodexSignInRow)) {
+    return CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE;
+  }
   const missing = missingCodexSignInRows(models);
   if (missing.length) {
     return modelsAddedNote(missing);
@@ -185,6 +199,9 @@ async function codexReonReason(home) {
   }
   if (models.some(isStaleCodexAutoLadder)) {
     return CODEX_AUTO_EFFORT_NOTE;
+  }
+  if (snapshotReferencesFireworksCatalog(raw) && hasStaleCodexBundledMetadata(models)) {
+    return CODEX_BUNDLED_METADATA_NOTE;
   }
   return models.some(isStaleCodexOpenaiFallbackLadder) ? CODEX_GPT_EFFORT_NOTE : "";
 }
@@ -197,10 +214,10 @@ async function codexReonReason(home) {
  * Codex would fail to get the key). A current export is kept unless the
  * gateway definitely refuses an exported key (gatewayKeyExportStatus
  * "rejected"): then Codex would get 401s with no way out, so the re-on writes
- * the key back into the header (its plan sees the same refusal). Offline or
- * any other doubt keeps the export. A definite Codex downgrade (an installed
- * Codex too old to run the export) returns CODEX_KEY_EXPORT_OLD_CODEX_NOTE, so
- * the re-on writes the key back. "" otherwise. Never rejects.
+ * the key back into the header (its plan sees the same refusal). An unknown
+ * gateway response keeps the export only if Codex compatibility is verified.
+ * An old or unreadable Codex version triggers a re-on to write the key back.
+ * "" otherwise. Never rejects.
  * @param {Record<string, any> | undefined} table the gateway provider table
  * @param {string} home
  * @param {{ plan?: typeof planCodexKeyExport, argv?: typeof keyExportArgv, gatewayStatus?: typeof gatewayKeyExportStatus, storedKey?: (home: string) => Promise<string>, versions?: typeof installedCodexVersions }} [deps]
@@ -215,8 +232,12 @@ export async function codexKeyExportReonReason(table, home, {
   try {
     const configured = codexNexusKeyExport(table);
     if (configured) {
-      if (await codexTooOld(home, versions)) {
+      const blocker = await codexUpgradeVersionBlocker(home, versions);
+      if (blocker === "old") {
         return CODEX_KEY_EXPORT_OLD_CODEX_NOTE;
+      }
+      if (blocker === "unknown") {
+        return CODEX_KEY_BACK_IN_CONFIG_NOTE;
       }
       if (!sameCodexKeyExport(configured, argv(home))) {
         return CODEX_KEY_EXPORT_MOVED_NOTE;
@@ -234,12 +255,11 @@ export async function codexKeyExportReonReason(table, home, {
   }
 }
 
-/** Whether an installed Codex is definitely too old for the export. Never rejects. */
-async function codexTooOld(home, versions) {
+async function codexUpgradeVersionBlocker(home, versions) {
   try {
-    return codexKeyExportBlocker({ ...(await versions(home)) }) === "old";
+    return codexKeyExportBlocker({ ...(await versions(home)) });
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -267,11 +287,10 @@ async function keyExportRejected(table, home, { gatewayStatus, storedKey }) {
  * it for a Codex that supports it and whose config allows it. "" otherwise,
  * so `on` isn't re-run for nothing.
  * @param {string} raw the config text
- * @param {string} home
  */
-export async function codexUltrafastReonReason(raw, home) {
-  const install = await codexUltrafastInstall({ home });
+export async function codexUltrafastReonReason(raw) {
   const configured = configuredCodexUltrafastServer(raw);
+  const install = await codexUltrafastInstall({ existing: Boolean(configured) });
   if (configured) {
     const current = configured === install?.serverPath && Boolean(configuredCodexUltrafastCacheFile(raw));
     return install && !current ? CODEX_ULTRAFAST_MOVED_NOTE : "";
@@ -306,7 +325,7 @@ export async function reapplyCodexOnUpgrade(home, { run = runHarnessCommand } = 
     const configPath = codexConfigPath(home);
     const wasKeyless = await codexConfigUsesKeyExport(configPath);
     const { route, ctx } = parseCli(["--home", home, "codex", "on", "--force"]);
-    await run(route, { ...ctx, quiet: true });
+    const result = await run(route, { ...ctx, quiet: true });
     // `on` checks the export and the gateway again: report a key move only if
     // it happened, and never put the key back into config.toml silently (the
     // quiet re-on prints none of its own notes).
@@ -316,10 +335,15 @@ export async function reapplyCodexOnUpgrade(home, { run = runHarnessCommand } = 
       [CODEX_KEY_EXPORT_MOVED_NOTE]: true,
       [CODEX_KEY_EXPORT_ROLLBACK_NOTE]: false,
       [CODEX_KEY_EXPORT_OLD_CODEX_NOTE]: false,
+      [CODEX_KEY_BACK_IN_CONFIG_NOTE]: false,
     }[reason];
     const notes = expectKeyless === undefined || nowKeyless === expectKeyless ? [reason] : [];
     if (wasKeyless && !nowKeyless && expectKeyless !== false) {
       notes.push(CODEX_KEY_BACK_IN_CONFIG_NOTE);
+    }
+    if (result?.unverifiedSelection) {
+      notes.push("Kept your Codex model selection, but Nexus couldn't verify access. "
+        + "To switch, run " + codexModelSwitchTarget(ctx, CODEX_DEFAULT_MODEL) + ".");
     }
     return notes;
   } catch {

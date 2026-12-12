@@ -6,7 +6,7 @@ import path from "node:path";
 import { SplitPaneRenderer } from "../../lib/demo/tui.mjs";
 import { buildCompareHtml, serveStatic } from "../../lib/demo/browser.mjs";
 import http from "node:http";
-import { detectIncumbent, detectActiveFireworksHarness, incumbentPricing, providerListPricing } from "../../lib/demo/incumbent-detect.mjs";
+import { providerListPricing } from "../../lib/demo/list-pricing.mjs";
 import {
   isDemoOutputDir, findStaleDemoTmp, runDemoClean,
 } from "../../lib/demo/command.mjs";
@@ -15,8 +15,6 @@ import {
   prepareOutputDir, writeStreamLog, writeAppHtml, writeResultJson, writeCompareHtml,
   readBestHtmlFromDir,
 } from "../../lib/demo/output.mjs";
-import { setHarnessEnabled } from "../../lib/config/global-config.mjs";
-import { USER_SETTINGS_RELATIVE_PATH } from "../../lib/harnesses/claude/core.mjs";
 
 // ── a capturing fake stdout for the TUI ──────────────────────────────────────
 
@@ -890,16 +888,6 @@ test("providerListPricing: GPT-5.5 carries cache + long-context rates", () => {
   assert.equal(long.outputPerMillion, 45);
 });
 
-test("incumbentPricing: forwards inputTokens for length-tiered OpenAI models", () => {
-  const short = incumbentPricing({ kind: "openai", modelId: "gpt-6-astra" });
-  assert.equal(short.inputPerMillion, 10);
-  assert.equal(short.contextTier, "standard");
-  const long = incumbentPricing({ kind: "openai", modelId: "gpt-6-astra" }, { inputTokens: 300_000 });
-  assert.equal(long.inputPerMillion, 20);
-  assert.equal(long.outputPerMillion, 75);
-  assert.equal(long.contextTier, "long");
-});
-
 test("providerListPricing: anthropic cached input is 10% of input", () => {
   const r = providerListPricing({ provider: "anthropic", modelId: "claude-sonnet-5" });
   assert.ok(Math.abs(r.cachedInputPerMillion - 0.2) < 1e-9, `cached ~0.2, got ${r.cachedInputPerMillion}`);
@@ -931,193 +919,6 @@ test("readBestHtmlFromDir: recovers the largest .html file a tool wrote", async 
 test("readBestHtmlFromDir: missing dir yields empty string (never throws)", async () => {
   assert.equal(await readBestHtmlFromDir("/nonexistent/path/xyz"), "");
   assert.equal(await readBestHtmlFromDir(""), "");
-});
-
-// ── incumbent detection ──────────────────────────────────────────────────────
-
-async function tempHome() {
-  const home = await mkdtemp(path.join(os.tmpdir(), "fc-demo-inc-"));
-  return home;
-}
-
-test("detectIncumbent: claude with Anthropic key → live Anthropic", async () => {
-  const home = await tempHome();
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ env: { ANTHROPIC_API_KEY: "sk-ant-test-key-123" } }),
-  );
-  const inc = await detectIncumbent({ home });
-  assert.equal(inc.harness, "claude");
-  assert.equal(inc.kind, "anthropic");
-  assert.equal(inc.callMode, "live");
-  assert.equal(inc.detected, true);
-  // No ANTHROPIC_MODEL pinned in settings env → the race defaults to Opus (not
-  // Claude Code's built-in Sonnet default), and pins it via --model.
-  assert.equal(inc.modelId, "claude-opus");
-  assert.equal(inc.cliModel, "opus");
-  assert.match(inc.modelLabel, /opus/i);
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: explicit ANTHROPIC_MODEL is honored over the Opus default", async () => {
-  const home = await tempHome();
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ env: { ANTHROPIC_API_KEY: "sk-ant-test-key-123", ANTHROPIC_MODEL: "claude-haiku-4-5" } }),
-  );
-  const inc = await detectIncumbent({ home });
-  assert.equal(inc.modelId, "claude-haiku-4-5");
-  assert.equal(inc.cliModel, "claude-haiku-4-5");
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: honors the /model picker choice (top-level `model` in settings.json)", async () => {
-  const home = await tempHome();
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  // The interactive `/model` picker persists as the top-level `model` field.
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ model: "opus", env: { ANTHROPIC_API_KEY: "sk-ant-test-key-123" } }),
-  );
-  const inc = await detectIncumbent({ home });
-  assert.equal(inc.cliModel, "opus");
-  assert.equal(inc.modelId, "opus");
-  assert.match(inc.modelLabel, /opus/i);
-  // Pricing for the alias resolves to the current Opus (5.5) list rate, not the Sonnet fallback.
-  const price = incumbentPricing(inc);
-  assert.equal(price.inputPerMillion, 4);
-  assert.equal(price.outputPerMillion, 20);
-  assert.equal(price.estimated, false);
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: the `[1m]` context tag is stripped from the picked model", async () => {
-  const home = await tempHome();
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ model: "claude-opus-4-8[1m]", env: { ANTHROPIC_API_KEY: "sk-ant-test-key-123" } }),
-  );
-  const inc = await detectIncumbent({ home });
-  assert.equal(inc.cliModel, "claude-opus-4-8");
-  assert.equal(inc.modelId, "claude-opus-4-8");
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: project .claude/settings.json model overrides the user file", async () => {
-  const home = await tempHome();
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ model: "sonnet", env: { ANTHROPIC_API_KEY: "sk-ant-test-key-123" } }),
-  );
-  const cwd = await tempHome();
-  await mkdir(path.join(cwd, ".claude"), { recursive: true });
-  await writeFile(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ model: "opus" }));
-  const inc = await detectIncumbent({ home, cwd });
-  assert.equal(inc.cliModel, "opus");
-  await rm(home, { recursive: true, force: true });
-  await rm(cwd, { recursive: true, force: true });
-});
-
-test("detectIncumbent: claude routed to Fireworks is skipped (not an incumbent)", async () => {
-  const home = await tempHome();
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference", ANTHROPIC_API_KEY: "fw_test_key" } }),
-  );
-  const inc = await detectIncumbent({ home });
-  // No other harness configured → falls back to the labeled default (estimated).
-  assert.equal(inc.detected, false);
-  assert.equal(inc.callMode, "estimated");
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: fireconnect-on harness is skipped", async () => {
-  const home = await tempHome();
-  await setHarnessEnabled(home, "claude", true, { mode: "direct" });
-  await mkdir(path.join(home, ".claude"), { recursive: true });
-  await writeFile(
-    path.join(home, USER_SETTINGS_RELATIVE_PATH),
-    JSON.stringify({ env: { ANTHROPIC_API_KEY: "fw_test_key", ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference" } }),
-  );
-  const inc = await detectIncumbent({ home });
-  assert.equal(inc.detected, false);
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: empty HOME → labeled default estimate", async () => {
-  const home = await tempHome();
-  const inc = await detectIncumbent({ home });
-  assert.equal(inc.detected, false);
-  assert.equal(inc.callMode, "estimated");
-  assert.equal(inc.providerLabel, "Anthropic");
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectIncumbent: VS Code with only Fireworks providers → not invented as OpenAI incumbent", async () => {
-  const home = await tempHome();
-  const vscodePath = path.join(home, "Library", "Application Support", "Code", "User");
-  await mkdir(vscodePath, { recursive: true });
-  await writeFile(
-    path.join(vscodePath, "chatLanguageModels.json"),
-    JSON.stringify([
-      { name: "Fireworks", id: "fireworks/glm-5p2-fast", models: [{ id: "glm-5p2-fast" }] },
-      { name: "Fireworks", id: "fireworks/glm-5p2", models: [{ id: "glm-5p2" }] },
-    ]),
-  );
-  const inc = await detectIncumbent({ home });
-  // No non-Fireworks provider → VS Code is NOT invented as a default OpenAI
-  // incumbent; detection falls through to the labeled default estimate.
-  assert.equal(inc.harness, "claude");
-  assert.equal(inc.detected, false);
-  await rm(home, { recursive: true, force: true });
-});
-
-// ── detectActiveFireworksHarness ────────────────────────────────────────────
-
-test("detectActiveFireworksHarness: returns the enabled harness id when fireconnect is on", async () => {
-  const home = await tempHome();
-  await setHarnessEnabled(home, "claude", true, { mode: "direct" });
-  const h = await detectActiveFireworksHarness({ home });
-  assert.equal(h, "claude");
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectActiveFireworksHarness: returns null when no harness is enabled", async () => {
-  const home = await tempHome();
-  const h = await detectActiveFireworksHarness({ home });
-  assert.equal(h, null);
-  await rm(home, { recursive: true, force: true });
-});
-
-test("detectActiveFireworksHarness: empty home returns null", async () => {
-  const h = await detectActiveFireworksHarness({ home: "" });
-  assert.equal(h, null);
-});
-
-test("incumbentPricing: Anthropic sonnet list rate with source", () => {
-  const inc = { kind: "anthropic", modelId: "claude-sonnet-5" };
-  const p = incumbentPricing(inc);
-  assert.equal(p.inputPerMillion, 2);
-  assert.equal(p.outputPerMillion, 10);
-  assert.equal(p.estimated, false);
-  assert.equal(p.source, "https://www.anthropic.com/pricing");
-});
-
-test("incumbentPricing: unknown anthropic model → fallback estimated rate", () => {
-  const p = incumbentPricing({ kind: "anthropic", modelId: "claude-future-99" });
-  assert.equal(p.estimated, true);
-  assert.ok(p.inputPerMillion > 0);
-});
-
-test("incumbentPricing: cursor → subscription, not per-token", () => {
-  const p = incumbentPricing({ kind: "cursor", modelId: "cursor-hosted" });
-  assert.equal(p.inputPerMillion, 0);
-  assert.equal(p.tier, "subscription");
 });
 
 // ── output directory ─────────────────────────────────────────────────────────

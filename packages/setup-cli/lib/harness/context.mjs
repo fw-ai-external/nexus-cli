@@ -9,11 +9,24 @@ import {
   codexDataDir,
 } from "../harnesses/codex/core.mjs";
 import {
+  assertNotDeepseekUncPath,
+  assertUnlinkedDeepseekWindowsDirectories,
+  DeepseekProfileClaimSkipError,
+  deepseekBackupMayExist,
   deepseekCredentialsPath,
   deepseekDataDir,
+  deepseekDirectoryIdentity,
+  deepseekNexusProfile,
+  deepseekPathIdentity,
   deepseekSettingsPath,
+  isDeepseekUncPath,
+  isDeepseekProfileClaimedBy,
+  unverifiedLegacyDeepseekReason,
+  verifiedDeepseekDirectory,
 } from "../harnesses/deepseek/core.mjs";
+import { DEEPSEEK_HOME_RELATIVE_DIR } from "../harnesses/deepseek/constants.mjs";
 import { hermesConfigPath, hermesDataDir } from "../harnesses/hermes/core.mjs";
+import { droidDataDir, droidSettingsPath } from "../harnesses/droid/core.mjs";
 import {
   opencodeConfigPath,
   opencodeDataDir,
@@ -136,6 +149,186 @@ export function deepseekPathsFor(ctx) {
   };
 }
 
+export function deepseekEnvironmentPathOverride(ctx) {
+  if (!process.env.DSH_HOME?.trim()) return null;
+  const ambient = path.resolve(deepseekSettingsPath(ctx.home));
+  const usual = path.resolve(ctx.home, DEEPSEEK_HOME_RELATIVE_DIR, "settings.yaml");
+  if (ambient === usual || path.resolve(deepseekPathsFor(ctx).settingsPath) !== ambient) return null;
+  return { configPath: ambient, ...(ctx.dataDir ? { dataDir: path.resolve(ctx.dataDir) } : {}) };
+}
+
+export function canonicalDeepseekPaths(paths) {
+  const { settingsPath, credentialsPath, dataDir } = paths;
+  for (const file of [settingsPath, credentialsPath, dataDir]) assertNotDeepseekUncPath(file);
+  const directory = verifiedDeepseekDirectory(path.dirname(settingsPath), { requireTrusted: true });
+  const configPath = path.join(directory, path.basename(settingsPath));
+  return {
+    settingsPath: configPath,
+    credentialsPath: deepseekCredentialsPath("", { settingsPath: configPath }),
+    dataDir: verifiedDeepseekDirectory(dataDir, { requireTrusted: true }),
+  };
+}
+
+export async function assertNoDeepseekAliasBackup(raw, paths) {
+  if (path.resolve(raw.settingsPath) !== paths.settingsPath
+    && await deepseekBackupMayExist(paths.dataDir, raw.settingsPath)) {
+    throw new Error("Cannot verify a legacy DeepSeek home reached through an alias: its backup was recorded against the alias and may belong to a previous target. Recover using the original backup and a verified home.");
+  }
+}
+
+export function deepseekCanonicalPathOverride(settingsPath, overrides, profile = deepseekNexusProfile(settingsPath)) {
+  const canonical = path.join(path.dirname(profile.home), path.basename(settingsPath));
+  return canonical === path.resolve(settingsPath) ? {} : { ...overrides, configPath: canonical };
+}
+
+export function deepseekRestoreOverrides(home, recorded = [], { includeAmbient = true } = {}) {
+  const candidates = [...(includeAmbient ? [{}] : []), { configPath: path.join(home, DEEPSEEK_HOME_RELATIVE_DIR, "settings.yaml") }, ...recorded];
+  const seen = new Set();
+  return candidates.filter((overrides) => {
+    const { settingsPath, dataDir } = deepseekPathsFor({ home, ...overrides });
+    const id = JSON.stringify([path.resolve(settingsPath), path.resolve(dataDir)]);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+function deepseekSettingsIdentity(file) {
+  const identity = deepseekPathIdentity(file);
+  return JSON.stringify([deepseekPathIdentity(path.dirname(file)), identity === file ? path.basename(file) : identity]);
+}
+
+async function assertDeepseekSettingsIdentityPath(file) {
+  if (process.platform === "win32") await assertUnlinkedDeepseekWindowsDirectories(path.dirname(file));
+}
+
+export async function deepseekRecoveryInventory(home, recorded, { onClaimSkip, keyOnly = false } = {}) {
+  const byHome = new Map();
+  const knownSettings = new Set();
+  const seenBackups = new Set();
+  try {
+    const canonicalHome = verifiedDeepseekDirectory(home, { requireTrusted: true });
+    const settingsPath = path.join(canonicalHome, DEEPSEEK_HOME_RELATIVE_DIR, "settings.yaml");
+    await assertDeepseekSettingsIdentityPath(settingsPath);
+    knownSettings.add(deepseekSettingsIdentity(settingsPath));
+  } catch {
+    // The inventory below reports the untrusted default path explicitly.
+  }
+  for (const overrides of deepseekRestoreOverrides(home, recorded, { includeAmbient: false })) {
+    const raw = deepseekPathsFor({ home, ...overrides });
+    try {
+      const { settingsPath } = canonicalDeepseekPaths(raw);
+      if (path.resolve(raw.settingsPath) === settingsPath) {
+        await assertDeepseekSettingsIdentityPath(settingsPath);
+        knownSettings.add(deepseekSettingsIdentity(settingsPath));
+      }
+    } catch {
+      // The inventory below reports the failure for this path explicitly.
+    }
+  }
+  const unbackedUnverified = [];
+  let potentialOverlap;
+  for (const overrides of deepseekRestoreOverrides(home, recorded)) {
+    const raw = deepseekPathsFor({ home, ...overrides });
+    let paths = raw;
+    let pathError;
+    let uncheckedWindowsParent = false;
+    try {
+      paths = canonicalDeepseekPaths(raw);
+      uncheckedWindowsParent = process.platform === "win32";
+      await assertDeepseekSettingsIdentityPath(paths.settingsPath);
+      uncheckedWindowsParent = false;
+    } catch (error) {
+      pathError = error;
+    }
+    const unc = [paths.settingsPath, paths.credentialsPath, paths.dataDir].some(isDeepseekUncPath);
+    const alias = path.resolve(raw.settingsPath) !== paths.settingsPath;
+    let directory = path.dirname(paths.settingsPath);
+    if (pathError && !unc) {
+      try {
+        directory = deepseekDirectoryIdentity(path.resolve(directory));
+      } catch {
+        // A resolution failure cannot establish overlap with another home.
+      }
+    }
+    const key = pathError ? (unc ? paths.settingsPath : directory) : deepseekPathIdentity(directory);
+    const candidate = {
+      overrides: {
+        ...overrides,
+        ...(alias ? { configPath: paths.settingsPath } : {}),
+        ...(path.resolve(raw.dataDir) !== paths.dataDir ? { dataDir: paths.dataDir } : {}),
+      },
+      paths,
+      ambient: !overrides.configPath,
+    };
+    const entry = byHome.get(key) ?? { fallbacks: new Map(), backups: [], backupFailures: [] };
+    const name = pathError ? undefined : deepseekSettingsIdentity(paths.settingsPath);
+    const known = knownSettings.has(name);
+    if (known && !pathError && !entry.fallbacks.has(name)) entry.fallbacks.set(name, candidate);
+    try {
+      if (pathError) {
+        if (uncheckedWindowsParent && await deepseekBackupMayExist(paths.dataDir, paths.settingsPath).catch(() => true)) {
+          potentialOverlap ??= candidate;
+        }
+        throw pathError;
+      }
+      if (alias) await assertNoDeepseekAliasBackup(raw, paths);
+      if (await deepseekBackupMayExist(paths.dataDir, paths.settingsPath)) {
+        const id = JSON.stringify([paths.settingsPath, paths.dataDir]);
+        if (!seenBackups.has(id)) entry.backups.push(candidate);
+        seenBackups.add(id);
+      } else if (!known) {
+        unbackedUnverified.push({ key, name, candidate, alias });
+      }
+    } catch (error) {
+      entry.backupFailures.push({ candidate, error });
+    }
+    if (entry.fallbacks.size || entry.backups.length || entry.backupFailures.length) byHome.set(key, entry);
+  }
+  for (const { key, name, candidate, alias } of unbackedUnverified) {
+    if (byHome.get(key)?.fallbacks.has(name)) continue;
+    const { settingsPath, credentialsPath } = candidate.paths;
+    const reason = await unverifiedLegacyDeepseekReason(settingsPath, credentialsPath, { keyOnly });
+    const entry = byHome.get(key) ?? { fallbacks: new Map(), backups: [], backupFailures: [] };
+    const claimed = await isDeepseekProfileClaimedBy(settingsPath, home).catch((error) => {
+      if (error instanceof DeepseekProfileClaimSkipError) onClaimSkip?.(error);
+      return false;
+    });
+    if (claimed) {
+      entry.fallbacks.set(name, candidate);
+      byHome.set(key, entry);
+    }
+    if (reason) {
+      const homeDescription = alias ? "A linked" : "An unregistered";
+      entry.backupFailures.push({ candidate, error: new Error(`${homeDescription} DeepSeek home may still contain legacy credentials: ${reason}. Review the shared files, remove stale copies, and rotate affected keys before retrying.`) });
+      byHome.set(key, entry);
+    }
+  }
+  if (potentialOverlap) {
+    for (const entry of byHome.values()) {
+      if (!entry.backups.length || entry.backupFailures.length) continue;
+      entry.backupFailures.push({
+        candidate: entry.backups[0],
+        error: new Error(`Cannot replay a DeepSeek backup while the backup for ${JSON.stringify(potentialOverlap.paths.settingsPath)} may target the same home through an unverified Windows directory. Restore the original paths or resolve the backups individually.`),
+      });
+    }
+  }
+  return [...byHome.values()];
+}
+
+export function deepseekRecoveryTargets({ fallbacks, backups, backupFailures }) {
+  if (backupFailures.length) {
+    throw new AggregateError(backupFailures.map(({ error }) => error), backupFailures.map(({ candidate, error }) =>
+      `Couldn't verify DeepSeek recovery for ${JSON.stringify(candidate.paths.settingsPath)} (backup directory ${JSON.stringify(candidate.paths.dataDir)}): ${error.message}`).join("; "));
+  }
+  if (backups.length > 1) {
+    throw new Error("Multiple DeepSeek backups target the same shared home. Use the original --config-path and --data-dir to resolve them individually.");
+  }
+  const [backed] = backups;
+  const backedName = backed && deepseekSettingsIdentity(backed.paths.settingsPath);
+  return [...backups, ...[...fallbacks].filter(([name]) => name !== backedName).map(([, target]) => target)];
+}
+
 /**
  * @param {HarnessContext} ctx
  */
@@ -143,6 +336,16 @@ export function hermesPathsFor(ctx) {
   return {
     configPath: hermesConfigPath(ctx.home, ctx.configPath),
     dataDir: hermesDataDir(ctx.home, ctx.dataDir),
+  };
+}
+
+/**
+ * @param {HarnessContext} ctx
+ */
+export function droidPathsFor(ctx) {
+  return {
+    settingsPath: droidSettingsPath(ctx.home, ctx.configPath),
+    dataDir: droidDataDir(ctx.home, ctx.dataDir),
   };
 }
 
@@ -160,6 +363,7 @@ const HOME_VALIDATION = {
   copilot: { fields: ["dbPath"], flag: "--db-path" },
   deepseek: { fields: ["configPath"], flag: "--config-path" },
   hermes: { fields: ["configPath"], flag: "--config-path" },
+  factory: { fields: ["configPath"], flag: "--config-path" },
 };
 
 /** The flag that sets each path-override field, for "re-run" hints. */
@@ -217,9 +421,21 @@ export function pathOverrideFlags(overrides) {
     .join(" ");
 }
 
+export function codexModelSwitchTarget(ctx, model) {
+  const flags = [];
+  const defaultHome = process.env.HOME || "";
+  if (ctx.home && (!defaultHome || path.resolve(ctx.home) !== path.resolve(defaultHome))) flags.push("--home");
+  if (ctx.configPath) flags.push("--config-path");
+  if (ctx.dataDir) flags.push("--data-dir");
+  const safeModel = /^[\w][\w./-]*$/.test(model);
+  const target = `\`nexus codex on --model ${safeModel ? model : "MODEL"}\``;
+  const options = flags.length ? ` with the same ${flags.map((flag) => `\`${flag}\``).join(", ")} values` : "";
+  return target + options + (safeModel ? "" : ", replacing MODEL with your chosen model");
+}
+
 /**
  * @param {HarnessContext} ctx
- * @param {"claude" | "opencode" | "codex" | "pi" | "cursor" | "vscode" | "copilot" | "deepseek" | "hermes"} harnessId
+ * @param {"claude" | "opencode" | "codex" | "pi" | "cursor" | "vscode" | "copilot" | "deepseek" | "hermes" | "factory"} harnessId
  */
 export function ensureHomeForHarness(ctx, harnessId) {
   const req = HOME_VALIDATION[harnessId] ?? HOME_VALIDATION.claude;

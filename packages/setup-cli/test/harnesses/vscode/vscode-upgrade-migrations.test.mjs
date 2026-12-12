@@ -17,8 +17,12 @@ import {
   migrateVscodeFirerouterOnUpgrade,
   migrateVscodeResponsesApiType,
   MAX_UPGRADE_PROFILE_BYTES,
+  migrateVscodeReasoningEffortOnUpgrade,
   migrateVscodeThinkingOnUpgrade,
+  planReasoningEffortBackfill,
   planThinkingBackfill,
+  vscodeReasoningEffortMigrationNote,
+  vscodeReasoningEffortSkippedNote,
   vscodeThinkingMigrationNote,
   vscodeThinkingSkippedNote,
 } from "../../../lib/harnesses/vscode/upgrade-migrations.mjs";
@@ -594,6 +598,68 @@ describe("migrateVscodeThinkingOnUpgrade", () => {
       await writeGlobalConfig(home, { harnesses: { vscode: { enabled: true, provider: "fireworks" } } });
       await writeModels(profilePath(home, "Code"), providerWith([buildModelEntry("accounts/fireworks/routers/glm-latest")]));
       assert.equal(await migrateVscodeThinkingOnUpgrade(home, { isRunning: () => false }), false);
+      assert.equal(await migrateVscodeReasoningEffortOnUpgrade(home, { isRunning: () => false }), false);
+    });
+  });
+
+  it("gives Fireworks rows missing the key their effort tiers and keeps explicit lists and other endpoints, then no-ops", async () => {
+    await inHome("vscode-effort-migrate-", async (home) => {
+      await writeGlobalConfig(home, { harnesses: { vscode: { enabled: true, provider: "fireworks" } } });
+      const vscodePath = profilePath(home, "Code");
+      const explicit = { ...legacyRow("example-model"), thinking: true, supportsReasoningEffort: ["low", "high"] };
+      const elsewhere = legacyRow("example-other", "https://other.example/v1");
+      const foundry = legacyRow("test-deployment", FOUNDRY_URL);
+      await writeModels(vscodePath, providerWith([
+        { ...legacyRow("deepseek-v4p1-flash"), thinking: true },
+        legacyRow("glm-latest"),
+        explicit,
+        elsewhere,
+        foundry,
+      ]));
+
+      assert.deepEqual(reported(await migrateVscodeReasoningEffortOnUpgrade(home, { isRunning: () => false })), { updated: 1, failed: [], stillResponses: [] });
+      const arr = await readJson(vscodePath);
+      assert.deepEqual(arr[0], userProvider());
+      assert.deepEqual(arr[1].models, [
+        { ...legacyRow("deepseek-v4p1-flash"), thinking: true, supportsReasoningEffort: ["low", "medium", "high", "max"], defaultReasoningEffort: "high" },
+        { ...legacyRow("glm-latest"), supportsReasoningEffort: ["low", "medium", "high"], defaultReasoningEffort: "high" },
+        explicit,
+        elsewhere,
+        foundry,
+      ]);
+
+      const after = await readFile(vscodePath, "utf8");
+      assert.equal(await migrateVscodeReasoningEffortOnUpgrade(home, { isRunning: () => false }), false);
+      assert.equal(await readFile(vscodePath, "utf8"), after);
+    });
+  });
+
+  it("planReasoningEffortBackfill leaves a file with no Nexus provider alone", () => {
+    assert.deepEqual(planReasoningEffortBackfill([userProvider()]), { next: null, stillResponses: false });
+  });
+
+  it("the effort notes name the picker and the profiles it couldn't reach", async () => {
+    assert.match(vscodeReasoningEffortMigrationNote({ updated: 1, failed: [], stillResponses: [] }), /Effort Level picker/);
+    assert.equal(vscodeReasoningEffortMigrationNote({ updated: 0, failed: [], stillResponses: [] }), "");
+    const failedNote = vscodeReasoningEffortMigrationNote({ updated: 0, failed: ["/tmp/example/chatLanguageModels.json"], stillResponses: [] });
+    assert.match(failedNote, /has no Effort Level picker/);
+    assert.equal(failedNote.includes("drops earlier reasoning"), false, failedNote);
+
+    await inHome("vscode-effort-migrate-running-", async (home) => {
+      await writeGlobalConfig(home, { harnesses: { vscode: { enabled: true, provider: "fireworks" } } });
+      const vscodePath = profilePath(home, "Code");
+      await writeModels(vscodePath, providerWith([legacyRow("glm-latest")]));
+      const original = await readFile(vscodePath, "utf8");
+      let skipped;
+      await assert.rejects(
+        migrateVscodeReasoningEffortOnUpgrade(home, { isRunning: () => true }),
+        (error) => {
+          skipped = error;
+          return error instanceof MigrationSkippedError;
+        },
+      );
+      assert.equal(await readFile(vscodePath, "utf8"), original);
+      assert.match(vscodeReasoningEffortSkippedNote(skipped), /while VS Code is open/);
     });
   });
 });

@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { inspectClaudeUpgradeState } from "../../lib/system/upgrade.mjs";
 import { keyExportArgv } from "../../lib/cli/path.mjs";
 import { claudeKeyHelperCommand } from "../../lib/harnesses/claude/key-helper.mjs";
+import { WINDOWS_NODE_ENV_CLEAR } from "../../lib/system/node-finder.mjs";
 import { GIT_BASH_SKIP, IS_WINDOWS, gitBashDir } from "../platform.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -60,7 +61,9 @@ const HEADERS = [
 // code, so a change to their shape reaches both sides of this test.
 const GENERATED_HELPERS = [
   claudeKeyHelperCommand("/home/u", { argv: (h, o) => keyExportArgv(h, { ...o, execPath: "/usr/bin/node" }), platform: "linux" }),
-  claudeKeyHelperCommand("/home/u", { argv: (h, o) => keyExportArgv(h, { ...o, execPath: "/usr/bin/node" }), platform: "win32" }),
+  // Windows paths, as keyExportArgv gives them there.
+  claudeKeyHelperCommand("C:\\Users\\u", { argv: () => ({ command: "C:\\Program Files\\nodejs\\node.exe", args: ["C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\u", "key", "export", "--stored-only"] }), platform: "win32" }),
+  claudeKeyHelperCommand("/home/u", { argv: (h, o) => keyExportArgv(h, { ...o, execPath: "/usr/bin/node", strict: true }), platform: "linux" }),
 ];
 
 const HELPERS = [
@@ -72,6 +75,13 @@ const HELPERS = [
   "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
   "/home/u/bin/user-helper /opt/nexus/bin/nexus-key-export.mjs key export",
   "/usr/bin/pass show synthetic",
+  // cmd.exe would expand %USERNAME% even inside the quotes: not Nexus's.
+  `${WINDOWS_NODE_ENV_CLEAR}"C:\\node.exe" "C:\\Users\\%USERNAME%\\nexus-key-export.mjs" key export --stored-only`,
+  // A command name cmd.exe splits at = (runs calc), and a quoted part joined to the next.
+  `${WINDOWS_NODE_ENV_CLEAR}calc=x/node.exe "C:\\nexus-key-export.mjs" key export --stored-only`,
+  `${WINDOWS_NODE_ENV_CLEAR}"C:\\node.exe""C:\\nexus-key-export.mjs" key export --stored-only`,
+  // cmd.exe reads ' as ordinary and ^ as an escape: not Nexus's either.
+  'set "NODE_OPTIONS=" & set "NODE_PATH=" & set "OPENSSL_CONF=" & set "OPENSSL_MODULES=" & set "OPENSSL_ENGINES=" & "C:\\node.exe" "C:\\nexus-key-export.mjs" --home \'C:\\a & calc &\' key export --stored-only',
   "/opt/managed-helper",
 ];
 const API_KEYS = [undefined, "fireconnect", "sk-synthetic"];

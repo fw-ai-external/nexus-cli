@@ -14,6 +14,8 @@ import {
 import { runHarnessForwardMigrations } from "../../lib/system/forward-migrations.mjs";
 import { withTempHome } from "../helpers.mjs";
 
+delete process.env.DSH_HOME;
+
 async function writeJsonFile(filePath, value) {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`);

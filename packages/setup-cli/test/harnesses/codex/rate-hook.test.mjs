@@ -922,7 +922,6 @@ describe("codex stateless /rate hook", () => {
         await chmod(keyFile, 0o644);
       }
       const beforeKeyStat = await stat(keyFile);
-      const beforeDirStat = await stat(nexusDir);
 
       const readKeyChild = (extraEnv = {}) => {
         const script = `

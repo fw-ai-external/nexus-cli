@@ -101,7 +101,7 @@ export const MISSING_AZURE_API_KEY_MESSAGE =
   "No Azure API key found. Run `nexus configure --provider azure --api-key <key>` "
   + `or export ${AZURE_API_KEY_ENV} with your Foundry key.`;
 
-export const FIREWORKS_KEY_AS_AZURE_MESSAGE =
+const FIREWORKS_KEY_AS_AZURE_MESSAGE =
   "The Azure API key cannot be a Fireworks key (fw_...). "
   + "Use the endpoint key from Microsoft Foundry.";
 

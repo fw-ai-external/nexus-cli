@@ -108,6 +108,17 @@ export const defaultPortFallback = (port, env = process.env) => port === CALLBAC
 /** The redirect_uri sent to the authorize page and the redeem for a listener on `port`. */
 export const webCallbackUri = (port) => (port === CALLBACK_PORT ? WEB_CALLBACK_URI : `http://localhost:${port}${WEB_CALLBACK_PATH}`);
 const AUTHORIZE_PATH = "/nexus/cli/authorize";
+
+function hostedDownloadToken(value, baseUrl) {
+  if (typeof value !== "string" || value.length > 16 * 1024 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(value)) return "";
+  try {
+    const url = new URL(baseUrl);
+    return ["https://app.fireworks.ai", "https://nexus.fireworks.ai"].includes(url.origin)
+      && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash ? value : "";
+  } catch {
+    return "";
+  }
+}
 const TOKEN_PATH = "/api/v2/nexus/cli/token";
 /** The token route's contract version this CLI speaks: 3 adds actions and paste-the-code. */
 export const PROTOCOL_VERSION = 3;
@@ -552,7 +563,7 @@ export function resetKeysUrlNoteForTests() {
  *   openBrowser: boolean, noOpen: boolean, open: (url: string) => Promise<boolean>,
  *   pasteCode: boolean, interactive: boolean, readCode: typeof readPastedCode,
  *   baseUrl: string, host: string, port: number, timeoutMs: number, completeTimeoutMs: number,
- *   portFallback?: boolean,
+ *   portFallback?: boolean, downloadToken?: string,
  * }} options
  *
  * `portFallback`: when `port` (18000) is taken, listen on a random free port
@@ -591,7 +602,7 @@ async function authorizeOnWebApp(options) {
 async function authorizeOnPort({
   action, keyId, accountHint, signup, redeem, fail, finish,
   onStatus, onEvent, openBrowser, noOpen, open, pasteCode, interactive, readCode,
-  baseUrl, host, port, timeoutMs, completeTimeoutMs,
+  baseUrl, host, port, timeoutMs, completeTimeoutMs, downloadToken,
 }) {
   host ??= await computerName();
   const redirectUri = pasteCode ? OOB_REDIRECT_URI : webCallbackUri(port);
@@ -610,6 +621,7 @@ async function authorizeOnPort({
       ...(signup && action === "signin" ? { screen_hint: "signup" } : {}),
       ...(accountHint ? { account_hint: accountHint } : {}),
       ...(action !== "signin" ? { action, key_id: keyId } : {}),
+      ...(downloadToken ? { dl_token: downloadToken } : {}),
     }).toString();
     return { verifier, state, url };
   };
@@ -860,6 +872,7 @@ export async function signInViaWebApp({
   open = openInBrowser,
   baseUrl = WEB_APP_URL,
   keyName = mintedKeyName(),
+  downloadToken,
   settle = async (redeemed) => ({ key: redeemed.key, keyId: redeemed.keyId, ...(redeemed.expiresAt ? { expiresAt: redeemed.expiresAt } : {}) }),
   finish = null,
   host = undefined,
@@ -870,7 +883,8 @@ export async function signInViaWebApp({
   completeTimeoutMs = COMPLETE_TIMEOUT_MS,
 } = {}) {
   const refresh = action === "refresh" && Boolean(keyId);
-  return authorizeOnWebApp({
+  const token = !refresh && !pasteCode && noOpen ? hostedDownloadToken(downloadToken, baseUrl) : "";
+  const result = await authorizeOnWebApp({
     action: refresh ? "refresh" : "signin",
     keyId: refresh ? keyId : "",
     // A refresh stays on the key's account.
@@ -881,7 +895,9 @@ export async function signInViaWebApp({
     finish,
     onStatus, onEvent, openBrowser, noOpen, open, pasteCode, interactive, readCode,
     baseUrl, host, port, timeoutMs, completeTimeoutMs, portFallback,
+    downloadToken: token,
   });
+  return token && result.ok ? { ...result, downloadTokenForwarded: true } : result;
 }
 
 /**

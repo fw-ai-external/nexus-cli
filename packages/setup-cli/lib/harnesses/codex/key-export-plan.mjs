@@ -5,8 +5,9 @@
  */
 import { spawn } from "node:child_process";
 import process from "node:process";
-import { SHELL_ONLY_KEY_STORE_ENV, withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
+import { withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
 import { keyExportArgv } from "../../cli/path.mjs";
+import { storedKeyNeedsShellEnv } from "../../keys/shell-env-probe.mjs";
 import { FIREWORKS_OPENAI_BASE_URL } from "../../fireworks/model-id.mjs";
 import { isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 import {
@@ -15,8 +16,8 @@ import {
   codexKeyExportBlocker,
   isNexusCodexKeyExportArgv,
 } from "./key-export.mjs";
-import { chatgptAppCodexCommand, codexBinaryVersion, installedCodexVersion, otherCodexDesktopApps } from "./stock-models.mjs";
-import { resolveHarnessCommandAsync } from "../../harness/detect.mjs";
+import { installedCodexDesktopVersions, installedCodexVersion } from "./stock-models.mjs";
+import { resolveHarnessCommand } from "../../harness/detect.mjs";
 
 /**
  * @typedef {{
@@ -164,49 +165,39 @@ export function runCodexKeyExport(keyExport, {
  * installed (an installed Codex whose version can't be read has ""). Never
  * rejects; under NEXUS_TEST=1 the command's version comes from
  * NEXUS_TEST_CODEX_VERSION and no desktop app is looked up. `otherApps` holds
- * the versions of the other desktop apps that share the config (the
+ * the versions of the desktop apps that share the config (the
  * standalone Codex app, Store and AppImage installs), "" for each whose
  * version can't be read.
  * @param {string} home
- * @param {{ env?: NodeJS.ProcessEnv, cliVersion?: typeof installedCodexVersion, cliCommand?: (home: string) => Promise<string>, appCommand?: typeof chatgptAppCodexCommand, otherApps?: typeof otherCodexDesktopApps, binaryVersion?: typeof codexBinaryVersion }} [deps]
+ * @param {{ env?: NodeJS.ProcessEnv, cliVersion?: typeof installedCodexVersion, cliCommand?: (home: string) => string, desktopVersions?: typeof installedCodexDesktopVersions }} [deps]
  */
 export async function installedCodexVersions(home, {
   env = process.env,
   cliVersion = installedCodexVersion,
-  cliCommand = (dir) => resolveHarnessCommandAsync("codex", dir),
-  appCommand = chatgptAppCodexCommand,
-  otherApps = otherCodexDesktopApps,
-  binaryVersion = codexBinaryVersion,
+  cliCommand = (dir) => resolveHarnessCommand("codex", dir, { env }),
+  desktopVersions = installedCodexDesktopVersions,
 } = {}) {
-  let cli = "";
+  const testing = env.NEXUS_TEST === "1";
+  let command = "";
   try {
-    cli = await cliVersion({ env, home });
+    if (!testing) command = cliCommand(home);
   } catch {
-    cli = "";
+    // Installation presence is best-effort.
   }
-  let cliInstalled = Boolean(cli);
-  if (!cliInstalled && env.NEXUS_TEST !== "1") {
-    try {
-      cliInstalled = Boolean(await cliCommand(home));
-    } catch {
-      cliInstalled = false;
-    }
-  }
-  let appBin = "";
+  let version = "";
   try {
-    appBin = env.NEXUS_TEST === "1" ? "" : appCommand(home);
+    version = await cliVersion({ env, command }) || "";
   } catch {
-    appBin = "";
+    // Keep a detected but unreadable install as unknown.
   }
-  const app = appBin ? await binaryVersion(appBin) : "";
-  let otherBins = [];
+  const cliVersions = command || version ? [version] : [];
+  let otherApps = [];
   try {
-    otherBins = env.NEXUS_TEST === "1" ? [] : otherApps(home);
+    if (!testing) otherApps = await desktopVersions({ env });
   } catch {
-    otherBins = [];
+    otherApps = [""];
   }
-  const others = await Promise.all(otherBins.map(async (bin) => (bin ? binaryVersion(bin) : "")));
-  return { cli, cliInstalled, app, appInstalled: Boolean(appBin), otherApps: others };
+  return { cliVersions, otherApps };
 }
 
 /**
@@ -222,7 +213,7 @@ export async function installedCodexVersions(home, {
  * key back into config.toml. The export is checked without shell-only key
  * store settings, and only the default config goes keyless (`defaultConfig`):
  * an upgrade re-points the export command there only. Never rejects.
- * @param {{ home: string, effectiveKey: string, baseUrl: string, keyless?: boolean, defaultConfig?: boolean, env?: NodeJS.ProcessEnv, versions?: typeof installedCodexVersions, runExport?: typeof runCodexKeyExport, argv?: typeof keyExportArgv, gatewayStatus?: typeof gatewayKeyExportStatus }} options
+ * @param {{ home: string, effectiveKey: string, baseUrl: string, keyless?: boolean, defaultConfig?: boolean, env?: NodeJS.ProcessEnv, versions?: typeof installedCodexVersions, runExport?: typeof runCodexKeyExport, argv?: typeof keyExportArgv, gatewayStatus?: typeof gatewayKeyExportStatus, readStoredWith?: import("../../keys/shell-env-probe.mjs").readStoredKeyInChild }} options
  * @returns {Promise<CodexKeyExportPlan>}
  */
 export async function planCodexKeyExport({
@@ -236,6 +227,7 @@ export async function planCodexKeyExport({
   runExport = runCodexKeyExport,
   argv = keyExportArgv,
   gatewayStatus = gatewayKeyExportStatus,
+  readStoredWith = undefined,
 }) {
   if (env[CODEX_KEY_EXPORT_ENV] === "0") return { keyExport: null, blocker: "disabled" };
   if (!defaultConfig) return { keyExport: null, blocker: "custom" };
@@ -262,8 +254,9 @@ export async function planCodexKeyExport({
   const launchEnv = withoutShellKeyStoreEnv(env);
   const stored = await exported(launchEnv);
   if (stored !== wanted) {
-    const shellOnly = SHELL_ONLY_KEY_STORE_ENV.some((name) => env[name] !== undefined)
-      && (await exported(env)) === wanted;
+    // The export drops the shell-only settings itself, so a second run with
+    // them can't tell: read the key directly, with and without them.
+    const shellOnly = await storedKeyNeedsShellEnv({ home, expected: wanted, env, readWith: readStoredWith });
     return { keyExport: null, blocker: shellOnly ? "shellenv" : "unstored" };
   }
   let status = "unknown";

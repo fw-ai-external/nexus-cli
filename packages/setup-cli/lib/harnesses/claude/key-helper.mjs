@@ -26,9 +26,16 @@ import path from "node:path";
 import process from "node:process";
 import { keyExportArgv } from "../../cli/path.mjs";
 import { exportFireworksApiKey } from "../../keys/export-key.mjs";
+import { storedKeyNeedsShellEnv } from "../../keys/shell-env-probe.mjs";
 import { SHELL_ONLY_KEY_STORE_ENV, withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
-import { NODE_FINDER_SHELL, nodeFinderStrictHasNode, parseNodeFinderArgv } from "../../system/node-finder.mjs";
-import { shellWords } from "../../system/shell-words.mjs";
+import {
+  NODE_FINDER_SHELL,
+  WINDOWS_NODE_ENV_CLEAR,
+  nodeFinderStrictHasNode,
+  parseNodeFinderArgv,
+  withoutWindowsNodeEnvClear,
+} from "../../system/node-finder.mjs";
+import { WINDOWS_BARE_WORD, shellWords, windowsHelperWords } from "../../system/shell-words.mjs";
 import {
   claudeFireworksKeyFrom,
   fireworksHostnameFromBaseUrl,
@@ -74,7 +81,7 @@ const HELPER_RUN_TIMEOUT_MS = 10_000;
 const HELPER_MAX_OUTPUT_BYTES = 16 * 1024;
 
 /**
- * @typedef {"" | "off" | "disabled" | "unsupported" | "platform" | "anthropic-credential" | "own-helper" | "env-credential" | "claude-login" | "unstored" | "shellenv" | "command" | "unverified"} ClaudeKeyHelperBlocker
+ * @typedef {"" | "off" | "disabled" | "anthropic-credential" | "own-helper" | "env-credential" | "claude-login" | "unstored" | "shellenv" | "command" | "unverified"} ClaudeKeyHelperBlocker
  * @typedef {{ command: string, blocker: ClaudeKeyHelperBlocker, signedIn?: boolean }} ClaudeKeyHelperPlan
  */
 
@@ -113,10 +120,12 @@ function strictKeyExportArgv(home, options = {}) {
  * the absolute Node, so it works where Claude Code runs it without `node` on
  * PATH. Outside Windows that Node is reached through the node finder
  * (`/bin/sh -c <script> <node> …`, see node-finder.mjs), so removing that
- * Node version doesn't break Claude Code. Claude Code hands the string to a
- * shell, so each argument is quoted to read the same in sh and cmd.exe where
- * it can be, and POSIX-quoted otherwise. "" when a path can't be quoted for
- * Windows (the caller keeps the key in settings.json then).
+ * Node version doesn't break Claude Code. On Windows, where Claude Code runs
+ * it through cmd.exe, it starts with WINDOWS_NODE_ENV_CLEAR instead. Claude
+ * Code hands the string to a shell, so each argument is quoted to read the
+ * same in sh and cmd.exe where it can be, and POSIX-quoted otherwise. "" when
+ * a path can't be quoted for Windows (the caller keeps the key in
+ * settings.json then).
  * @param {string} home
  * @param {{ argv?: typeof keyExportArgv, platform?: NodeJS.Platform }} [deps]
  */
@@ -124,8 +133,12 @@ export function claudeKeyHelperCommand(home, { argv = strictKeyExportArgv, platf
   const { command, args } = argv(home, { platform });
   const words = [command, ...args];
   if (words.some((word) => !word)) return "";
-  if (words.every((word) => PLAIN_ARG.test(word) || doubleQuotable(word))) {
-    return words.map((word) => (PLAIN_ARG.test(word) ? word : `"${word}"`)).join(" ");
+  // cmd.exe splits a bare word at = , ; and reads / as a switch, so on
+  // Windows only WINDOWS_BARE_WORD stays bare; the rest is double-quoted.
+  const bare = platform === "win32" ? WINDOWS_BARE_WORD : PLAIN_ARG;
+  if (words.every((word) => bare.test(word) || doubleQuotable(word))) {
+    const quoted = words.map((word) => (bare.test(word) ? word : `"${word}"`)).join(" ");
+    return platform === "win32" ? `${WINDOWS_NODE_ENV_CLEAR}${quoted}` : quoted;
   }
   return platform === "win32" ? "" : words.map((word) => (PLAIN_ARG.test(word) ? word : posixQuote(word))).join(" ");
 }
@@ -133,14 +146,19 @@ export function claudeKeyHelperCommand(home, { argv = strictKeyExportArgv, platf
 /**
  * The parts of an apiKeyHelper command string: the Node it names, the
  * export's own arguments (entry script first), and whether it goes through
- * the node finder, with the finder script's text ("" for the direct form).
+ * the node finder, with the finder script's text (WINDOWS_NODE_ENV_CLEAR for
+ * the Windows form, "" for the direct one).
  * null for an empty or unreadable command.
  * @param {unknown} command
  * @returns {{ finder: boolean, script: string, node: string, entry: string[] } | null}
  */
 export function claudeKeyHelperParts(command) {
-  const words = typeof command === "string" ? shellWords(command.trim()) : null;
+  const text = typeof command === "string" ? command.trim() : "";
+  // The Windows form: WINDOWS_NODE_ENV_CLEAR, then Node and its arguments.
+  const windows = withoutWindowsNodeEnvClear(text);
+  const words = windows !== null ? windowsHelperWords(windows) : shellWords(text);
   if (!words?.length) return null;
+  if (windows !== null) return { finder: false, script: WINDOWS_NODE_ENV_CLEAR, node: words[0], entry: words.slice(1) };
   const finder = parseNodeFinderArgv(words[0], words.slice(1));
   // parseNodeFinderArgv checked words[1] is "-c" and words[2] the script.
   return finder
@@ -155,14 +173,17 @@ export const CLAUDE_KEY_HELPER_NO_STORED_KEY =
 /**
  * Why Claude Code can't run Nexus's apiKeyHelper `command` on this machine,
  * or "": its shell, its Nexus script, or every Node it could use is gone.
- * File checks only. For status.
+ * File checks only. For status. `harness` and `repair` name another harness
+ * that runs the same helper (Factory Droid).
  * @param {string} command
- * @param {{ isExecutable?: (file: string) => boolean, exists?: (file: string) => boolean, hasNode?: typeof nodeFinderStrictHasNode }} [deps]
+ * @param {{ isExecutable?: (file: string) => boolean, exists?: (file: string) => boolean, hasNode?: typeof nodeFinderStrictHasNode, harness?: string, repair?: string }} [deps]
  */
 export function claudeKeyHelperProblem(command, {
   isExecutable = isExecutableFile,
   exists = existsSync,
   hasNode = nodeFinderStrictHasNode,
+  harness = "Claude Code",
+  repair = "nexus claude on",
 } = {}) {
   const parts = claudeKeyHelperParts(command);
   // Only the lean exporter `on` writes: an older `nexus … key export` helper
@@ -179,7 +200,7 @@ export function claudeKeyHelperProblem(command, {
     reason = "no Node.js is installed to run it";
   }
   return reason
-    ? `Claude Code can't fetch your Fireworks key from Nexus: ${reason}. Run \`nexus claude on\` to repair it.`
+    ? `${harness} can't fetch your Fireworks key from Nexus: ${reason}. Run \`${repair}\` to repair it.`
     : "";
 }
 
@@ -324,10 +345,7 @@ export function claudeKeyHelperOverSignIn(state, env = process.env) {
 /**
  * Why the helper must not be used whatever the key store holds: not opted in
  * ("off": no NEXUS_CLAUDE_KEY_HELPER=1 and no helper set up already),
- * opted out ("disabled"), on Windows ("platform" when opted in, else
- * "unsupported": Node starts there without clearing NODE_OPTIONS, which a
- * project's settings could use to load code next to the key store), or an
- * Anthropic credential of the user's own that
+ * opted out ("disabled"), or an Anthropic credential of the user's own that
  * the helper would outrank (see the module comment). "" when none applies.
  * `settings` are the live Claude Code settings: an Anthropic OAuth token in
  * their env, or an apiKeyHelper of the user's own added since `on` first
@@ -338,7 +356,6 @@ export function claudeKeyHelperOverSignIn(state, env = process.env) {
  *   current?: boolean,
  *   settings?: Record<string, any>,
  *   state?: { managedApiKeyHelper?: string },
- *   platform?: NodeJS.Platform,
  * }} options `current`: opted in already (a helper set up, or the saved choice)
  * @returns {ClaudeKeyHelperBlocker}
  */
@@ -348,15 +365,10 @@ export function claudeKeyHelperBlocker({
   current = false,
   settings = {},
   state = {},
-  platform = process.platform,
 }) {
   const choice = env[CLAUDE_KEY_HELPER_ENV];
   if (choice === "0") return "disabled";
-  const optedIn = choice === "1" || choice === "always" || current;
-  // No launcher there clears Node's code-loading settings the way the POSIX
-  // node finder does, so the key stays in the header (as before).
-  if (platform === "win32") return optedIn ? "platform" : "unsupported";
-  if (!optedIn) return "off";
+  if (choice !== "1" && choice !== "always" && !current) return "off";
   if (present(nativeAuth.anthropicApiKey) || present(nativeAuth.anthropicAuthToken)) {
     return "anthropic-credential";
   }
@@ -403,8 +415,6 @@ export function claudeKeyHelperNote(blocker) {
     case "own-helper":
     case "env-credential":
       return `${kept}: Nexus's key lookup would override the Anthropic key or apiKeyHelper Claude Code already uses.`;
-    case "platform":
-      return `${kept}: Nexus's key lookup isn't available on Windows yet.`;
     case "unstored":
       return `${kept}: Nexus's key store doesn't hold this key. Run \`nexus login\`, then \`nexus claude on\`.`;
     case "shellenv":
@@ -466,11 +476,11 @@ export async function planClaudeKeyHelper({
   loginPresent = claudeAiLoginPresent,
   overSignIn = false,
   settingsPath = "",
-  platform = process.platform,
+  readStoredWith = undefined,
 }) {
   const none = (blocker) => ({ command: "", blocker });
   try {
-    const blocker = claudeKeyHelperBlocker({ nativeAuth, env, current, settings, state, platform });
+    const blocker = claudeKeyHelperBlocker({ nativeAuth, env, current, settings, state });
     if (blocker) return none(blocker);
     const signedIn = await loginPresent(home, { settingsPath, env });
     if (signedIn && !overSignIn) return none("claude-login");
@@ -488,8 +498,9 @@ export async function planClaudeKeyHelper({
     if (await runHelper(helper, { env: withoutShellKeyStoreEnv(env) }) === stored) {
       return signedIn ? { command: helper, blocker: "", signedIn: true } : { command: helper, blocker: "" };
     }
-    const shellOnly = SHELL_ONLY_KEY_STORE_ENV.some((name) => env[name] !== undefined)
-      && await runHelper(helper, { env }) === stored;
+    // The export drops the shell-only settings itself, so a second run with
+    // them can't tell: read the key directly, with and without them.
+    const shellOnly = await storedKeyNeedsShellEnv({ home, expected: stored, env, readWith: readStoredWith });
     return none(shellOnly ? "shellenv" : "unverified");
   } catch {
     return none("command");

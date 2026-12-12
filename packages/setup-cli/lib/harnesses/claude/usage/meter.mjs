@@ -78,7 +78,6 @@ class Dashboard {
     fullscreen = true, stream = process.stdout, agentLabel = "", keyHint = DEFAULT_KEY_HINT,
     sessionLabel = "", harnessName = "", creditIndicator = null,
   } = {}) {
-    this.path = filePath;
     this.index = index;
     this.stream = stream;
     this.fullscreen = fullscreen && COLOR;
@@ -94,7 +93,6 @@ class Dashboard {
     this.agentLabel = agentLabel;
     this.keyHint = keyHint;
     this.creditIndicator = creditIndicator;
-    this.locked = false;
     this.armed = filePath == null;
     this.tick = 0;
     // Live agents pane: a snapshot the caller refreshes, plus which row the
@@ -189,12 +187,10 @@ class Dashboard {
     // collapses into a single bucket and the meter under-reports.
     //
     // The token-signature fallback is scoped to the CURRENT TURN. `seen` lives
-    // for the whole session, so a global signature made two id-less calls in
-    // different turns collide on the same key — and since the tie rule keeps
-    // the first, the later call was dropped outright. Two all-zero interrupts
-    // counted as one; worse, two genuinely billable calls that happened to
-    // match token-for-token silently lost one. Repeated content blocks only
-    // ever share a turn, so per-turn scoping still dedupes what it must.
+    // for the whole session, so a global signature would make two id-less
+    // calls in different turns collide, and the tie rule would drop the later
+    // one, even when both are billable. Repeated content blocks only ever
+    // share a turn, so per-turn scoping still dedupes what it must.
     const key = msg.id
       || `t${this.cur.no}:${[
         u.input_tokens,
@@ -502,7 +498,6 @@ export async function runUsageMeter({
     ...(keyHint ? { keyHint } : {}),
   });
   const reader = createRecordReader(translate && (() => translate(filePath)), { onFailure: (error) => { db.failure = error; } });
-  db.locked = true;
   // Caller-owned so the keys that move the pane cursor (read outside the meter)
   // and the rows the meter draws are the same object — no state to sync.
   if (agentPane && !usePlain) db.agents = agentPane;

@@ -256,7 +256,7 @@ describe("encrypted key store that the current master key cannot decrypt", () =>
 /** Run the real CLI as a separate process in the temp HOME. */
 function runCli(home, args, env, input = "") {
   const childEnv = { ...process.env, HOME: home, ...env };
-  for (const key of ["NEXUS_SECRET_STORE", "FIREWORKS_API_KEY", "TS_KEYRING_BACKEND"]) {
+  for (const key of ["NEXUS_SECRET_STORE", "FIREWORKS_API_KEY", "TS_KEYRING_BACKEND", "DSH_HOME"]) {
     delete childEnv[key];
   }
   const res = spawnSync(process.execPath, [CLI, ...args], { env: childEnv, encoding: "utf8", input, timeout: 30_000 });

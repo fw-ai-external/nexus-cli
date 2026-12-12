@@ -6,10 +6,10 @@ import { accent } from "../../ui/term.mjs";
 import { muted, primary, symbols } from "../../ui.mjs";
 import { printBoolField, printField, printSectionHeader } from "../../harness/status-display.mjs";
 import { harnessModelAccess } from "../../harness/engine.mjs";
+import { codexModelSwitchTarget } from "../../harness/context.mjs";
 import {
-  formatBlockedModelsStatusNote,
+  formatModelAccessStatusNote,
   formatModelAccessUncheckedNote,
-  staleCatalogDate,
 } from "../../fireworks/model-access.mjs";
 import { warn } from "../../ui.mjs";
 import { listHarnesses } from "../../harness/registry.mjs";
@@ -208,7 +208,7 @@ export async function runStatusCommand(ctx) {
     console.log("");
     printSectionHeader("Harnesses");
     printHarnessRows(rows);
-    printBlockedModelLines(summary.perHarness, adapters);
+    printBlockedModelLines(summary.perHarness, adapters, home);
     printResidencyMismatchLines(summary.perHarness, adapters, residency);
     printKeyFetchProblemLines(summary.perHarness);
   }
@@ -359,19 +359,19 @@ function printStorage(summary, source) {
  * account's served catalog doesn't list, and a muted line for a routed
  * harness whose models couldn't be checked.
  * @param {Array<{ id: string, modelAccess?: import("../../fireworks/model-access.mjs").ModelAccessReport | null }>} perHarness
- * @param {Array<{ id: string, modelAccessAdvice?: string }>} [adapters] advice when `on` isn't the fix
+ * @param {Array<{ id: string, modelAccessAdvice?: string }>} adapters advice when `on` isn't the fix
+ * @param {string} home
  */
-function printBlockedModelLines(perHarness, adapters = []) {
+function printBlockedModelLines(perHarness, adapters, home) {
   const lines = [];
   const adviceById = new Map(adapters.map((a) => [a.id, a.modelAccessAdvice]));
   for (const h of perHarness) {
     const report = h.modelAccess;
-    if (report?.blocked?.length) {
-      const advice = adviceById.get(h.id);
-      const note = formatBlockedModelsStatusNote(h.id, report.blocked, {
-        ...(advice ? { advice } : {}),
-        asOf: staleCatalogDate(report),
-      });
+    const note = formatModelAccessStatusNote(h.id, report, {
+      advice: adviceById.get(h.id),
+      ...(h.id === "codex" ? { codexRecoveryTarget: codexModelSwitchTarget({ home }, "auto") } : {}),
+    });
+    if (note) {
       lines.push(warn(`${h.id}: ${note}`));
     } else if (formatModelAccessUncheckedNote(report)) {
       lines.push(muted(`${h.id}: ${formatModelAccessUncheckedNote(report)}`));

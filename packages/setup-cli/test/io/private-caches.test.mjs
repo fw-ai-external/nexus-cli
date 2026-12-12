@@ -44,7 +44,7 @@ afterEach(async () => {
 for (const [name, persist] of [
   ["catalog-cache.json", () => cacheServerlessCatalogSnapshot({ entries: [] })],
   ["list-price-cache.json", () => setListPriceCacheRates({}, { persist: true })],
-  ["codex-stock-models.json", () => refreshCodexStockModels({ codexHome: path.join(home, ".codex") })],
+  ["codex-stock-models.json", () => refreshCodexStockModels({ home })],
   ["codex-served-models.json", persistServedModels],
 ]) {
   test(`${name} replaces a symlink leaf privately and leaves its target untouched`, { skip: process.platform === "win32" }, async () => {

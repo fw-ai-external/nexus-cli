@@ -3,36 +3,28 @@
  *
  * `codex debug models` prints the catalog Codex would load, in the same format
  * as `model_catalog_json`. Nexus's `model_catalog_json` replaces that
- * list and stops Codex refreshing it, so the command runs in a throwaway
- * CODEX_HOME whose `auth.json` is a symlink or hard link to the user's.
- * In-place token refreshes update the real file. If neither link is available,
- * the probe runs signed out; credentials are never copied. It runs the newer
- * of the `codex` command and the ChatGPT app's own Codex (macOS and Windows),
- * since an older Codex is sent a list without the newest models.
- * Signed in, Codex lists what the account can use; signed out, or with
- * keyring-stored auth (keyed by CODEX_HOME), it lists the models bundled with
- * that Codex release, and `--bundled` is the fallback when the refresh fails.
+ * list and stops Codex refreshing it. The probe reads only bundled models
+ * from a known installation, with an empty home and no inherited credentials.
  * Visible rows are cached on disk so `--model` checks and catalog pruning
  * read them synchronously.
  */
-import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { writeFileAtomicSync } from "../../io/atomic-write.mjs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { ensureCacheParent, scopedCacheFilePath } from "../../fireworks/serverless-catalog-cache.mjs";
-import { findCommand, harnessCommandEnv, resolveHarnessCommandAsync } from "../../harness/detect.mjs";
+import { commandFallbackDirs, findCommand } from "../../harness/detect.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
-import { isAbsoluteWindowsPath, safeCommand, windowsPathEntries } from "../../system/win-command.mjs";
+import { isAbsoluteWindowsPath, windowsSystem32 } from "../../system/win-command.mjs";
 
 const RUN_TIMEOUT_MS = 10_000;
-// However many codex candidates there are, the signed-in pass and the bundled
-// pass each get one budget, shared across their attempts.
-const SIGNED_IN_BUDGET_MS = 20_000;
-const BUNDLED_BUDGET_MS = 10_000;
+const BUNDLED_BUDGET_MS = 20_000;
 // The newest app copy plus one leftover is enough to stand in for a broken one.
 const APP_COPIES_TRIED = 2;
+// GID 80 is the admin group on every macOS release.
+const MACOS_ADMIN_GID = 80;
 
 /** @typedef {{ slug: string, display_name?: string, input_modalities?: string[], [field: string]: unknown }} CodexCatalogRow */
 
@@ -61,45 +53,191 @@ function removeDir(dir) {
   try {
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   } catch {
-    // A leftover temp dir holds only a link, never a credential copy.
+    // Best-effort cleanup.
   }
+}
+
+function trustedOwner(uid) {
+  return uid === 0 || uid === process.getuid?.();
+}
+
+function installationHome() {
+  try {
+    return os.userInfo().homedir;
+  } catch {
+    return "";
+  }
+}
+
+function trustedWritePermissions(info, platform) {
+  if (!(info.mode & 0o022)) return true;
+  // macOS admins already have privileged control of root-owned app directories.
+  return platform === "darwin" && info.isDirectory() && info.uid === 0 && info.gid === MACOS_ADMIN_GID
+    && !(info.mode & 0o002);
+}
+
+function trustedAncestry(anchor, platform) {
+  const root = path.parse(anchor).root;
+  let dir = root;
+  for (const part of ["", ...path.relative(root, anchor).split(path.sep).filter(Boolean)]) {
+    dir = path.join(dir, part);
+    const info = lstatSync(dir);
+    if (!info.isDirectory() || !trustedOwner(info.uid)) return false;
+    // A sticky directory still protects the next component if it has a trusted owner.
+    if (!(info.mode & 0o1000) && !trustedWritePermissions(info, platform)) return false;
+  }
+  return true;
+}
+
+const MACOS_READ_ACL_PERMISSIONS = new Set([
+  "read", "list", "search", "execute", "readattr", "readextattr", "readsecurity",
+]);
+
+function trustedMacosAcls(file) {
+  const paths = [file];
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    paths.push(dir);
+    if (path.dirname(dir) === dir) break;
+  }
+  const output = execFileSync("/bin/ls", ["-ledqn", "--", ...paths], {
+    encoding: "utf8",
+    env: { LC_ALL: "C" },
+    timeout: 1000,
+  });
+  let listed = 0;
+  let needsEntry = false;
+  for (const line of output.trimEnd().split("\n")) {
+    const mode = /^[d-][rwxstST-]{9}([+@]?)\s/.exec(line);
+    if (mode) {
+      if (needsEntry) return false;
+      listed++;
+      needsEntry = mode[1] === "+";
+      continue;
+    }
+    const entry = /^\s+\d+: .+ (allow|deny) ([a-z_,]+)$/.exec(line);
+    if (!listed || !entry) return false;
+    if (entry[1] === "allow" && !entry[2].split(",").every((permission) => MACOS_READ_ACL_PERMISSIONS.has(permission))) {
+      return false;
+    }
+    needsEntry = false;
+  }
+  return listed === paths.length && !needsEntry;
+}
+
+function trustedFile(file, anchor, platform, executable = true) {
+  if (!path.isAbsolute(anchor) || !path.isAbsolute(file)) return "";
+  try {
+    const relative = path.relative(anchor, file);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return "";
+    let expected = realpathSync(anchor);
+    if (platform !== "win32" && !trustedAncestry(expected, platform)) return "";
+    for (const part of relative.split(path.sep)) {
+      expected = path.join(expected, part);
+      const actual = realpathSync(expected);
+      if (path.relative(expected, actual)) return "";
+      if (platform !== "win32") {
+        const info = statSync(actual);
+        if (!trustedOwner(info.uid) || !trustedWritePermissions(info, platform)) return "";
+      }
+    }
+    if (!statSync(expected).isFile()) return "";
+    if (executable && platform !== "win32") accessSync(expected, constants.X_OK);
+    if (process.platform === "darwin" && !trustedMacosAcls(expected)) return "";
+    return expected;
+  } catch {
+    return "";
+  }
+}
+
+function homebrewCodex(file, prefix, root) {
+  try {
+    const target = realpathSync(file);
+    const cask = path.join(realpathSync(root), path.relative(root, prefix), "Caskroom", "codex");
+    return trustedFile(target, cask, "darwin");
+  } catch {
+    return "";
+  }
+}
+
+function npmCodexAtPrefix(prefix, platform, anchor = prefix) {
+  const cpu = { x64: "x86_64", arm64: "aarch64" }[process.arch];
+  const targetOs = { linux: "unknown-linux-musl", darwin: "apple-darwin", win32: "pc-windows-msvc" }[platform];
+  if (!cpu || !targetOs) return null;
+  const modules = path.join(prefix, platform === "win32" ? "" : "lib", "node_modules");
+  const pkg = path.join(modules, "@openai", "codex");
+  const launcher = trustedFile(path.join(pkg, "bin", "codex.js"), anchor, platform, false);
+  if (!launcher) return null;
+  const canonicalPkg = path.dirname(path.dirname(launcher));
+  const platformPackage = `codex-${platform}-${process.arch}`;
+  const canonicalAnchor = realpathSync(anchor);
+  let vendor = path.join(canonicalPkg, "vendor");
+  const metadata = [path.join(canonicalPkg, "node_modules"), path.dirname(path.dirname(canonicalPkg))]
+    .map((dir) => path.join(dir, "@openai", platformPackage, "package.json"))
+    .find(existsSync);
+  if (metadata) {
+    if (!trustedFile(metadata, canonicalAnchor, platform, false)) return null;
+    vendor = path.join(path.dirname(metadata), "vendor");
+  }
+  const exe = platform === "win32" ? "codex.exe" : "codex";
+  const candidates = ["bin", "codex"].map((dir) => path.join(vendor, `${cpu}-${targetOs}`, dir, exe)).filter(existsSync);
+  const bin = candidates.length === 1 && trustedFile(candidates[0], canonicalAnchor, platform);
+  return bin ? { bin, launcher } : null;
+}
+
+export function installedNpmCodexCommand(installPrefix, platform = process.platform) {
+  if (process.platform === "win32" || !path.isAbsolute(installPrefix)) return null;
+  return npmCodexAtPrefix(installPrefix, platform);
+}
+
+function installedCodexCommands(home, { platform = process.platform, root = path.parse(home).root, installPrefix } = {}) {
+  // Node's POSIX mode and ownership checks cannot establish trust in a Windows ACL.
+  if (process.platform === "win32") return [];
+  const bins = [];
+  const brewDirs = new Set([path.join(root, "opt", "homebrew", "bin"), path.join(root, "usr", "local", "bin")]);
+  const nodePrefix = path.dirname(path.dirname(process.execPath));
+  const nvmRoot = path.join(home, ".nvm", "versions", "node");
+  if (installPrefix !== undefined) return [installedNpmCodexCommand(installPrefix, platform)].filter(Boolean);
+  if (platform !== "win32" && path.dirname(nodePrefix) === nvmRoot) {
+    const npm = npmCodexAtPrefix(nodePrefix, platform, home);
+    if (npm) bins.push(npm);
+  }
+  for (const dir of commandFallbackDirs(home, { platform, root, env: {} })) {
+    const relative = path.relative(home, dir);
+    const anchor = !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`) ? home : root;
+    const file = path.join(dir, platform === "win32" ? "codex.exe" : "codex");
+    const native = trustedFile(file, anchor, platform)
+      || (platform === "darwin" && brewDirs.has(dir) ? homebrewCodex(file, path.dirname(dir), root) : "");
+    if (native) bins.push({ bin: native });
+    const npm = npmCodexAtPrefix(platform === "win32" ? dir : path.dirname(dir), platform, anchor);
+    if (npm) bins.push(npm);
+  }
+  return bins;
 }
 
 /**
  * The `codex` the ChatGPT app ships, or "". The app puts no `codex` on PATH,
- * so without this a machine with only the app never reads the account's own
- * list, and the picker falls back to a fixed one (one model per GPT family,
- * no account-only models, no Codex effort tiers).
+ * so an app-only installation needs its own lookup for bundled models.
  * @param {string} home
- * @param {{ platform?: string, root?: string, env?: NodeJS.ProcessEnv }} [options] `root` prefixes /Applications, as in detect.mjs
+ * @param {{ platform?: string, root?: string }} [options] `root` prefixes /Applications, as in detect.mjs
  */
 export function chatgptAppCodexCommand(home, options = {}) {
   return chatgptAppCodexCommands(home, options)[0] ?? "";
 }
 
 /**
- * Every runnable `codex` the ChatGPT app has, preferred first: on macOS the
- * one in its bundle; on Windows each extracted copy, newest first, so an
- * older copy can stand in when the newest won't run.
+ * The trusted `codex` bundled with the ChatGPT app on macOS, if present.
+ * Windows probing is disabled until installation ACLs can be verified.
  * @param {string} home
- * @param {{ platform?: string, root?: string, env?: NodeJS.ProcessEnv }} [options]
+ * @param {{ platform?: string, root?: string }} [options]
  * @returns {string[]}
  */
-export function chatgptAppCodexCommands(home, { platform = process.platform, root = "/", env = process.env } = {}) {
-  if (platform === "win32") return windowsAppCodexCommands(home, env);
+export function chatgptAppCodexCommands(home, { platform = process.platform, root = "/" } = {}) {
+  if (process.platform === "win32") return [];
+  if (platform === "win32") return windowsAppCodexCommands(home);
   if (platform !== "darwin") return [];
-  for (const apps of [path.join(root, "Applications"), path.join(home, "Applications")]) {
-    const candidate = path.join(apps, "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
-    try {
-      if (statSync(candidate).isFile()) {
-        accessSync(candidate, constants.X_OK);
-        return [candidate];
-      }
-    } catch {
-      // Not installed here; try the next location.
-    }
-  }
-  return [];
+  const candidate = path.join(root, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+  const bin = trustedFile(candidate, root, platform);
+  return bin ? [bin] : [];
 }
 
 // A finished extraction dir is named by a hex hash; `.staging-*` dirs are
@@ -120,20 +258,18 @@ const WINDOWS_APP_CODEX_DIR_RE = /^[0-9a-f]+$/i;
  * time, so this is build order. After a rollback a leftover newer build sorts
  * first, which is also what the version rule would pick.
  * @param {string} home
- * @param {NodeJS.ProcessEnv} env
  * @returns {string[]}
  */
-function windowsAppCodexCommands(home, env) {
+function windowsAppCodexCommands(home) {
   try {
-    // A relative LOCALAPPDATA would resolve against the current directory.
-    const local = env.LOCALAPPDATA?.trim();
-    const localAppData = local && isAbsoluteWindowsPath(local) ? local : path.join(home, "AppData", "Local");
+    const localAppData = path.join(home, "AppData", "Local");
     const binDir = path.join(localAppData, "OpenAI", "Codex", "bin");
     const copies = [];
     const entries = readdirSync(binDir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory() || !WINDOWS_APP_CODEX_DIR_RE.test(entry.name)) continue;
-      const file = path.join(binDir, entry.name, "codex.exe");
+      const file = trustedFile(path.join(binDir, entry.name, "codex.exe"), home, "win32");
+      if (!file) continue;
       try {
         const info = statSync(file);
         if (info.isFile()) copies.push({ file, mtimeMs: info.mtimeMs });
@@ -156,9 +292,9 @@ function windowsAppCodexCommands(home, env) {
 }
 
 /**
- * The other desktop apps that read Codex's config.toml: the bundled `codex`
- * of each, or "" for one installed whose binary isn't known (its version
- * then can't be checked). macOS: the standalone Codex app and every ChatGPT
+ * The desktop apps that read Codex's config.toml: the bundled `codex`
+ * of each, or "" for one installed whose binary can't be trusted or located.
+ * macOS: the standalone Codex app and every ChatGPT
  * app copy (/Applications and ~/Applications). Windows: the OpenAI Store
  * packages and Codex's own installer path. Linux: the `chatgpt` command and
  * ChatGPT or Codex AppImages and /opt installs. Mirrors the Codex install
@@ -167,7 +303,8 @@ function windowsAppCodexCommands(home, env) {
  * @param {{ platform?: string, root?: string, env?: NodeJS.ProcessEnv }} [options] `root` prefixes system folders, as in detect.mjs
  * @returns {string[]}
  */
-export function otherCodexDesktopApps(home, { platform = process.platform, root = "/", env = process.env } = {}) {
+export function codexDesktopApps(home, { platform = process.platform, root = "/", env = process.env } = {}) {
+  if (!home && (platform === "linux" || platform === "win32")) return [];
   const found = [];
   const entries = (dir) => {
     try {
@@ -177,29 +314,34 @@ export function otherCodexDesktopApps(home, { platform = process.platform, root 
     }
   };
   if (platform === "darwin") {
-    for (const [apps, name] of [path.join(root, "Applications"), path.join(home, "Applications")]
+    const systemApps = path.join(root, "Applications");
+    const appDirs = new Set([systemApps, ...(home ? [path.join(home, "Applications")] : [])]);
+    for (const [apps, name] of [...appDirs]
       .flatMap((dir) => ["Codex.app", "ChatGPT.app"].map((app) => [dir, app]))) {
       const app = path.join(apps, name);
       if (!existsSync(app)) continue;
+      if (process.platform === "win32" || apps !== systemApps) {
+        found.push("");
+        continue;
+      }
       const bin = ["codex-cli/bin/codex", "codex", "bin/codex"]
         .map((rel) => path.join(app, "Contents", "Resources", ...rel.split("/")))
-        .find((candidate) => {
-          try {
-            accessSync(candidate, constants.X_OK);
-            return statSync(candidate).isFile();
-          } catch {
-            return false;
-          }
-        });
+        .map((candidate) => trustedFile(candidate, root, platform))
+        .find(Boolean);
       found.push(bin ?? "");
     }
   } else if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    const localAppData = env.LOCALAPPDATA && isAbsoluteWindowsPath(env.LOCALAPPDATA)
+      ? env.LOCALAPPDATA
+      : path.join(home, "AppData", "Local");
     for (const name of entries(path.join(localAppData, "Packages"))) {
       if (/^OpenAI\.(Codex|ChatGPT)/i.test(name)) found.push("");
     }
     const installed = path.join(localAppData, "Programs", "OpenAI", "Codex", "bin", "codex.exe");
-    if (existsSync(installed)) found.push(installed);
+    if (existsSync(installed)) found.push("");
+    if (!found.length && entries(path.join(localAppData, "OpenAI", "Codex", "bin")).some((name) => WINDOWS_APP_CODEX_DIR_RE.test(name))) {
+      found.push("");
+    }
   } else if (platform === "linux") {
     // A desktop launcher, not codex: never run it for a version, count it as unreadable.
     if (findCommand("chatgpt", { env, platform })) found.push("");
@@ -229,16 +371,20 @@ export function codexVersionCore(text) {
 }
 
 /** `bin --version`, or "" when it fails or takes too long. Never rejects. */
-function readCodexVersion(bin) {
+function readCodexVersion(bin, probeHome) {
   return new Promise((resolve) => {
     try {
-      const env = harnessCommandEnv(bin);
-      const command = codexStockCommand(["--version"], { bin, env });
+      const command = codexStockCommand(["--version"], { bin });
       if (!command) {
         resolve("");
         return;
       }
-      execFile(command[0], command[1], { env, timeout: VERSION_TIMEOUT_MS }, (error, stdout) => {
+      execFile(command[0], command[1], {
+        env: probeEnv(probeHome),
+        cwd: probeHome,
+        timeout: VERSION_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+      }, (error, stdout) => {
         resolve(error ? "" : String(stdout));
       });
     } catch {
@@ -253,36 +399,45 @@ function readCodexVersion(bin) {
  * @param {string} bin
  * @param {{ version?: (bin: string) => Promise<string> }} [options]
  */
-export async function codexBinaryVersion(bin, { version = readCodexVersion } = {}) {
+async function codexBinaryVersion(bin, { version = readCodexVersion } = {}) {
   if (!bin) return "";
+  let probeHome;
   try {
-    return codexVersionCore(await version(bin));
+    probeHome = makeProbeHome();
+    return codexVersionCore(await version(bin, probeHome));
   } catch {
     return "";
+  } finally {
+    if (probeHome) removeDir(probeHome);
   }
+}
+
+/** Versions of all detected desktop installs; unreadable installs are "". */
+export async function installedCodexDesktopVersions({ env, platform, root } = {}) {
+  return Promise.all(codexDesktopApps(installationHome(), { env, platform, root })
+    .map((bin) => codexBinaryVersion(bin)));
 }
 
 /**
  * The installed `codex` command's version core ("0.171.0"), or "" when there
  * is none or it can't be read in time. Never rejects. Under NEXUS_TEST=1 it
  * reads NEXUS_TEST_CODEX_VERSION instead of running anything.
- * @param {{ env?: NodeJS.ProcessEnv, home?: string, resolverOptions?: object, version?: (bin: string) => Promise<string> }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, command?: string, resolverOptions?: object, version?: (bin: string) => Promise<string> }} [options]
  */
-export async function installedCodexVersion({ env = process.env, home = os.homedir(), resolverOptions, version = readCodexVersion } = {}) {
+export async function installedCodexVersion({ env = process.env, command, resolverOptions, version = readCodexVersion } = {}) {
   if (env.NEXUS_TEST === "1") return codexVersionCore(env.NEXUS_TEST_CODEX_VERSION);
   try {
-    const cli = await resolveHarnessCommandAsync("codex", home, resolverOptions);
-    return cli ? codexVersionCore(await version(cli)) : "";
+    const bins = installedCodexCommands(installationHome(), resolverOptions);
+    const canonicalCommand = command && realpathSync(command);
+    const cli = canonicalCommand ? bins.find(({ bin, launcher }) => bin === canonicalCommand || launcher === canonicalCommand) : bins[0];
+    return await codexBinaryVersion(cli?.bin, { version });
   } catch {
     return "";
   }
 }
 
 /**
- * Which codex to read the model list with: the newer of the `codex` command
- * and the ChatGPT app's own. OpenAI leaves its newest models out of the list
- * it sends an older Codex, so the older binary would hide them. A tie, or a
- * version that can't be read, keeps the command.
+ * Prefer the newer Codex for its bundled models. A tie or unreadable version keeps the command.
  * @param {string} cli the resolved `codex` command, or ""
  * @param {string} app the ChatGPT app's codex, or ""
  * @param {{ version?: (bin: string) => Promise<string>, log?: (line: string) => void }} [options]
@@ -290,7 +445,7 @@ export async function installedCodexVersion({ env = process.env, home = os.homed
  *   (default: stderr with NEXUS_DEBUG=1)
  * @returns {Promise<string>} "" when neither exists
  */
-export async function pickCodexProbeCommand(cli, app, { version = readCodexVersion, log = debug } = {}) {
+export async function pickCodexProbeCommand(cli, app, { version, log = debug } = {}) {
   // The log only observes the pick; a logger that throws must not change it.
   const note = (line) => {
     try {
@@ -299,8 +454,7 @@ export async function pickCodexProbeCommand(cli, app, { version = readCodexVersi
       // Ignored: diagnostics never break `codex on`.
     }
   };
-  // Name what actually runs: the npm install's shim, or a codex executable.
-  const cliName = cli === CODEX_NPM_SHIM ? "npm codex" : "codex command";
+  const cliName = cli.includes(`${path.sep}node_modules${path.sep}@openai${path.sep}`) ? "npm codex" : "codex command";
   if (!cli || !app) {
     note(cli || app
       ? `codex model probe: ${cli ? cliName : "ChatGPT app codex"} (only one installed)`
@@ -328,171 +482,107 @@ function debug(message) {
 }
 
 /**
- * The probe's name for an npm install's `codex.cmd` shim on Windows. The
- * resolver only finds executables, and a `codex.exe` anywhere on PATH would
- * win over the shim, so codexStockCommand looks for the shim alone under
- * this name.
+ * Build a shell-free command for the selected absolute executable.
  */
-export const CODEX_NPM_SHIM = "npm:codex";
-
-/**
- * How to run `bin` with `args` without a shell: `[file, args]`, or null on
- * Windows when no runnable codex is found. On Windows a drive-letter or UNC
- * `.exe` (the one the probe picked) runs as is; otherwise it resolves `codex`
- * from PATH's drive-letter and UNC entries, running an npm `codex.cmd` shim's
- * JavaScript entry with this Node. CODEX_NPM_SHIM looks for the shim only.
- * @param {string[]} args
- */
-export function codexStockCommand(args, {
-  bin = "codex",
-  platform = process.platform,
-  env = process.env,
-  execPath = process.execPath,
-  isFile,
-  find = findCommand,
-  exists = existsSync,
-} = {}) {
-  if (platform !== "win32") return [bin, args];
-  if (isAbsoluteWindowsPath(bin) && /\.(exe|com)$/i.test(bin)) return [bin, args];
-  if (bin !== CODEX_NPM_SHIM) {
-    const native = safeCommand("codex", { platform, env, isFile });
-    if (native) return [native, args];
-  }
-  // Relative and root-relative entries resolve against wherever Nexus runs, so
-  // the shim search skips them, as safeCommand does, and looks for `.cmd` only.
-  const searchEnv = { ...env, PATH: windowsPathEntries(env).filter(isAbsoluteWindowsPath).join(";"), PATHEXT: ".CMD" };
-  for (const name of Object.keys(searchEnv)) {
-    if ((name !== "PATH" && name.toUpperCase() === "PATH") || (name !== "PATHEXT" && name.toUpperCase() === "PATHEXT")) {
-      delete searchEnv[name];
-    }
-  }
-  const launcher = find("codex", { platform, env: searchEnv });
-  if (!launcher || !isAbsoluteWindowsPath(launcher) || !/\.cmd$/i.test(launcher)) return null;
-  const script = path.win32.join(path.win32.dirname(launcher), "node_modules", "@openai", "codex", "bin", "codex.js");
-  return exists(script) ? [execPath, [script, ...args]] : null;
+export function codexStockCommand(args, { bin = "", platform = process.platform } = {}) {
+  if (!(platform === "win32" ? isAbsoluteWindowsPath(bin) : path.isAbsolute(bin))) return null;
+  if (bin.endsWith(".js")) return null;
+  if (platform === "win32" && !/\.exe$/i.test(bin)) return null;
+  return [bin, args];
 }
 
-/**
- * @param {string[]} args
- * @param {string} codexHome
- * @param {string} bin
- * @param {typeof codexStockCommand} [stockCommand]
- * @param {number} [timeoutMs]
- * @returns {Promise<CodexCatalogRow[]>} empty when Codex is missing, fails, or times out
- */
-function runDebugModels(args, codexHome, bin = "codex", stockCommand = codexStockCommand, timeoutMs = RUN_TIMEOUT_MS) {
-  const env = harnessCommandEnv(bin, { ...process.env, CODEX_HOME: codexHome });
-  const modelArgs = ["debug", "models", ...args];
-  const command = stockCommand(modelArgs, { bin, env });
-  if (!command) return Promise.resolve([]);
+function makeProbeHome() {
+  return mkdtempSync(path.join(os.tmpdir(), "nexus-codex-models-"));
+}
+
+function probeEnv(home) {
+  const env = { HOME: home, CODEX_HOME: home, TMPDIR: home };
+  if (process.platform === "win32") {
+    const system32 = windowsSystem32();
+    return { ...env, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home, SystemRoot: path.dirname(system32), PATH: system32 };
+  }
+  return { ...env, PATH: [path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter) };
+}
+
+/** @returns {Promise<CodexCatalogRow[] | null>} */
+function runDebugModels(args, probeHome, bin, stockCommand, timeoutMs) {
+  const command = stockCommand(["debug", "models", ...args], { bin });
+  if (!command) return Promise.resolve(null);
   return new Promise((resolve) => {
-    execFile(
-      command[0],
-      command[1],
-      {
-        env,
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-        cwd: codexHome,
-      },
-      (error, stdout) => {
-        if (error) {
-          resolve([]);
-          return;
-        }
-        try {
-          resolve(parseCodexCatalogModels(JSON.parse(stdout)));
-        } catch {
-          resolve([]);
-        }
-      },
-    );
+    execFile(command[0], command[1], {
+      env: probeEnv(probeHome),
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      maxBuffer: 16 * 1024 * 1024,
+      cwd: probeHome,
+    }, (error, stdout) => {
+      if (error) return resolve(null);
+      try {
+        const doc = JSON.parse(stdout);
+        const rows = Array.isArray(doc) ? doc : doc?.models;
+        resolve(Array.isArray(rows) ? parseCodexCatalogModels(rows) : null);
+      } catch {
+        resolve(null);
+      }
+    });
   });
 }
 
-/**
- * Stock Codex's catalog for the user's sign-in, else the bundled one.
- * @param {string} codexHome the user's CODEX_HOME
- * @returns {Promise<CodexCatalogRow[]>}
- */
-export async function readStockCatalog(codexHome, {
-  symlink = symlinkSync,
-  link = linkSync,
+/** @returns {Promise<CodexCatalogRow[]>} Stock Codex's bundled catalog. */
+export async function readStockCatalog(options) {
+  return (await readStockCatalogResult(options))?.rows ?? [];
+}
+
+/** @returns {Promise<{ rows: CodexCatalogRow[], executable: string } | null>} */
+export async function readStockCatalogResult({
   run = runDebugModels,
   version = readCodexVersion,
   stockCommand = codexStockCommand,
   now = Date.now,
-  home = os.homedir(),
+  home = installationHome(),
   resolverOptions,
 } = {}) {
+  if (process.env.NEXUS_CODEX_MODEL_PROBE === "0") return null;
   let probeHome;
   try {
-    const resolved = await resolveHarnessCommandAsync("codex", home, resolverOptions);
-    // The resolver skips `.cmd` files, so on Windows an npm install is its own
-    // candidate (CODEX_NPM_SHIM), counted only when its shim is there.
-    const platform = resolverOptions?.platform ?? process.platform;
-    const shim = platform === "win32"
-      && stockCommand([], { bin: CODEX_NPM_SHIM, platform, env: resolverOptions?.env ?? process.env })
-      ? CODEX_NPM_SHIM
-      : "";
-    // Each binary's --version runs at most once, however many picks read it.
+    const commands = installedCodexCommands(home, resolverOptions).map(({ bin }) => bin);
+    const apps = resolverOptions?.installPrefix !== undefined
+      ? []
+      : chatgptAppCodexCommands(home, resolverOptions).slice(0, APP_COPIES_TRIED);
+    if (!commands.length && !apps.length) return null;
+    probeHome = makeProbeHome();
     const versions = new Map();
     const versionOnce = (bin) => {
-      if (!versions.has(bin)) versions.set(bin, version(bin));
+      if (!versions.has(bin)) versions.set(bin, version(bin, probeHome));
       return versions.get(bin);
     };
-    // With both a codex.exe and an npm install, the newer is the command.
-    const cli = resolved && shim
-      ? await pickCodexProbeCommand(resolved, shim, { version: versionOnce, log: () => {} })
-      : resolved || shim;
-    const apps = chatgptAppCodexCommands(home, resolverOptions).slice(0, APP_COPIES_TRIED);
-    const app = apps[0] ?? "";
-    const first = await pickCodexProbeCommand(cli, app, { version: versionOnce }) || "codex";
-    // The others are fallbacks: a failed probe of the newer one must not leave
-    // the picker on the fixed list while a working codex is installed. Older
-    // app copies follow the newest, and the shim comes last, behind a
-    // resolved codex.exe that may be broken.
-    const bins = [...new Set([first, cli, ...apps, resolved, shim].filter(Boolean))];
-    probeHome = mkdtempSync(path.join(os.tmpdir(), "fireconnect-codex-models-"));
-    const auth = path.join(codexHome, "auth.json");
-    if (existsSync(auth)) {
-      const probeAuth = path.join(probeHome, "auth.json");
-      try {
-        symlink(auth, probeAuth);
-      } catch {
-        try {
-          link(auth, probeAuth);
-        } catch {
-          // Neither link is available: probe without the user's credentials.
-        }
-      }
+    let ranked = commands;
+    if (commands.length > 1) {
+      const cores = (await Promise.all(commands.map(versionOnce))).map(codexVersionCore);
+      const start = cores[0] ? 0 : 1;
+      ranked = commands.slice(0, start).concat(commands.slice(start)
+        .map((bin, i) => ({ bin, core: cores[start + i] }))
+        .sort((a, b) => Number(Boolean(b.core)) - Number(Boolean(a.core)) || compareVersions(b.core, a.core))
+        .map(({ bin }) => bin));
     }
-    // The account's own list from any binary beats a bundled one. Each pass
-    // stops trying further binaries once its budget is spent.
-    // A binary that ran out its time once goes to the back of the next pass,
-    // so it can't spend that pass's budget before the others are tried.
-    const hung = new Set();
-    for (const [args, budget] of [[[], SIGNED_IN_BUDGET_MS], [["--bundled"], BUNDLED_BUDGET_MS]]) {
-      const deadline = now() + budget;
-      for (const bin of [...bins.filter((bin) => !hung.has(bin)), ...bins.filter((bin) => hung.has(bin))]) {
-        const left = deadline - now();
-        if (left <= 0) break;
-        const timeoutMs = Math.min(RUN_TIMEOUT_MS, left);
-        const started = now();
-        const rows = await run(args, probeHome, bin, stockCommand, timeoutMs);
-        if (rows.length) {
-          return rows;
-        }
-        if (now() - started >= timeoutMs) hung.add(bin);
-      }
+    const cli = ranked[0] ?? "";
+    const first = await pickCodexProbeCommand(cli, apps[0] ?? "", { version: versionOnce });
+    const bins = [...new Set([first, cli, ...apps, ...ranked].filter(Boolean))];
+    const deadline = now() + BUNDLED_BUDGET_MS;
+    let empty = null;
+    for (const bin of bins) {
+      const left = deadline - now();
+      if (left <= 0) break;
+      const rows = await run(["--bundled"], probeHome, bin, stockCommand, Math.min(RUN_TIMEOUT_MS, left));
+      if (!rows) continue;
+      if (rows.length) return { rows, executable: bin };
+      empty ??= { rows, executable: bin };
     }
-    return [];
+    return empty;
   } catch {
-    return [];
+    return null;
   } finally {
-    if (probeHome) {
-      removeDir(probeHome);
-    }
+    if (probeHome) removeDir(probeHome);
   }
 }
 
@@ -504,7 +594,8 @@ export async function readStockCatalog(codexHome, {
 export function cachedCodexStockModels() {
   if (snapshot === undefined) {
     try {
-      const rows = parseCodexCatalogModels(JSON.parse(readFileSync(cachePath(), "utf8")));
+      const cached = JSON.parse(readFileSync(cachePath(), "utf8"));
+      const rows = cached?.bundled === true ? parseCodexCatalogModels(cached) : [];
       snapshot = rows.length ? rows : null;
     } catch {
       snapshot = null;
@@ -519,10 +610,10 @@ export function cachedCodexStockModels() {
  * does NEXUS_CODEX_MODEL_PROBE=0, which skips the probe. Never runs Codex
  * under NEXUS_TEST; specs describe the catalog in NEXUS_TEST_CODEX_MODELS (a
  * `codex debug models` document) instead.
- * @param {{ codexHome: string, home?: string, resolverOptions?: import("../../harness/detect.mjs").DetectOptions }} opts
+ * @param {{ home?: string, resolverOptions?: { platform?: string, root?: string, installPrefix?: string } }} opts
  * @returns {Promise<boolean>} true when fresh rows were cached
  */
-export async function refreshCodexStockModels({ codexHome, home = os.homedir(), resolverOptions }) {
+export async function refreshCodexStockModels({ home, resolverOptions } = {}) {
   // Kill switch: keep the cached (or fixed) list without running any codex.
   if (process.env.NEXUS_CODEX_MODEL_PROBE === "0") {
     return false;
@@ -531,7 +622,7 @@ export async function refreshCodexStockModels({ codexHome, home = os.homedir(), 
   try {
     rows = process.env.NEXUS_TEST === "1"
       ? parseCodexCatalogModels(JSON.parse(process.env.NEXUS_TEST_CODEX_MODELS || "null"))
-      : await readStockCatalog(codexHome, { home, resolverOptions });
+      : await readStockCatalog({ home, resolverOptions });
   } catch {
     return false;
   }
@@ -539,14 +630,18 @@ export async function refreshCodexStockModels({ codexHome, home = os.homedir(), 
     return false;
   }
   try {
-    const file = cachePath();
-    ensureCacheParent(file);
-    writeFileAtomicSync(file, `${JSON.stringify({ cachedAt: Date.now(), models: rows })}\n`, { mode: 0o600 });
+    writeBundledCodexStockCache(rows);
   } catch {
     // The in-memory rows still serve this process.
   }
   snapshot = rows;
   return true;
+}
+
+export function writeBundledCodexStockCache(rows) {
+  const file = cachePath();
+  ensureCacheParent(file);
+  writeFileAtomicSync(file, `${JSON.stringify({ cachedAt: Date.now(), bundled: true, models: rows })}\n`, { mode: 0o600 });
 }
 
 /** Set (or with null, clear) the in-memory rows without touching disk. Tests only. */

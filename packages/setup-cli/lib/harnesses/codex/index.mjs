@@ -13,6 +13,7 @@ import {
   firerouterNamesAnthropicModel,
   isFirerouterModel,
   isRetiredModelId,
+  shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import {
   CODEX_API_KEY_ENV_REF,
@@ -46,12 +47,14 @@ import { readGlobalConfig, readProviderSettings } from "../../config/global-conf
 import { ANTHROPIC_BYOK_HEADER, byokEnvFromHeaders } from "../../firerouter/core.mjs";
 import { resolveAutoProviderKeyHeaders } from "../../firerouter/flag.mjs";
 import {
+  codexModelSwitchTarget,
   codexPathsFor,
   ensureHomeForHarness,
 } from "../../harness/context.mjs";
 import {
   codexModelExclusionReason,
   isCodexOpenaiModelSlug,
+  isCodexSignInGptCandidate,
 } from "./catalog.mjs";
 import { ensureChatGptStopped, ensureCodexSessionsClosed, isCodexSessionRunning } from "./ide-running.mjs";
 import {
@@ -61,6 +64,7 @@ import {
 } from "./rate-hook.mjs";
 import { refreshCodexStockModels } from "./stock-models.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
+import { configuredCodexUltrafastServer } from "./ultrafast-patch.mjs";
 import { planCodexKeyExport } from "./key-export-plan.mjs";
 import { codexKeyBackInConfigNote, codexKeyExportProblem, codexKeyInConfigNote, codexNexusKeyExport } from "./key-export.mjs";
 import { warn } from "../../ui.mjs";
@@ -162,7 +166,7 @@ async function codexResolveOnContext(ctx) {
   // The GPT rows, and which GPT IDs `--model` accepts, follow stock Codex's own
   // list, so read it before anything checks the requested model.
   if (ctx.home?.trim()) {
-    await refreshCodexStockModels({ codexHome: path.dirname(codexPathsFor(ctx).configPath), home: ctx.home });
+    await refreshCodexStockModels();
   }
   // Any spelling of bare `firerouter` is stored as the bare route id.
   if (ctx.main?.trim()) {
@@ -218,6 +222,7 @@ export default defineHarnessProfile({
     return codexProviderStatus(doc) === "fireworks" ? codexStoredAuthRef(doc) : "";
   },
   servedOutsideCatalog: codexServedOutsideCatalog,
+  validatesRequestedModel: (modelId) => isCodexSignInGptCandidate(shortFireworksModelRef(modelId)),
   enable: async ({
     ctx,
     paths,
@@ -226,13 +231,6 @@ export default defineHarnessProfile({
     modelId,
     telemetryHeaders,
   }) => {
-    await ensureCodexStopped(ctx);
-    const { doc } = await readCodexTomlIfExists(paths.configPath);
-    const anthropicKey = (await resolveAutoProviderKeyHeaders({
-      home: ctx.home,
-      settingsEnv: byokEnvFromHeaders(doc.tables[CODEX_PROVIDER_TABLE]?.http_headers),
-      openai: false,
-    }))[ANTHROPIC_BYOK_HEADER] ?? "";
     const exclusionReason = codexModelExclusionReason(modelId);
     if (exclusionReason) {
       throw new Error(exclusionReason);
@@ -240,14 +238,7 @@ export default defineHarnessProfile({
     const { codexCatalog, snapshot, catalogAvailable } = await loadCodexCatalogBundle(effectiveKey, {
       modelId,
     });
-    const wasKeyless = codexUsesKeyExport(doc.tables[CODEX_PROVIDER_TABLE]);
-    const { keyExport, blocker: keyInConfigReason } = await planCodexKeyExport({
-      home: ctx.home,
-      effectiveKey,
-      baseUrl: codexGatewayBaseUrl(),
-      keyless: wasKeyless,
-      defaultConfig: path.resolve(paths.configPath) === path.resolve(codexConfigPath(ctx.home)),
-    });
+    let keyInConfigNote = "";
     const globalConfig = ctx.home ? await readGlobalConfig(ctx.home).catch(() => null) : null;
     const rateHook = resolveCodexRateHookOptIn({
       flag: ctx.experimentalRate,
@@ -266,18 +257,35 @@ export default defineHarnessProfile({
       catalogSnapshot: snapshot,
       catalogAvailable,
       telemetryHeaders,
-      anthropicKey,
-      ultrafast: await codexUltrafastInstall({ home: ctx.home }),
-      keyExport,
+      recoveryTarget: codexModelSwitchTarget(ctx, CODEX_DEFAULT_MODEL),
+      beforeWrite: () => ensureCodexStopped(ctx),
+      resolveConfigOptions: async (doc, raw) => {
+        const provider = doc.tables[CODEX_PROVIDER_TABLE];
+        const anthropicKey = (await resolveAutoProviderKeyHeaders({
+          home: ctx.home,
+          settingsEnv: byokEnvFromHeaders(provider?.http_headers),
+          openai: false,
+        }))[ANTHROPIC_BYOK_HEADER] ?? "";
+        const wasKeyless = codexUsesKeyExport(provider);
+        const { keyExport, blocker: keyInConfigReason } = await planCodexKeyExport({
+          home: ctx.home,
+          effectiveKey,
+          baseUrl: codexGatewayBaseUrl(),
+          keyless: wasKeyless,
+          defaultConfig: path.resolve(paths.configPath) === path.resolve(codexConfigPath(ctx.home)),
+        });
+        keyInConfigNote = keyExport
+          ? ""
+          : wasKeyless ? codexKeyBackInConfigNote(keyInConfigReason) : codexKeyInConfigNote(keyInConfigReason);
+        const ultrafast = await codexUltrafastInstall({ existing: Boolean(configuredCodexUltrafastServer(raw)) });
+        return { anthropicKey, ultrafast, keyExport };
+      },
       rateHook,
     });
-    const keyInConfigNote = keyExport
-      ? ""
-      : wasKeyless ? codexKeyBackInConfigNote(keyInConfigReason) : codexKeyInConfigNote(keyInConfigReason);
     return { ...result, keyInConfigNote };
   },
   envHookOn: (ctx) => finishEnvHarnessOn(ctx.home, { harnessId: "codex" }),
-  printConnected: ({ result }) => {
+  printConnected: ({ ctx, result }) => {
     printHarnessConnected("Codex", { model: result.model });
     printNote(
       "Codex keeps its own sign-in: sign in with ChatGPT and GPT turns use your plan. "
@@ -288,6 +296,10 @@ export default defineHarnessProfile({
     }
     if (result.keyInConfigNote) {
       printNote(result.keyInConfigNote);
+    }
+    if (result.unverifiedSelection) {
+      printNote("Kept your Codex model selection, but Nexus couldn't verify access. "
+        + "To switch, run " + codexModelSwitchTarget(ctx, CODEX_DEFAULT_MODEL) + ".");
     }
     if (result.rateHook && result.rateHookInstalled) {
       printNote(CODEX_RATE_HOOK_ENABLED_NOTE);
@@ -452,7 +464,8 @@ export default defineHarnessProfile({
       console.log("");
       console.log(warn(keyFetchProblem));
     }
-    printModelAccessNote(HARNESS.CODEX, payload.modelAccess);
+    const codexRecoveryTarget = codexModelSwitchTarget(ctx, CODEX_DEFAULT_MODEL);
+    printModelAccessNote(HARNESS.CODEX, payload.modelAccess, { codexRecoveryTarget });
   },
 
   async usage(ctx) {

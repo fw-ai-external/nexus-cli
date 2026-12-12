@@ -21,6 +21,7 @@ import {
   removeFireconnectProvider,
   readVscodeBackup,
   vscodeDataDir,
+  withVscodeReasoningEffort,
   withVscodeThinking,
   writeVscodeBackup,
 } from "../../../lib/harnesses/vscode/core.mjs";
@@ -173,6 +174,35 @@ describe("vscode-core pure transforms", () => {
   it("buildAzureModelEntry leaves Microsoft Foundry rows without the thinking flag", () => {
     const m = buildAzureModelEntry("test-deployment", "https://example-resource.services.ai.azure.com/openai/v1");
     assert.equal("thinking" in m, false);
+    assert.equal("supportsReasoningEffort" in m, false);
+  });
+
+  it("buildModelEntry lists each model's effort tiers from the shared reasoning table", async () => {
+    await withTempHomeEnv("vscode-effort-rows-", () => {
+      setServerlessCatalogSnapshot(null);
+      for (const [ref, efforts] of [
+        ["accounts/fireworks/models/deepseek-v4p1-flash", ["low", "medium", "high", "max"]],
+        ["accounts/fireworks/models/glm-5p3", ["low", "medium", "high", "max"]],
+        ["accounts/fireworks/models/example-model", ["low", "medium", "high"]],
+        ["accounts/fireworks/routers/glm-latest", ["low", "medium", "high"]],
+        ["auto", ["low", "medium", "high", "xhigh", "max"]],
+      ]) {
+        const row = buildModelEntry(ref);
+        assert.deepEqual(row.supportsReasoningEffort, efforts, ref);
+        assert.equal(row.defaultReasoningEffort, "high", ref);
+      }
+    });
+  });
+
+  it("withVscodeReasoningEffort reads the tiers from a row's short id and starts the picker on High", async () => {
+    await withTempHomeEnv("vscode-effort-short-id-", () => {
+      const row = { id: "deepseek-v4p1-flash", name: "DeepSeek", requestHeaders: { "X-Title": "VS Code Chat" } };
+      assert.deepEqual(withVscodeReasoningEffort(row), {
+        ...row,
+        supportsReasoningEffort: ["low", "medium", "high", "max"],
+        defaultReasoningEffort: "high",
+      });
+    });
   });
 
   it("withVscodeThinking sets the flag without dropping other fields", () => {
@@ -183,20 +213,22 @@ describe("vscode-core pure transforms", () => {
     assert.equal(withVscodeThinking({ ...row, thinking: false }).thinking, true);
   });
 
-  it("computeVscodeModels backfills thinking only on Fireworks rows it keeps verbatim when offline", () => {
-    const legacy = { id: "glm-latest", name: "GLM Latest", url: VSCODE_FIREWORKS_MODEL_URL, toolCalling: true, vision: false };
-    assert.deepEqual(
-      computeVscodeModels({ models: [legacy] }, "glm-latest", [], false),
-      [{ ...legacy, thinking: true }],
-    );
-    // An explicit value is the row's own choice.
-    const optedOut = { ...legacy, thinking: false };
-    assert.deepEqual(computeVscodeModels({ models: [optedOut] }, "glm-latest", [], false), [optedOut]);
-    // A row still pointing at Microsoft Foundry (switching off Azure with no
-    // catalog) never gains the flag.
-    const foundry = { ...legacy, id: "test-deployment", url: "https://example-resource.services.ai.azure.com/openai/v1" };
-    const kept = computeVscodeModels({ models: [foundry] }, "test-deployment", [], false);
-    assert.deepEqual(kept, [foundry]);
+  it("computeVscodeModels backfills thinking and effort tiers only on Fireworks rows it keeps verbatim when offline", async () => {
+    await withTempHomeEnv("vscode-offline-backfill-", () => {
+      const legacy = { id: "glm-latest", name: "GLM Latest", url: VSCODE_FIREWORKS_MODEL_URL, toolCalling: true, vision: false };
+      assert.deepEqual(
+        computeVscodeModels({ models: [legacy] }, "glm-latest", [], false),
+        [{ ...legacy, thinking: true, supportsReasoningEffort: ["low", "medium", "high"], defaultReasoningEffort: "high" }],
+      );
+      // An explicit value is the row's own choice.
+      const optedOut = { ...legacy, thinking: false, supportsReasoningEffort: ["high"] };
+      assert.deepEqual(computeVscodeModels({ models: [optedOut] }, "glm-latest", [], false), [optedOut]);
+      // A row still pointing at Microsoft Foundry (switching off Azure with no
+      // catalog) never gains the flag.
+      const foundry = { ...legacy, id: "test-deployment", url: "https://example-resource.services.ai.azure.com/openai/v1" };
+      const kept = computeVscodeModels({ models: [foundry] }, "test-deployment", [], false);
+      assert.deepEqual(kept, [foundry]);
+    });
   });
 
   it("computeVscodeModels keeps an explicit thinking value when the catalog re-renders a row", async () => {
@@ -210,6 +242,42 @@ describe("vscode-core pure transforms", () => {
       );
       assert.equal(models[0].thinking, false);
       assert.notEqual(models[0].name, "old");
+    });
+  });
+
+  it("computeVscodeModels keeps an explicit effort tier list when the catalog re-renders a row", async () => {
+    await withTempHomeEnv("vscode-effort-explicit-refresh-", () => {
+      const base = { id: "glm-latest", name: "old", url: VSCODE_FIREWORKS_MODEL_URL, toolCalling: true, vision: false };
+      const catalog = ["accounts/fireworks/routers/glm-latest"];
+      const narrowed = { ...base, supportsReasoningEffort: ["low"] };
+      const [kept] = computeVscodeModels({ models: [narrowed] }, "glm-latest", catalog, true);
+      assert.deepEqual(kept.supportsReasoningEffort, ["low"]);
+      assert.equal("defaultReasoningEffort" in kept, false);
+      assert.notEqual(kept.name, "old");
+      const withDefault = { ...base, supportsReasoningEffort: ["low", "high"], defaultReasoningEffort: "low" };
+      const [keptDefault] = computeVscodeModels({ models: [withDefault] }, "glm-latest", catalog, true);
+      assert.deepEqual(keptDefault.supportsReasoningEffort, ["low", "high"]);
+      assert.equal(keptDefault.defaultReasoningEffort, "low");
+    });
+  });
+
+  it("computeVscodeModels replaces a stale Nexus-written tier list when the catalog re-renders a row", async () => {
+    await withTempHomeEnv("vscode-effort-stale-refresh-", () => {
+      setServerlessCatalogSnapshot(null);
+      const stale = {
+        id: "deepseek-v4p1-flash",
+        name: "old",
+        url: VSCODE_FIREWORKS_MODEL_URL,
+        supportsReasoningEffort: ["low", "medium", "high"],
+      };
+      const [row] = computeVscodeModels(
+        { models: [stale] },
+        "deepseek-v4p1-flash",
+        ["accounts/fireworks/models/deepseek-v4p1-flash"],
+        true,
+      );
+      assert.deepEqual(row.supportsReasoningEffort, ["low", "medium", "high", "max"]);
+      assert.equal(row.defaultReasoningEffort, "high");
     });
   });
 
@@ -275,6 +343,18 @@ describe("vscode-core pure transforms", () => {
     assert.equal(m.maxInputTokens, 1_048_575);
     assert.equal(m.maxOutputTokens, 131_072);
     assert.equal(m.vision, false);
+  });
+
+  it("addFireworksProvider keeps the provider's settings, where VS Code stores Effort Level picks", async () => {
+    await withTempHomeEnv("vscode-provider-settings-", () => {
+      const secretId = makeFireconnectSecretId();
+      const glm = buildModelEntry("accounts/fireworks/routers/glm-latest");
+      const fresh = addFireworksProvider([], { secretId, models: [glm] });
+      assert.equal(Object.hasOwn(fresh[0], "settings"), false);
+      const settings = { "glm-latest": { reasoningEffort: "max" } };
+      const again = addFireworksProvider([{ ...fresh[0], settings }], { secretId, models: [glm] });
+      assert.deepEqual(again[0].settings, settings);
+    });
   });
 
   it("addFireworksProvider appends a fireconnect-owned provider", () => {

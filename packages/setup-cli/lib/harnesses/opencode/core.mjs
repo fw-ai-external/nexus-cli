@@ -1,8 +1,10 @@
-import { ensurePrivateParent } from "../../io/private-files.mjs";
+import { readPrivateFileIfExists, withValidatedPrivateFile, writePrivateFileAtomic } from "../../io/private-files.mjs";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, unlink } from "node:fs/promises";
-import { writeFileAtomic } from "../../io/atomic-write.mjs";
+import { lstatSync, readlinkSync } from "node:fs";
+import { readFile, unlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 import {
   AZURE_API_KEY_ENV_REF,
   AZURE_OPENAI_COMPATIBLE_NPM,
@@ -43,6 +45,7 @@ import {
 } from "../../fireworks/models-dev-registry.mjs";
 import { lookupCachedContextLength } from "../../fireworks/serverless-catalog-cache.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { readRawSnapshotIfExists, writeRawSnapshot } from "../../io/raw-snapshot.mjs";
 import { NEXUS_PROVIDERS_HEADER, RETIRED_ROUTING_PREFERENCE_HEADER, omitHeaders } from "../../firerouter/core.mjs";
 import {
   isFireworksShapedKey,
@@ -63,34 +66,82 @@ import {
 import { DATA_DIRNAME, LEGACY_DATA_DIRNAME } from "../../system/data-dir.mjs";
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
+function validateOpencodeBackup(backup, configPath, backupPath) {
+  if (!isPlainOpencodeObject(backup) || backup.snapshot === undefined) {
+    return false;
+  }
+  // Refuse to restore a snapshot taken for a different config file.
+  if (backup.configPath !== undefined) {
+    if (typeof backup.configPath !== "string" || backup.configPath !== path.resolve(configPath)) {
+      throw new Error(
+        `Backup at ${backupPath} was taken for ${backup.configPath}, not ${configPath}; refusing to restore.`,
+      );
+    }
+  }
+  if (!isPlainOpencodeObject(backup.snapshot) || typeof backup.snapshot.existed !== "boolean") {
+    throw new Error(`Backup at ${backupPath} has an invalid snapshot; refusing to restore.`);
+  }
+  if (backup.snapshot.existed && typeof backup.snapshot.raw !== "string") {
+    throw new Error(`Backup at ${backupPath} has an invalid snapshot payload; refusing to restore.`);
+  }
+  return true;
+}
+
 /**
  * Restore a raw config snapshot from a backup (or delete the config when the
  * snapshot recorded that it didn't exist), then remove the backup. Returns true
  * when it restored, false when the backup carried no snapshot.
- * @param {{ configPath: string, backupPath: string, backup: { snapshot?: { existed: boolean, raw: string }, configPath?: string } }} args
+ * @param {{ configPath: string, backupPath: string, backup: { snapshot?: import("../../io/raw-snapshot.mjs").RawSnapshot, configPath?: string }, root?: string }} args
  */
-export async function restoreOpencodeSnapshot({ configPath, backupPath, backup }) {
-  if (!backup || backup.snapshot === undefined) {
+export async function restoreOpencodeSnapshot({ configPath, backupPath, backup, root, home, unlinkFile = unlink }) {
+  if (!validateOpencodeBackup(backup, configPath, backupPath)) {
     return false;
   }
-  // Refuse to restore a snapshot taken for a different config file.
-  if (backup.configPath !== undefined && backup.configPath !== path.resolve(configPath)) {
-    throw new Error(
-      `Backup at ${backupPath} was taken for ${backup.configPath}, not ${configPath}; refusing to restore.`,
-    );
-  }
-  if (backup.snapshot.existed) {
-    await mkdir(path.dirname(configPath), { recursive: true });
-    await writeFileAtomic(configPath, backup.snapshot.raw);
-  } else {
+  const location = root === undefined
+    ? resolveOpencodeBackupLocation(path.dirname(backupPath), configPath, {
+      filename: path.basename(backupPath),
+      home,
+    })
+    : { backupPath, root };
+  const previous = await readRawSnapshotIfExists(configPath);
+  return withValidatedPrivateFile(location.backupPath, async ({ entryPath, content }) => {
+    let validatedBackup;
     try {
-      await unlink(configPath);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      validatedBackup = JSON.parse(content);
+    } catch {
+      throw new Error(`${location.backupPath} is not valid JSON`);
     }
-  }
-  await unlink(backupPath);
-  return true;
+    if (!isPlainOpencodeObject(validatedBackup) || !validateOpencodeBackup(validatedBackup, configPath, location.backupPath)) {
+      throw new Error(`${location.backupPath} is not a valid OpenCode backup`);
+    }
+    if (validatedBackup.snapshot.existed) {
+      await writeRawSnapshot(configPath, validatedBackup.snapshot);
+    } else {
+      try {
+        await unlink(configPath);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    try {
+      await unlinkFile(entryPath);
+      return true;
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        return true;
+      }
+      try {
+        if (previous.existed) {
+          await writeRawSnapshot(configPath, previous);
+        } else {
+          await unlink(configPath).catch((err) => { if (err.code !== "ENOENT") throw err; });
+        }
+      } catch {
+        // Best-effort rollback of configPath if removing the backup failed.
+      }
+      throw error;
+    }
+  }, { root: location.root });
 }
 
 export const OPENCODE_CONFIG_RELATIVE_PATH = ".config/opencode/opencode.json";
@@ -246,6 +297,70 @@ export function opencodeDataDir(home, dataDir) {
 export function opencodeBackupPath(dataDir, configPath) {
   const key = createHash("sha256").update(path.resolve(configPath)).digest("hex").slice(0, 16);
   return path.join(dataDir, `config-backup.${key}.json`);
+}
+
+function samePath(a, b, platform = process.platform) {
+  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isLegacyDataDirCompatibilityLink(legacyRoot, nexusRoot, platform = process.platform) {
+  try {
+    return lstatSync(legacyRoot).isSymbolicLink()
+      && samePath(path.resolve(path.dirname(legacyRoot), readlinkSync(legacyRoot)), path.resolve(nexusRoot), platform);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveOpencodeBackupLocation(dataDir, configPath, opts = {}) {
+  const { filename, home, platform = process.platform } = typeof opts === "string"
+    ? { filename: opts }
+    : opts;
+  const resolved = path.resolve(dataDir);
+  const selectedHome = path.resolve(home || homeFromDataDir(resolved, platform) || process.env.HOME || os.homedir());
+  const nexusRoot = path.join(selectedHome, DATA_DIRNAME);
+  const legacyRoot = path.join(selectedHome, LEGACY_DATA_DIRNAME);
+  const defaultOpencodeDir = path.join(nexusRoot, "opencode");
+  const legacyOpencodeDir = path.join(legacyRoot, "opencode");
+  let targetDir = resolved;
+  let root = resolved;
+  if (samePath(resolved, defaultOpencodeDir, platform)) {
+    if (platform === "win32" && isLegacyDataDirCompatibilityLink(nexusRoot, legacyRoot, platform)) {
+      targetDir = legacyOpencodeDir;
+      root = legacyRoot;
+    } else {
+      root = nexusRoot;
+    }
+  } else if (samePath(resolved, legacyOpencodeDir, platform)) {
+    if (isLegacyDataDirCompatibilityLink(legacyRoot, nexusRoot, platform)) {
+      targetDir = defaultOpencodeDir;
+      root = nexusRoot;
+    } else {
+      root = legacyRoot;
+    }
+  }
+  const backupPath = filename
+    ? path.join(targetDir, filename)
+    : opencodeBackupPath(targetDir, configPath);
+  return { backupPath, root };
+}
+
+export function readOpencodeBackupIfExists(dataDir, configPath, { home, location } = {}) {
+  const { backupPath, root } = location ?? resolveOpencodeBackupLocation(dataDir, configPath, { home });
+  const raw = readPrivateFileIfExists(backupPath, { root });
+  if (raw === null) {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`${backupPath} is not valid JSON`);
+  }
+  if (!isPlainOpencodeObject(parsed)) {
+    throw new Error(`${backupPath} is not a valid OpenCode backup`);
+  }
+  return parsed;
 }
 
 // Raw-text snapshot (not parsed JSON) so `off` can restore the user's file
@@ -647,8 +762,11 @@ function withoutOpencodeFireworksPrefix(ref) {
   return id ? ref.slice(id.length + 1) : ref;
 }
 
-function homeFromDataDir(dataDir) {
-  if (path.basename(dataDir) !== "opencode" || ![DATA_DIRNAME, LEGACY_DATA_DIRNAME].includes(path.basename(path.dirname(dataDir)))) {
+function homeFromDataDir(dataDir, platform = process.platform) {
+  const base = path.basename(dataDir);
+  const parentBase = path.basename(path.dirname(dataDir));
+  const normalize = (value) => (platform === "win32" ? value.toLowerCase() : value);
+  if (normalize(base) !== "opencode" || ![DATA_DIRNAME, LEGACY_DATA_DIRNAME].map(normalize).includes(normalize(parentBase))) {
     return "";
   }
   return path.dirname(path.dirname(dataDir));
@@ -858,6 +976,7 @@ export function migrateOpencodeFireworksProvider(config, catalogModelIds) {
 export async function enableOpencodeFireworks({
   configPath,
   dataDir,
+  home,
   apiKey,
   apiKeyFromFlag = false,
   effectiveApiKey = "",
@@ -873,7 +992,7 @@ export async function enableOpencodeFireworks({
 
   await refreshModelsDevFireworksRegistry();
 
-  const snapshot = await readRawIfExists(configPath);
+  const snapshot = await readRawSnapshotIfExists(configPath);
   let config = {};
   if (snapshot.existed && snapshot.raw.trim()) {
     try {
@@ -898,15 +1017,19 @@ export async function enableOpencodeFireworks({
   const resolvedModel = normalizeModelId(modelId || dropRetiredModelId(currentModelId) || defaultMainModel());
   const storedModel = shortFireworksModelRef(resolvedModel);
 
-  const backupPath = opencodeBackupPath(dataDir, configPath);
-  const hasBackup = (await readJsonIfExists(backupPath)).snapshot !== undefined;
-  const home = homeFromDataDir(dataDir);
-  const wasGloballyEnabled = home ? await isHarnessEnabled(home, HARNESS.OPENCODE) : false;
+  const location = resolveOpencodeBackupLocation(dataDir, configPath, { home });
+  const { backupPath, root: backupRoot } = location;
+  const hasBackup = readOpencodeBackupIfExists(dataDir, configPath, { home, location }).snapshot !== undefined;
+  const inferredHome = homeFromDataDir(dataDir);
+  const wasGloballyEnabled = inferredHome ? await isHarnessEnabled(inferredHome, HARNESS.OPENCODE) : false;
   if (shouldSnapshotOpencodeConfig({ config, hasBackup, wasGloballyEnabled })) {
     // The snapshot can contain credentials from the user's other providers —
-    // keep the backup (and its directory) private to the owner.
-    ensurePrivateParent(backupPath);
-    await writeJson(backupPath, { configPath: path.resolve(configPath), snapshot }, { mode: 0o600 });
+    // keep the backup (and its directory chain up to the Nexus root) private to the owner.
+    await writePrivateFileAtomic(
+      backupPath,
+      `${JSON.stringify({ configPath: path.resolve(configPath), snapshot }, null, 2)}\n`,
+      { root: backupRoot },
+    );
   }
 
   const legacyIds = nexusOpencodeProviderIds(config).filter((id) => LEGACY_FIREWORKS_PROVIDER_IDS.includes(id));
@@ -1060,6 +1183,7 @@ export async function enableOpencodeFireworks({
 export async function enableOpencodeAzure({
   configPath,
   dataDir,
+  home,
   apiKey,
   apiKeyFromFlag = false,
   baseUrl,
@@ -1077,7 +1201,7 @@ export async function enableOpencodeAzure({
     );
   }
 
-  const snapshot = await readRawIfExists(configPath);
+  const snapshot = await readRawSnapshotIfExists(configPath);
   let config = {};
   if (snapshot.existed && snapshot.raw.trim()) {
     try {
@@ -1087,13 +1211,17 @@ export async function enableOpencodeAzure({
     }
   }
 
-  const backupPath = opencodeBackupPath(dataDir, configPath);
-  const hasBackup = (await readJsonIfExists(backupPath)).snapshot !== undefined;
-  const home = homeFromDataDir(dataDir);
-  const wasGloballyEnabled = home ? await isHarnessEnabled(home, HARNESS.OPENCODE) : false;
+  const location = resolveOpencodeBackupLocation(dataDir, configPath, { home });
+  const { backupPath, root: backupRoot } = location;
+  const hasBackup = readOpencodeBackupIfExists(dataDir, configPath, { home, location }).snapshot !== undefined;
+  const inferredHome = homeFromDataDir(dataDir);
+  const wasGloballyEnabled = inferredHome ? await isHarnessEnabled(inferredHome, HARNESS.OPENCODE) : false;
   if (shouldSnapshotOpencodeConfig({ config, hasBackup, wasGloballyEnabled })) {
-    ensurePrivateParent(backupPath);
-    await writeJson(backupPath, { configPath: path.resolve(configPath), snapshot }, { mode: 0o600 });
+    await writePrivateFileAtomic(
+      backupPath,
+      `${JSON.stringify({ configPath: path.resolve(configPath), snapshot }, null, 2)}\n`,
+      { root: backupRoot },
+    );
   }
 
   // Azure traffic doesn't go to Fireworks: drop the "Hosted on Fireworks"
@@ -1134,18 +1262,19 @@ export async function enableOpencodeAzure({
   };
 }
 
-export async function disableOpencodeFireworks({ configPath, dataDir, wasEnabled = false }) {
+export async function disableOpencodeFireworks({ configPath, dataDir, home, wasEnabled = false }) {
   // The card is Nexus's alone (its own folder), so `off` removes it whatever
   // the config holds, and first: a disable that stops after restoring the
   // config would leave OpenCode unrouted, and `off` / `uninstall` would never
   // come back for it.
   await removeOpencodePlugin(configPath);
-  return disableOpencodeFireworksConfig({ configPath, dataDir, wasEnabled });
+  return disableOpencodeFireworksConfig({ configPath, dataDir, home, wasEnabled });
 }
 
-async function disableOpencodeFireworksConfig({ configPath, dataDir, wasEnabled = false }) {
-  const backupPath = opencodeBackupPath(dataDir, configPath);
-  const backup = await readJsonIfExists(backupPath);
+async function disableOpencodeFireworksConfig({ configPath, dataDir, home, wasEnabled = false }) {
+  const location = resolveOpencodeBackupLocation(dataDir, configPath, { home });
+  const { backupPath, root: backupRoot } = location;
+  const backup = readOpencodeBackupIfExists(dataDir, configPath, { home, location });
   const config = await readJsonIfExists(configPath);
   const hasBackup = backup.snapshot !== undefined;
 
@@ -1155,7 +1284,7 @@ async function disableOpencodeFireworksConfig({ configPath, dataDir, wasEnabled 
     return "unchanged";
   }
 
-  if (await restoreOpencodeSnapshot({ configPath, backupPath, backup })) {
+  if (await restoreOpencodeSnapshot({ configPath, backupPath, backup, root: backupRoot })) {
     return "restored";
   }
 

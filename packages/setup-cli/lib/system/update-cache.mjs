@@ -1,11 +1,11 @@
 import {
   readFileSync,
   existsSync,
-  mkdirSync,
   unlinkSync,
 } from "node:fs";
 import path from "node:path";
 import { writeFileAtomic } from "../io/atomic-write.mjs";
+import { ensurePrivateParent } from "../io/private-files.mjs";
 import { compareVersions } from "./release-notes.mjs";
 
 export function updateCachePath(home) {
@@ -26,8 +26,8 @@ export function readUpdateCache(home) {
 
 export async function writeUpdateCache(home, payload) {
   const filePath = updateCachePath(home);
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  await writeFileAtomic(filePath, `${JSON.stringify(payload)}\n`);
+  ensurePrivateParent(filePath);
+  await writeFileAtomic(filePath, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
 }
 
 /**

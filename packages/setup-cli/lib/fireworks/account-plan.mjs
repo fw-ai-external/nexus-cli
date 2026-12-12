@@ -8,54 +8,43 @@ import { FIREWORKS_GATEWAY_URL } from "./models.mjs";
 const AUTO_ONLY_PLAN_TIERS = new Set(["PRO", "TEAMS"]);
 
 /**
- * Whether the account's Nexus plan limits its coding catalog to the `auto`
- * mix: a Pro or Teams plan in any state, as the gateway gates it. Enterprise
- * and accounts without a plan are not limited. Never throws; a lookup that
- * could not get an answer (network, timeout, 429, 5xx) answers null, so callers
- * can tell it from an account without a plan. A rejected key or plan request
- * answers false: the gateway enforces the plan at inference.
- * `NEXUS_PLAN_CATALOG_FILTER=0` turns the check off.
- * @param {string} apiKey
- * @param {{ timeoutMs?: number }} [options] bounds the whole lookup; 0 keeps the gateway default.
- * @returns {Promise<boolean | null>}
- */
-export async function planLimitsCatalogToAuto(apiKey, options = {}) {
-  if (process.env.NEXUS_PLAN_CATALOG_FILTER === "0") {
-    return false;
-  }
-  const plan = await fetchNexusPlan(apiKey, options);
-  return planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null);
-}
-
-/**
- * Whether a plan tier from {@link fetchNexusPlanTier} limits the catalog to
- * `auto`; null (no answer) stays null. `NEXUS_PLAN_CATALOG_FILTER=0` answers
- * false.
+ * Whether a plan tier from {@link fetchNexusPlan} limits the catalog to
+ * `auto`; null (no answer) stays null. `NEXUS_PLAN_CATALOG_FILTER=0` or a plan
+ * with `allowModelChoice` enabled answers false.
  * @param {string | null} tier
+ * @param {{ allowModelChoice?: boolean }} [options]
  * @returns {boolean | null}
  */
-export function planTierLimitsCatalogToAuto(tier) {
+export function planTierLimitsCatalogToAuto(tier, { allowModelChoice = false } = {}) {
   if (process.env.NEXUS_PLAN_CATALOG_FILTER === "0") {
     return false;
   }
-  return tier === null ? null : AUTO_ONLY_PLAN_TIERS.has(tier);
+  if (tier === null) {
+    return null;
+  }
+  if (allowModelChoice) {
+    return false;
+  }
+  return AUTO_ONLY_PLAN_TIERS.has(tier);
 }
 
 /** No plan: an account without one, or a rejected key or plan request. */
-const NO_PLAN = Object.freeze({ catalogTier: "", tier: "", state: "" });
+const NO_PLAN = Object.freeze({ catalogTier: "", tier: "", state: "", allowModelChoice: false });
 
 /**
  * The account's Nexus plans, read two ways:
- * - `catalogTier`: the tier the gateway gates the catalog by, the newest
- *   plan that hasn't ended (else the newest ended one);
+ * - `catalogTier` and `allowModelChoice`: the plan the gateway gates the
+ *   catalog by — the newest plan that hasn't ended (else the newest ended
+ *   one). `allowModelChoice` is true only when that catalog plan is in force
+ *   (`ACTIVE` or `CANCELING`) and sets `allowModelChoice === true`;
  * - `tier` and `state`: the plan in force for billing, an active one first,
  *   so a newer replacement waiting for payment doesn't hide it.
- * All "" for an account without a plan or a rejected key or plan request;
- * null when the lookup got no answer (network, timeout, 429, 5xx). Never
- * throws.
+ * All "" (and `allowModelChoice: false`) for an account without a plan or a
+ * rejected key or plan request; null when the lookup got no answer (network,
+ * timeout, 429, 5xx). Never throws.
  * @param {string} apiKey
  * @param {{ timeoutMs?: number, gatewayUrl?: string }} [options] bounds the whole lookup; 0 keeps the gateway default.
- * @returns {Promise<{ catalogTier: string, tier: string, state: string } | null>}
+ * @returns {Promise<{ catalogTier: string, tier: string, state: string, allowModelChoice: boolean } | null>}
  */
 export async function fetchNexusPlan(apiKey, { timeoutMs = 0, gatewayUrl = "" } = {}) {
   // Specs stay offline: they describe the account's plan tier and state, or
@@ -64,10 +53,12 @@ export async function fetchNexusPlan(apiKey, { timeoutMs = 0, gatewayUrl = "" } 
   if (process.env.NEXUS_TEST === "1") {
     const tier = process.env.NEXUS_TEST_PLAN_TIER ?? "";
     if (tier === "UNAVAILABLE") return null;
+    const state = tier ? process.env.NEXUS_TEST_PLAN_STATE ?? "ACTIVE" : "";
     return {
       catalogTier: process.env.NEXUS_TEST_PLAN_CATALOG_TIER ?? tier,
       tier,
-      state: tier ? process.env.NEXUS_TEST_PLAN_STATE ?? "ACTIVE" : "",
+      state,
+      allowModelChoice: IN_FORCE_STATES.has(state) && process.env.NEXUS_TEST_PLAN_ALLOW_MODEL_CHOICE === "1",
     };
   }
   try {
@@ -98,11 +89,13 @@ export async function fetchNexusPlan(apiKey, { timeoutMs = 0, gatewayUrl = "" } 
     const plans = Array.isArray(nexusPlans) ? nexusPlans : [];
     const plan = planInForce(plans);
     const tier = typeof plan?.tier === "string" ? plan.tier : "";
-    const catalogTier = currentPlan(plans)?.tier;
+    const catalogPlan = currentPlan(plans);
+    const catalogTier = catalogPlan?.tier;
     return {
       catalogTier: typeof catalogTier === "string" ? catalogTier : "",
       tier,
       state: tier && typeof plan?.state === "string" ? plan.state : "",
+      allowModelChoice: IN_FORCE_STATES.has(catalogPlan?.state) && catalogPlan?.allowModelChoice === true,
     };
   } catch {
     return null;

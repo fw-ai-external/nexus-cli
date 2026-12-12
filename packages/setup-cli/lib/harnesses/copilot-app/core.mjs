@@ -8,7 +8,6 @@ import {
 } from "../../fireworks/model-id.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import {
-  COPILOT_FIREWORKS_BASE_URL,
   copilotModelIds,
   describeCopilotAppModels,
   resolveCopilotModelId,

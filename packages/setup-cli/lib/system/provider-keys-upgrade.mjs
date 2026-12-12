@@ -6,10 +6,12 @@ import {
   openaiKeyFromCustomHeaders,
 } from "../firerouter/core.mjs";
 import { HARNESS } from "../harness/id.mjs";
+import { deepseekPathsFor } from "../harness/context.mjs";
 import { getHarness } from "../harness/registry.mjs";
 import { resolveDataDir, userSettingsPath } from "../harnesses/claude/core.mjs";
 import { claudeSettingsUseNexusKeyHelper } from "../harnesses/claude/key-helper.mjs";
 import { CLAUDE_KEY_HELPER_FALLBACK_NOTE } from "../harnesses/claude/upgrade-reon.mjs";
+import { isForeignDeepseekProfile } from "../harnesses/deepseek/core.mjs";
 import { opencodeConfigPath } from "../harnesses/opencode/core.mjs";
 import { FIREWORKS_PROVIDER_ID, LEGACY_FIREWORKS_PROVIDER_IDS } from "../harnesses/opencode/nexus-plugin/ultrafast.mjs";
 import { isVscodeRunning } from "../harnesses/vscode/core.mjs";
@@ -123,6 +125,8 @@ export async function reapplySavedProviderKeysOnUpgrade(home, { run = runHarness
       const wanted = Object.keys(AUTO_PROVIDER_KEYS).filter((provider) => savedByProvider[provider]
         && AUTO_PROVIDER_KEYS[provider].ownSignIn !== id
         && AUTO_PROVIDER_KEYS[provider].reaches(harness));
+      if (id === HARNESS.DEEPSEEK && wanted.length
+        && await isForeignDeepseekProfile(deepseekPathsFor({ home }).settingsPath, home).catch(() => true)) continue;
       const present = wanted.length ? await harnessKeys(id, home) : null;
       const missingKeys = wanted.some((provider) => present[provider] !== savedByProvider[provider]);
       const legacyRouter = (id === HARNESS.CLAUDE && await claudeOnLegacyRouter(home))

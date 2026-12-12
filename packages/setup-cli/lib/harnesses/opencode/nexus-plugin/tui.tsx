@@ -215,7 +215,7 @@ function setupUltrafast(context: any): () => void {
       }
     })()
     if (!routeSessionId) {
-      showRateFeedback("Open a session first, then run /rate-good [reason] or /rate-bad [reason].", "warning")
+      showRateFeedback("Open a session first, then run /rate good [reason] or /rate bad [reason].", "warning")
       return
     }
     const messages = (() => {
@@ -266,7 +266,7 @@ function setupUltrafast(context: any): () => void {
               })
             })
             .then((res) => showRateFeedback(res.message, res.ok ? "success" : "warning"))
-            .catch(() => showRateFeedback("Could not send rating right now — please try /rate-good [reason] or /rate-bad [reason] again.", "warning"))
+            .catch(() => showRateFeedback("Could not send rating right now — please try /rate good [reason] or /rate bad [reason] again.", "warning"))
         },
         (error) => {
           debugPlugin("could not load OpenCode rating module", error, env)
@@ -421,6 +421,17 @@ function setupUltrafast(context: any): () => void {
 
   function RateCommands() {
     const palette = env?.NEXUS_RATINGS === "0" ? undefined : true
+    // Intentionally keep warning-only local interceptors for retired /rate-good
+    // and /rate-bad outside autocomplete (and off the palette) so unrecognized
+    // submissions with feedback never fall through OpenCode's submitInner to the
+    // model as chat prompts.
+    const retiredEnabled = () => {
+      try {
+        return context?.keymap?.mode?.current?.() !== "autocomplete"
+      } catch {
+        return true
+      }
+    }
     try {
       context?.keymap?.layer?.(() => ({
         mode: "global",
@@ -428,7 +439,7 @@ function setupUltrafast(context: any): () => void {
           {
             id: "fireworks.nexus.rate",
             title: "Rate session (good or bad)",
-            description: "Rate the current session ($0 tokens); use /rate-good [reason] or /rate-bad [reason]",
+            description: "Rate the current session ($0 tokens); use /rate good [reason] or /rate bad [reason]",
             group: "Fireworks Nexus",
             slash: { name: "rate", arguments: true },
             palette,
@@ -441,28 +452,32 @@ function setupUltrafast(context: any): () => void {
                 runRate({ args })
                 return
               }
-              showRateFeedback("Use /rate-good [reason] or /rate-bad [reason] to rate this session ($0 tokens).", "info")
+              showRateFeedback("Usage: /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", "info")
             },
           },
-          {
-            id: "fireworks.nexus.rate-good",
-            title: "Rate session: good",
-            description: "Record a positive rating for the current session (optional reason, $0 tokens)",
-            group: "Fireworks Nexus",
-            slash: { name: "rate-good", arguments: true },
-            palette,
-            run: (args?: unknown) => runRate({ grade: "good", reason: typeof args === "string" ? args : "" }),
-          },
-          {
-            id: "fireworks.nexus.rate-bad",
-            title: "Rate session: bad",
-            description: "Record a negative rating for the current session (optional reason, $0 tokens)",
-            group: "Fireworks Nexus",
-            slash: { name: "rate-bad", arguments: true },
-            palette,
-            run: (args?: unknown) => runRate({ grade: "bad", reason: typeof args === "string" ? args : "" }),
-          },
         ],
+      }))
+      context?.keymap?.layer?.(() => ({
+        mode: "global",
+        enabled: retiredEnabled,
+        commands: ["rate-good", "rate-bad"].map((name) => ({
+          id: `fireworks.nexus.${name}`,
+          title: `/${name} (retired)`,
+          description: "Replaced by /rate good [reason] or /rate bad [reason]",
+          group: "Fireworks Nexus",
+          slash: { name, arguments: true },
+          palette: undefined,
+          run: () => {
+            if (env?.NEXUS_RATINGS === "0") {
+              showRateFeedback("Session ratings are disabled (NEXUS_RATINGS=0).", "warning")
+              return
+            }
+            showRateFeedback(
+              `/${name} was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).`,
+              "warning",
+            )
+          },
+        })),
       }))
     } catch (error) {
       debugPlugin("could not register OpenCode rating commands", error, env)

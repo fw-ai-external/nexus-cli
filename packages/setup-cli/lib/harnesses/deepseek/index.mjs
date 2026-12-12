@@ -7,64 +7,43 @@ import {
 } from "../../cli/messages.mjs";
 import { defaultMainModel } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
-import { byokEnvFromHeaders } from "../../firerouter/core.mjs";
+import { byokEnvFromHeaders, firerouterByokHeaders } from "../../firerouter/core.mjs";
+import { savedAutoProviderKeys } from "../../config/auto-providers.mjs";
+import { readGlobalConfig } from "../../config/global-config.mjs";
 import {
   DEEPSEEK_API_KEY_ENV,
   DEEPSEEK_FIREWORKS_BASE_URL,
   DEEPSEEK_FIREWORKS_PROVIDER_ID,
   deepseekEffectiveFireworksState,
-  deepseekStoredProviderHeaders,
+  deepseekNeedsRestore,
   disableDeepseekFireworks,
   enableDeepseekFireworks,
-  readDeepseekCredentialsIfExists,
-  readDeepseekSettingsIfExists,
-  resolveDeepseekApiKey,
+  readDeepseekProviderHeaders,
+  readClaimedDeepseekKey,
+  readLegacyDeepseekKey,
 } from "./core.mjs";
-import { harnessHasFullKey } from "../../keys/harness-api-key.mjs";
 import { finishEnvHarnessOn } from "../../harness/env-hook.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
 import {
   deepseekPathsFor,
   ensureHomeForHarness,
+  pathOverrideFlags,
+  shellQuote,
 } from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { harnessStatusKeySource } from "../../keys/api-key.mjs";
 import { fireworksInferenceUrl, recordedHarnessResidency } from "../../fireworks/residency.mjs";
 
-/**
- * @param {import("../../harness/types.mjs").HarnessContext} ctx
- */
 async function deepseekResolveKey(ctx) {
-  const { settingsPath, credentialsPath } = deepseekPathsFor(ctx);
-  const { settings } = await readDeepseekSettingsIfExists(settingsPath);
-  const effective = await deepseekEffectiveFireworksState(settingsPath, settings);
-  if (effective.provider !== "fireworks") {
-    return "";
-  }
-  const { credentials } = await readDeepseekCredentialsIfExists(credentialsPath);
-  return resolveDeepseekApiKey({
-    mode: deepseekAuthModeFor(effective.provider, credentials),
-    credentials,
-  });
+  const { settingsPath } = deepseekPathsFor(ctx);
+  return (await deepseekEffectiveFireworksState(settingsPath, ctx.home)).provider
+    ? readClaimedDeepseekKey(settingsPath, { installationHome: ctx.home }) : "";
 }
 
-/** Auth mode from the effective provider (settings or profile patch). */
-function deepseekAuthModeFor(provider, credentials) {
-  if (provider !== "fireworks") {
-    return "missing";
-  }
-  const stored = credentials[DEEPSEEK_API_KEY_ENV];
-  return typeof stored === "string" && stored.trim() ? "literal" : "env-reference";
-}
-
-/** The Fireworks models DeepSeek Harness selects while routed (see HarnessAdapter.configuredModels). */
 async function deepseekConfiguredModels(ctx) {
   const { settingsPath } = deepseekPathsFor(ctx);
-  const { settings } = await readDeepseekSettingsIfExists(settingsPath);
-  const effective = await deepseekEffectiveFireworksState(settingsPath, settings);
-  return effective.provider === "fireworks" && effective.model
-    ? [{ slot: "main", model: effective.model }]
-    : [];
+  const { model } = await deepseekEffectiveFireworksState(settingsPath, ctx.home);
+  return model ? [{ slot: "main", model }] : [];
 }
 
 export default defineHarnessProfile({
@@ -73,46 +52,32 @@ export default defineHarnessProfile({
   configuredModels: deepseekConfiguredModels,
   resolveKey: deepseekResolveKey,
   paths: (ctx) => deepseekPathsFor(ctx),
+  needsRestore: deepseekNeedsRestore,
   keyEnvRef: DEEPSEEK_API_KEY_ENV,
-  // The dsh provider profile carries per-request headers: telemetry, the
-  // `nexus auto` scope, and the provider keys Nexus Auto reads.
   firerouter: {
     byok: "value",
     autoCatalog: true,
   },
   telemetryHeaders: true,
-  readByokEnv: async (_ctx, paths) => {
-    try {
-      const { settings } = await readDeepseekSettingsIfExists(paths.settingsPath);
-      return byokEnvFromHeaders(deepseekStoredProviderHeaders(settings));
-    } catch {
-      // An unparseable settings.yaml has no keys to keep; `on` reports it.
-      return {};
-    }
+  readByokEnv: async (ctx, paths) => {
+    const headers = await readDeepseekProviderHeaders({ ...paths, installationHome: ctx.home });
+    return byokEnvFromHeaders(headers);
   },
-  getExistingHarnessKey: async (_ctx, paths) => {
-    const { settings } = await readDeepseekSettingsIfExists(paths.settingsPath);
-    const effective = await deepseekEffectiveFireworksState(paths.settingsPath, settings);
-    if (effective.provider !== "fireworks") {
-      return "";
-    }
-    const { credentials } = await readDeepseekCredentialsIfExists(paths.credentialsPath);
-    return credentials[DEEPSEEK_API_KEY_ENV] ?? "";
-  },
-  enable: async ({ paths, effectiveKey, modelId, byokHeaders = {}, telemetryHeaders = {} }) => {
-    // Register the account's catalog, like the other picker harnesses. A
-    // TTL-cached snapshot serves offline; a cold start with no network fails
-    // the `on` rather than register a list that was never fetched.
+  getExistingHarnessKey: async (ctx, paths) => (
+    await readClaimedDeepseekKey(paths.settingsPath, { installationHome: ctx.home }) || await readLegacyDeepseekKey(paths)
+  ),
+  enable: async ({ ctx, paths, effectiveKey, modelId, residency, byokHeaders = {}, telemetryHeaders = {} }) => {
     const { ids: catalogModelIds, available: catalogAvailable } = await loadRegisterableModels({
       apiKey: effectiveKey,
     });
     return enableDeepseekFireworks({
-      settingsPath: paths.settingsPath,
-      credentialsPath: paths.credentialsPath,
-      dataDir: paths.dataDir,
+      ...paths,
+      installationHome: ctx.home,
       effectiveApiKey: effectiveKey,
       modelId,
+      residency,
       headers: { ...telemetryHeaders, ...byokHeaders },
+      savedProviderHeaders: firerouterByokHeaders(savedAutoProviderKeys(await readGlobalConfig(ctx.home))),
       catalogModelIds,
       catalogAvailable,
     });
@@ -121,13 +86,24 @@ export default defineHarnessProfile({
     harnessId: "deepseek",
     expectedKey: effectiveKey,
   }),
-  restartHint: () => printDeepseekRestartHint(),
-  disable: ({ paths, wasEnabled }) => disableDeepseekFireworks({
-    settingsPath: paths.settingsPath,
-    credentialsPath: paths.credentialsPath,
-    dataDir: paths.dataDir,
-    wasEnabled,
-  }),
+  restartHint: ({ ctx, paths }) => {
+    const customHome = ctx.home && ctx.home !== process.env.HOME;
+    const customConfig = ctx.configPath || ctx.settingsPath;
+    const manualPathHint = (ctx.platform ?? process.platform) === "win32"
+      || [customHome && ctx.home, customConfig && paths.settingsPath]
+        .some((value) => value && /[\u0000-\u001f\u007f-\u009f]/.test(value));
+    const manualFlags = manualPathHint
+      ? [customHome && "--home", customConfig && "--config-path"].filter(Boolean) : [];
+    printDeepseekRestartHint({
+      launch: true,
+      manualFlags,
+      flags: manualFlags.length ? "" : [
+        customHome ? `--home ${shellQuote(ctx.home)}` : "",
+        customConfig ? pathOverrideFlags({ configPath: paths.settingsPath }) : "",
+      ].filter(Boolean).join(" "),
+    });
+  },
+  disable: ({ ctx, paths }) => disableDeepseekFireworks({ ...paths, installationHome: ctx.home }),
   restartHintOff: (outcome) => {
     if (outcome !== "unchanged") {
       printDeepseekRestartHint();
@@ -135,51 +111,25 @@ export default defineHarnessProfile({
   },
   async providerStatus(ctx) {
     ensureHomeForHarness(ctx, HARNESS.DEEPSEEK);
-    const { settingsPath } = deepseekPathsFor(ctx);
-    const { settings } = await readDeepseekSettingsIfExists(settingsPath);
-    return (await deepseekEffectiveFireworksState(settingsPath, settings)).provider;
+    return (await deepseekEffectiveFireworksState(deepseekPathsFor(ctx).settingsPath, ctx.home)).provider;
   },
 
   async keyInUse(ctx) {
     ensureHomeForHarness(ctx, HARNESS.DEEPSEEK);
-    const { settingsPath, credentialsPath } = deepseekPathsFor(ctx);
-    const [{ settings }, { credentials }] = await Promise.all([
-      readDeepseekSettingsIfExists(settingsPath),
-      readDeepseekCredentialsIfExists(credentialsPath),
-    ]);
-    const { provider } = await deepseekEffectiveFireworksState(settingsPath, settings);
-    if (provider !== "fireworks") {
-      return null;
-    }
-    // Only a literal in the credentials file says which key it sends; an env
-    // reference sends whatever the shell exports.
-    const mode = deepseekAuthModeFor(provider, credentials);
-    return mode === "literal" ? resolveDeepseekApiKey({ mode, credentials }) || null : null;
+    return await deepseekResolveKey(ctx) || null;
   },
 
   async status(ctx) {
     ensureHomeForHarness(ctx, HARNESS.DEEPSEEK);
-    const { settingsPath, credentialsPath } = deepseekPathsFor(ctx);
-    const [{ settings }, { credentials }] = await Promise.all([
-      readDeepseekSettingsIfExists(settingsPath),
-      readDeepseekCredentialsIfExists(credentialsPath),
-    ]);
-
-    const effective = await deepseekEffectiveFireworksState(settingsPath, settings);
-    const provider = effective.provider;
-    const apiKeyMode = deepseekAuthModeFor(provider, credentials);
-    const model = effective.model;
-    // Presence only: reading the stored key here would cost a keychain
-    // prompt on every status call.
-    const hasAuthToken = await harnessHasFullKey(ctx, async () => (
-      provider === "fireworks"
-        ? resolveDeepseekApiKey({ mode: apiKeyMode, credentials })
-        : ""
-    ));
+    const { settingsPath } = deepseekPathsFor(ctx);
+    const { provider, model, baseUrl } = await deepseekEffectiveFireworksState(settingsPath, ctx.home);
+    const key = provider ? await readClaimedDeepseekKey(settingsPath, { installationHome: ctx.home }) : "";
+    const apiKeyMode = key ? "literal" : "missing";
+    const hasAuthToken = Boolean(key);
     const payload = {
       harness: HARNESS.DEEPSEEK,
       provider,
-      baseUrl: fireworksInferenceUrl(DEEPSEEK_FIREWORKS_BASE_URL, recordedHarnessResidency("deepseek", ctx.home)),
+      baseUrl: baseUrl ?? fireworksInferenceUrl(DEEPSEEK_FIREWORKS_BASE_URL, recordedHarnessResidency("deepseek", ctx.home)),
       modelProvider: DEEPSEEK_FIREWORKS_PROVIDER_ID,
       hasAuthToken,
       apiKeyMode,
