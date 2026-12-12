@@ -12,7 +12,7 @@ import {
   isClaudeNativeModel,
   normalizeModelId,
 } from "../../../lib/fireworks/model-id.mjs";
-import { isModelIdValidationApplicable } from "../../../lib/fireworks/model-servability.mjs";
+import { isModelIdValidationApplicable } from "../../../lib/fireworks/model-access.mjs";
 
 const FW_KEY = "fw_test_claude_key_00000000000000";
 

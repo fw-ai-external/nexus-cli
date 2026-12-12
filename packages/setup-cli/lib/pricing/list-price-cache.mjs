@@ -24,7 +24,7 @@ import { catalogTtlMs, ensureCacheParent, scopedCacheFilePath } from "../firewor
 import { fetchModelsDevApi } from "./models-dev.mjs";
 
 /** Where cached rows claim their rates came from. */
-export const MODELS_DEV_PRICING_SOURCE = "https://models.dev";
+const MODELS_DEV_PRICING_SOURCE = "https://models.dev";
 
 // Freshness shares the serverless catalog TTL (1h, overridable for tests via
 // NEXUS_CATALOG_TTL_MS): one knob for every catalog read, so list prices

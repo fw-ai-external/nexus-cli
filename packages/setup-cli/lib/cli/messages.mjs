@@ -194,6 +194,13 @@ function printSessionRestartHint(name) {
   printRestartHint(`Restart ${name} to use the new setup.`);
 }
 
+/** Droid reloads settings.json on its own; a running session keeps its model until `/model`. */
+export function printDroidRestartHint({ off = false } = {}) {
+  printRestartHint(off
+    ? "Droid reloads its settings on its own: the Nexus models are gone from `/model`. Start a new session if one is still using them."
+    : "Droid reloads its settings on its own: pick a Nexus model with `/model` (under Custom Models), or start a new session.");
+}
+
 export function printClaudeRestartHint() {
   printSessionRestartHint("Claude Code");
 }
@@ -246,8 +253,14 @@ export function printPiRestartHint() {
   printSessionRestartHint("Pi");
 }
 
-export function printDeepseekRestartHint() {
-  printSessionRestartHint("DeepSeek Harness");
+export function printDeepseekRestartHint({ launch = false, flags = "", manualFlags = [] } = {}) {
+  if (manualFlags.length) {
+    printRestartHint(`To open the Nexus profile, run nexus deepseek launch with the same ${manualFlags.join(" and ")} option(s) used to connect.`);
+  } else if (launch) {
+    printRestartHint(`Run \`nexus deepseek launch${flags ? ` ${flags}` : ""}\` to open the Nexus profile.`);
+  } else {
+    printSessionRestartHint("DeepSeek Harness");
+  }
 }
 
 /**

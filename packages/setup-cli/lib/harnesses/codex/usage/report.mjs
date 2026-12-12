@@ -104,7 +104,7 @@ async function collectRolloutsFrom(sessionsDir, fromDay) {
  *
  * @param {unknown} value
  */
-export function cleanModelId(value) {
+function cleanModelId(value) {
   return typeof value === "string" ? sanitize(value).replace(/\s+/g, "") : "";
 }
 
@@ -450,8 +450,8 @@ export function createCodexCallParser({ scope = "" } = {}) {
  * One unpriced call per API call in a rollout, plus the session's turn count
  * and first typed prompt.
  */
-export function parseCodexCalls(text, { scope = "" } = {}) {
-  const parser = createCodexCallParser({ scope });
+function parseCodexCalls(text) {
+  const parser = createCodexCallParser();
   const calls = [];
   let firstPrompt = "";
   for (const line of text.split(/\r?\n/)) {
@@ -490,7 +490,7 @@ function callFrom({ model, usage, turn, responseId, timestamp, index, scope = ""
  * @param {ReturnType<typeof parseCodexCalls>} parsed
  * @param {Map<string, { model: string, billedBy: string | null }>} [served]
  */
-export function priceCodexCalls(parsed, served = new Map()) {
+function priceCodexCalls(parsed, served = new Map()) {
   const rows = parsed.calls.map((call) => {
     const hit = served.get(call.key);
     const row = {
@@ -583,7 +583,7 @@ function descendantsOf(threadId, all) {
  *
  * @param {string} filePath
  */
-export async function parseCodexCallsFromFile(filePath) {
+async function parseCodexCallsFromFile(filePath) {
   const parser = createCodexCallParser({ scope: codexThreadIdFromPath(filePath) });
   const calls = [];
   let firstPrompt = "";
@@ -700,7 +700,7 @@ async function parseSession(parent, all, parse = parseRollout) {
  *
  * @param {{ main: { parsed: { calls: { responseId: string }[] } }, subagents: { parsed: { calls: { responseId: string }[] } }[] }} session
  */
-export function dedupeSessionCalls(session) {
+function dedupeSessionCalls(session) {
   /** Response id -> the rollout that first logged it. */
   const firstIn = new Map();
   const keep = ({ rollout, parsed }) => {

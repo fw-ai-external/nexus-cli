@@ -10,28 +10,21 @@ import { autoDisplayName, prettyModelName } from "../fireworks/models.mjs";
 import { isAutoModelId, resolveFireworksCatalog } from "../fireworks/model-specs.mjs";
 
 /**
- * Model selection shared by the two GitHub Copilot harnesses.
- *
- * `copilot-app` (desktop, ~/.copilot/data.db) and `copilot-cli`
- * (~/.copilot/providers.json) are separate harnesses because the products
- * share no config format. What they *do* share is which Fireworks models to
- * offer and what each one can do, so that lives here rather than being
- * duplicated or cross-imported between the two.
+ * Model selection shared by the two GitHub Copilot harnesses. `copilot-app`
+ * (desktop, ~/.copilot/data.db) and `copilot-cli` (~/.copilot/providers.json)
+ * share no config format, but offer the same Fireworks models with the same
+ * capabilities.
  */
 
 export const COPILOT_FIREWORKS_BASE_URL = FIREWORKS_OPENAI_BASE_URL;
 
 /**
- * Reasoning-effort levels published for every registered model.
- *
- * This is the shared ladder vocabulary ({@link ALL_REASONING_EFFORTS}), not a
- * per-model ladder: all four levels were probed against the gateway per model
- * and every one returns HTTP 200 on every model Nexus registers. `max`
- * matters — it is each model's strongest setting, so omitting it would hide a
- * level the gateway accepts. For a per-model ladder (e.g. to hide `max` where
- * it is unsupported), use `reasoningEffortNamesFor` from
- * `../fireworks/reasoning.mjs` — but only after probing, since narrowing this
- * list removes a level the gateway would have accepted.
+ * Reasoning-effort levels published for every registered model: the shared
+ * ladder vocabulary ({@link ALL_REASONING_EFFORTS}), not a per-model ladder.
+ * The gateway accepts all four levels on every model Nexus registers, and
+ * `max` is each model's strongest setting. Narrow per model with
+ * `reasoningEffortNamesFor` from `../fireworks/reasoning.mjs` only after
+ * probing, since that removes a level the gateway would have accepted.
  *
  * Deliberately absent: `none` (the GLM models reject it outright — "GLM-5.3 is
  * a thinking-only model"), `xhigh` (accepted, but sits between `high` and

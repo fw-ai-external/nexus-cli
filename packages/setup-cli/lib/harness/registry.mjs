@@ -5,17 +5,21 @@ import copilotApp from "../harnesses/copilot-app/index.mjs";
 import copilotCli from "../harnesses/copilot-cli/index.mjs";
 import cursor from "../harnesses/cursor/index.mjs";
 import deepseek from "../harnesses/deepseek/index.mjs";
+import { deepseekNeedsRestore, hasDeepseekSettingsBackups } from "../harnesses/deepseek/core.mjs";
 import hermes from "../harnesses/hermes/index.mjs";
+import droid from "../harnesses/droid/index.mjs";
 import opencode from "../harnesses/opencode/index.mjs";
 import pi from "../harnesses/pi/index.mjs";
 import vscode, { vscodeNeedsRestore } from "../harnesses/vscode/index.mjs";
 import { isHarnessRouted } from "./engine.mjs";
+import { deepseekPathsFor, deepseekRestoreOverrides } from "./context.mjs";
 import { HARNESSES } from "./id.mjs";
+import { readGlobalConfig } from "../config/global-config.mjs";
 
 /** @typedef {import("./types.mjs").HarnessAdapter} HarnessAdapter */
 
 const REGISTRY = new Map(
-  [claude, claudeDesktop, opencode, codex, pi, cursor, vscode, copilotApp, copilotCli, deepseek, hermes].map((adapter) => [adapter.id, adapter]),
+  [claude, claudeDesktop, opencode, codex, pi, cursor, vscode, copilotApp, copilotCli, deepseek, hermes, droid].map((adapter) => [adapter.id, adapter]),
 );
 
 /**
@@ -52,12 +56,22 @@ export async function listRoutedHarnessIds(ctx, home) {
   return listMatchingHarnessIds(ctx, home, isHarnessRouted);
 }
 
-export async function listHarnessIdsToRestore(ctx, home) {
-  if ((ctx.platform ?? process.platform) !== "win32") {
-    return listRoutedHarnessIds(ctx, home);
-  }
-  return listMatchingHarnessIds(ctx, home, (adapter, harnessCtx) =>
-    adapter === vscode ? vscodeNeedsRestore(harnessCtx) : isHarnessRouted(adapter, harnessCtx));
+export async function listHarnessIdsToRestore(ctx, home, { onUnverified } = {}) {
+  const config = await readGlobalConfig(home).catch(() => null);
+  return listMatchingHarnessIds(ctx, home, async (adapter, harnessCtx) => {
+    if (adapter === deepseek) {
+      if (!config || config.harnesses.deepseek?.customPaths?.length) return true;
+      for (const overrides of deepseekRestoreOverrides(home)) {
+        const paths = deepseekPathsFor({ ...harnessCtx, ...overrides });
+        if (await deepseekNeedsRestore(paths).catch(() => true) || await hasDeepseekSettingsBackups(paths.dataDir).catch(() => true)) return true;
+      }
+    }
+    if (adapter === vscode && (ctx.platform ?? process.platform) === "win32") return vscodeNeedsRestore(harnessCtx);
+    return isHarnessRouted(adapter, harnessCtx).catch(() => {
+      onUnverified?.(adapter);
+      return false;
+    });
+  });
 }
 
 async function listMatchingHarnessIds(ctx, home, matches) {

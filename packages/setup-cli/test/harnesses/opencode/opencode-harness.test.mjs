@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
@@ -301,6 +301,7 @@ describe("opencode harness integration", () => {
     const customDataDir = path.join(home, "custom-data");
     const original = JSON.stringify({ model: "openai/gpt-4", provider: {} }, null, 2) + "\n";
     await writeFile(configPath, original);
+    if (process.platform !== "win32") await chmod(configPath, 0o640);
 
     const dataDirArg = ["--data-dir", customDataDir];
 
@@ -314,10 +315,15 @@ describe("opencode harness integration", () => {
     assert.equal(routerOn.code, 0);
     assert.equal((await readJsonIfExists(backupPath)).snapshot?.raw, original);
 
+    await rm(configDir, { recursive: true });
     const off = await runFireconnect(["opencode", "off", ...dataDirArg], { HOME: home });
     assert.equal(off.code, 0);
     assert.equal(await readFile(configPath, "utf8"), original);
     assert.equal((await readJsonIfExists(backupPath)).snapshot, undefined);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(configPath)).mode & 0o777, 0o640);
+      assert.equal((await stat(configDir)).mode & 0o777, 0o700);
+    }
   });
 
   it("rejects --anthropic-api-key with a FireRouter model and persists nothing", async () => {

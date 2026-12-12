@@ -1,8 +1,7 @@
 import { bold, dim, muted, warn, yesNo } from "../ui.mjs";
 import {
-  formatBlockedModelsStatusNote,
+  formatModelAccessStatusNote,
   formatModelAccessUncheckedNote,
-  staleCatalogDate,
 } from "../fireworks/model-access.mjs";
 import { AZURE_PROVIDER_LABEL } from "../fireworks/azure-core.mjs";
 import { isFirerouterModel, isFirerouterModelPattern } from "../fireworks/model-id.mjs";
@@ -18,6 +17,7 @@ const HARNESS_LABELS = {
   "copilot-cli": "Copilot CLI",
   deepseek: "DeepSeek Harness",
   hermes: "Hermes Agent",
+  factory: "Factory Droid",
 };
 
 const AUTH_MODE_LABELS = {
@@ -214,10 +214,11 @@ function printHarnessStatus(title, fields, sections) {
  * nothing when every model is allowed or nothing is configured.
  * @param {string} harnessCommand the `nexus <command>` that switches models
  * @param {import("../fireworks/model-access.mjs").ModelAccessReport | undefined} report
- * @param {{ advice?: string }} [options] what to do about it, when `on` isn't the fix
+ * @param {{ advice?: string, codexRecoveryTarget?: string }} [options]
  */
-export function printModelAccessNote(harnessCommand, report, { advice } = {}) {
-  if (!report?.blocked?.length) {
+export function printModelAccessNote(harnessCommand, report, options) {
+  const note = formatModelAccessStatusNote(harnessCommand, report, options);
+  if (!note) {
     // "Not checked" must not read like "all allowed".
     const unchecked = formatModelAccessUncheckedNote(report);
     if (unchecked) {
@@ -227,8 +228,5 @@ export function printModelAccessNote(harnessCommand, report, { advice } = {}) {
     return;
   }
   console.log("");
-  console.log(warn(formatBlockedModelsStatusNote(harnessCommand, report.blocked, {
-    ...(advice ? { advice } : {}),
-    asOf: staleCatalogDate(report),
-  })));
+  console.log(warn(note));
 }

@@ -1163,13 +1163,10 @@ export default defineHarnessProfile({
 
   async usage(ctx) {
     ensureHomeForHarness(ctx, HARNESS.CLAUDE);
-    // Meter with live Fireworks prices, not just the static spec table. The
-    // serverless catalog is per-process (no disk cache) and only `status` warmed
-    // it before — so every `claude usage` / live-meter process priced from the
-    // static fallback. Warm it here (self-gates on a genuine fw_ key) before any
-    // cost is computed. Fully best-effort: resolving the key can throw on a
-    // malformed/unreadable settings file, and usage must still work off the
-    // session logs, so the whole warm is wrapped, not just the fetch.
+    // Refresh Fireworks pricing before computing costs, even if the catalog
+    // is cached (Fireworks catalog only for an fw_ key). Key resolution and
+    // the refresh are both best-effort so usage can still read the session
+    // logs if either fails.
     let claudeKey = "";
     let usesNexusHelper = false;
     try {

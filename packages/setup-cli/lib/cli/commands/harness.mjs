@@ -1,15 +1,31 @@
 import process from "node:process";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 import { dispatchHarnessCommand } from "../../harness/types.mjs";
 import { getHarness } from "../../harness/registry.mjs";
 import { readGlobalConfig } from "../../config/global-config.mjs";
 import { AUTO_PROVIDER_KEYS } from "../../keys/auto-provider-keys.mjs";
 import { PROVIDER_KEYS_DOCS_URL } from "../messages.mjs";
 import { checkHarnessInstall } from "../../harness/detect.mjs";
+import { isAbsoluteWindowsPath } from "../../system/win-command.mjs";
+import { NODE_CODE_LOADING_ENV } from "../../system/node-finder.mjs";
 import { HARNESS_PATH_FLAGS } from "../parse-args.mjs";
 import { FILE_CONFIG_HARNESS_SET, HARNESS } from "../../harness/id.mjs";
 import { assertNotFirerouterModelId } from "../../fireworks/model-id.mjs";
+import { deepseekPathsFor, shellQuote } from "../../harness/context.mjs";
+import {
+  DEEPSEEK_NEXUS_PROFILE,
+  resolveDeepseekLaunchHome,
+} from "../../harnesses/deepseek/core.mjs";
+import { resolveDeepseekLaunchCommand } from "../../harnesses/deepseek/launch-command.mjs";
 
 const IDE_HARNESSES = new Set([HARNESS.CURSOR, HARNESS.VSCODE, HARNESS.CODEX, HARNESS.COPILOT_APP]);
+
+const DEEPSEEK_TRANSPORT_OVERRIDES = new Set([
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY",
+  "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF",
+]);
 
 // What pays for a provider in the harness whose own sign-in covers it, so a
 // key saved with `nexus auto` never goes there.
@@ -131,7 +147,7 @@ function validateHarnessOptions(route, ctx) {
     throw new Error("--settings-path is supported only by Claude and Pi.");
   }
   if (ctx.configPath && !FILE_CONFIG_HARNESS_SET.has(harnessId)) {
-    throw new Error("--config-path is supported only by OpenCode, Codex, Pi, DeepSeek Harness, and Hermes Agent.");
+    throw new Error("--config-path is supported only by OpenCode, Codex, Pi, DeepSeek Harness, Hermes Agent, and Factory Droid.");
   }
   if (ctx.dbPath && harnessId !== HARNESS.CURSOR && harnessId !== HARNESS.COPILOT_APP) {
     throw new Error("--db-path is supported only by Cursor and the Copilot app.");
@@ -249,6 +265,46 @@ export async function runHarnessCommand(route, ctx) {
         : `${message} Run: nexus ${route.harnessId} help`,
     );
   }
+  if (route.harnessId === HARNESS.DEEPSEEK && route.verb === "launch") {
+    if (!(process.platform === "win32" ? isAbsoluteWindowsPath(home) : path.isAbsolute(home))) {
+      throw new Error("DeepSeek launch requires an absolute home path. Pass an absolute --home or set HOME to an absolute path.");
+    }
+    const { settingsPath } = deepseekPathsFor(onCtx);
+    const dshHome = await resolveDeepseekLaunchHome(settingsPath, home);
+    if (!dshHome) {
+      throw new Error("Run nexus deepseek on before launching the Nexus profile.");
+    }
+    let rejected;
+    const launcher = await resolveDeepseekLaunchCommand({
+      onRejectedDirectory: (dir, details) => { rejected ??= { dir, ...details }; },
+    });
+    if (!launcher) {
+      const prefix = "No trusted DeepSeek Harness installation found.";
+      if (!rejected) throw new Error(`${prefix} Install dsh globally with npm in a protected directory.`);
+      const { dir, reason, removeWrite } = rejected;
+      const displayPath = dir.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
+      const privateInstall = "dsh under a private npm prefix such as ~/.npm-global";
+      const fix = removeWrite && dir === displayPath
+        ? `Run \`chmod ${removeWrite} ${shellQuote(dir)}\` if you own the directory, or install ${privateInstall}.`
+        : `Install ${privateInstall}.`;
+      throw new Error(`${prefix} ${JSON.stringify(displayPath)} is ${reason}. ${fix}`);
+    }
+    const { command, args, dirs } = launcher;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => {
+      const normalized = name.toUpperCase();
+      return !/^(LD_|DYLD_)/.test(normalized)
+        && !NODE_CODE_LOADING_ENV.includes(normalized)
+        && !DEEPSEEK_TRANSPORT_OVERRIDES.has(normalized)
+        && !["PATH", "DSH_HOME", "NEXUS_DSH_FIREWORKS_API_KEY", "FIREWORKS_API_KEY"].includes(normalized);
+    }));
+    const { status, error, signal } = spawnSync(command, [...args, "--profile", DEEPSEEK_NEXUS_PROFILE], {
+      stdio: "inherit",
+      env: { ...env, PATH: dirs.join(path.delimiter), DSH_HOME: dshHome },
+    });
+    if (error) throw error;
+    process.exitCode = status ?? (signal ? 1 : 0);
+    return;
+  }
   const outcome = await dispatchHarnessCommand(adapter, route, onCtx);
   if (
     route.verb === "on"
@@ -257,4 +313,5 @@ export async function runHarnessCommand(route, ctx) {
   ) {
     await finalizeClaudeOnOutcome(outcome);
   }
+  return outcome;
 }

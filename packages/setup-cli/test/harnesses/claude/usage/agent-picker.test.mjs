@@ -14,7 +14,6 @@ import {
 import { symbols } from "../../../../lib/ui/style.mjs";
 import {
   formatSubagentLabel,
-  formatUsageCachePct,
   listSessionAgents,
   parseClaudeSubagentMeta,
   parseParentSubagentSpawnMeta,
@@ -23,6 +22,7 @@ import { runClaudeUsageLive } from "../../../../lib/harnesses/claude/usage/live.
 import { Dashboard, ModelIndex } from "../../../../lib/harnesses/claude/usage/meter.mjs";
 import { METER } from "../../../../lib/ui/palette.mjs";
 import {
+  formatUsageCachePct,
   formatUsageCost,
   usageCostDigits,
 } from "../../../../lib/harnesses/claude/usage/format.mjs";

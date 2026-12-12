@@ -52,8 +52,7 @@ import { codexKeyExportHome, codexNexusKeyExport, codexUsesKeyExport } from "./k
 import { matchCodexRatePrompt } from "./rate-prompt.mjs";
 import { parseToml } from "./toml.mjs";
 
-export const CODEX_RATE_HOOK_MARKER = "bin/codex-rate-hook.mjs";
-export const CODEX_RATE_HOOK_TIMEOUT_SECONDS = 5;
+const CODEX_RATE_HOOK_TIMEOUT_SECONDS = 5;
 export const CODEX_RATE_HOOK_ENV = "NEXUS_CODEX_RATE_HOOK";
 export const CODEX_RATE_HOOK_ENABLED_NOTE =
   "Experimental Codex rating hook is enabled (~/.codex/hooks.json): approve it once when "
@@ -142,7 +141,7 @@ export function isNexusCodexRateHookCommand(hook) {
     || NEXUS_CODEX_RATE_HOOK_PATH_RE.test(normalized);
 }
 
-export function isNexusCodexRateHookEntry(entry) {
+function isNexusCodexRateHookEntry(entry) {
   if (!entry || typeof entry !== "object" || !Array.isArray(entry.hooks)) {
     return false;
   }

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { itIfPosix } from "../platform.mjs";
 
 import { writeFileAtomic } from "../../lib/io/atomic-write.mjs";
+import { readRawSnapshotIfExists, writeRawSnapshot } from "../../lib/io/raw-snapshot.mjs";
 
 test("writes file content", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
@@ -44,6 +45,69 @@ itIfPosix("preserves an existing target's mode when mode is omitted", async () =
   await writeFile(target, "old", { mode: 0o600 });
   await writeFileAtomic(target, "new");
   assert.equal((await stat(target)).mode & 0o777, 0o600);
+});
+
+itIfPosix("writes legacy snapshots with private permissions without changing existing directories", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
+  const existing = path.join(dir, "existing");
+  await writeFileAtomic(path.join(existing, "other.json"), "{}");
+  const existingMode = (await stat(existing)).mode & 0o777;
+  const target = path.join(existing, "new", "config.json");
+  await writeRawSnapshot(target, { existed: true, raw: "{}\n" });
+  assert.equal(await readFile(target, "utf8"), "{}\n");
+  assert.equal((await stat(target)).mode & 0o777, 0o600);
+  assert.equal((await stat(path.dirname(target))).mode & 0o777, 0o700);
+  assert.equal((await stat(existing)).mode & 0o777, existingMode);
+});
+
+itIfPosix("drops group and other permissions when a snapshot has no saved group", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
+  const target = path.join(dir, "config.json");
+  await writeRawSnapshot(target, { existed: true, raw: "{}\n", mode: 0o664 });
+  assert.equal(await readFile(target, "utf8"), "{}\n");
+  assert.equal((await stat(target)).mode & 0o777, 0o600);
+});
+
+for (const { chownFails, expectedMode, outcome } of [
+  { chownFails: false, expectedMode: 0o640, outcome: "preserves the saved mode when chown succeeds" },
+  { chownFails: true, expectedMode: 0o600, outcome: "restores privately when chown fails with EPERM" },
+]) {
+  itIfPosix(outcome, async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const target = path.join(dir, "config.json");
+    const initial = await open(target, "w", 0o600);
+    const info = await initial.stat().finally(() => initial.close());
+    const savedGid = info.gid === 0 ? 1 : 0;
+    const chown = t.mock.method(Object.getPrototypeOf(initial), "chown", async () => {
+      if (chownFails) throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+    });
+
+    await writeRawSnapshot(target, { existed: true, raw: "{}\n", mode: 0o640, gid: savedGid });
+
+    assert.equal(chown.mock.callCount(), 1);
+    assert.deepEqual(chown.mock.calls[0].arguments, [info.uid, savedGid]);
+    assert.equal(await readFile(target, "utf8"), "{}\n");
+    assert.equal((await stat(target)).mode & 0o777, expectedMode);
+  });
+}
+
+itIfPosix("snapshots a symlink target without its group or non-owner permissions", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "atomic-"));
+  const target = path.join(dir, "target.json");
+  const link = path.join(dir, "config.json");
+  await writeFile(target, "{}\n");
+  await chmod(target, 0o664);
+  await symlink(target, link);
+
+  const snapshot = await readRawSnapshotIfExists(link);
+  assert.deepEqual(snapshot, { existed: true, raw: "{}\n", mode: 0o600 });
+  await writeRawSnapshot(link, snapshot);
+  const restored = await lstat(link);
+  assert.equal(restored.isFile(), true);
+  assert.equal(restored.mode & 0o777, 0o600);
+  assert.equal(await readFile(link, "utf8"), "{}\n");
+  assert.equal((await stat(target)).mode & 0o777, 0o664);
 });
 
 test("leaves no temp files behind", async () => {

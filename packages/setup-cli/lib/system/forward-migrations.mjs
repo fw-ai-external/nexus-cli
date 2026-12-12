@@ -28,7 +28,7 @@ import { migratePiExtensionOnUpgrade, refreshPiCatalogForHome } from "../harness
 import { migrateCopilotCliFirerouterOnUpgrade } from "../harnesses/copilot-cli/upgrade-migrations.mjs";
 import { migrateCopilotAppFirerouterOnUpgrade } from "../harnesses/copilot-app/upgrade-migrations.mjs";
 import { migrateCursorFirerouterOnUpgrade } from "../harnesses/cursor/upgrade-migrations.mjs";
-import { migrateDeepseekFirerouterOnUpgrade } from "../harnesses/deepseek/upgrade-migrations.mjs";
+import { deepseekProfileMigrationFailure, migrateDeepseekFirerouterOnUpgrade, migrateDeepseekProfileOnUpgrade } from "../harnesses/deepseek/upgrade-migrations.mjs";
 import {
   migrateClaudeDesktopEgressOnUpgrade,
   migrateClaudeDesktopCredentialOnUpgrade,
@@ -38,7 +38,10 @@ import {
 import {
   migrateVscodeFirerouterOnUpgrade,
   migrateVscodeResponsesApiType,
+  migrateVscodeReasoningEffortOnUpgrade,
   migrateVscodeThinkingOnUpgrade,
+  vscodeReasoningEffortMigrationNote,
+  vscodeReasoningEffortSkippedNote,
   vscodeThinkingMigrationNote,
   vscodeThinkingSkippedNote,
 } from "../harnesses/vscode/upgrade-migrations.mjs";
@@ -61,7 +64,7 @@ import {
  * @type {Array<{
  *   run: (home: string) => Promise<boolean>,
  *   success: string,
- *   failure: string,
+ *   failure: string | ((error: unknown) => string),
  *   skipped?: string,
  * }>}
  */
@@ -114,7 +117,7 @@ async function migrateAutoCatalogNotes(home, autoCatalogOpts = {}) {
   return notes;
 }
 
-const HARNESS_FORWARD_MIGRATIONS = [
+export const HARNESS_FORWARD_MIGRATIONS = [
   {
     run: migrateVscodeResponsesApiType,
     success: "Updated VS Code's Fireworks provider to the chat-completions API — restart VS Code to pick it up.",
@@ -224,7 +227,9 @@ const HARNESS_FORWARD_MIGRATIONS = [
   {
     run: refreshPiCatalogForHome,
     success: "Updated Pi's Fireworks models: Nexus CLI now adds only the models Pi doesn't already know, so Pi's own settings apply to the rest. Restart Pi to pick it up.",
-    failure: "Couldn't update Pi's Nexus CLI setup. Re-run nexus pi on.",
+    failure: (error) => (error?.code === "PI_PROJECT_TRUST_REVOKED"
+      ? `Pi routing removed: ${error.message}`
+      : "Couldn't update Pi's Nexus CLI setup. Re-run nexus pi on."),
   },
   {
     run: migratePiExtensionOnUpgrade,
@@ -260,6 +265,12 @@ const HARNESS_FORWARD_MIGRATIONS = [
     skipped: vscodeThinkingSkippedNote,
   },
   {
+    run: migrateVscodeReasoningEffortOnUpgrade,
+    success: vscodeReasoningEffortMigrationNote,
+    failure: "Couldn't add the Effort Level picker to VS Code's Fireworks models. Quit VS Code, then re-run nexus vscode.",
+    skipped: vscodeReasoningEffortSkippedNote,
+  },
+  {
     run: migrateCopilotAppFirerouterOnUpgrade,
     success: "FireRouter is now Nexus Auto: removed the FireRouter rows from the Copilot app's model list. Use `auto` instead. Restart the Copilot app to pick it up.",
     failure: "Couldn't remove the FireRouter rows from the Copilot app. Quit it, then re-run nexus update.",
@@ -275,6 +286,11 @@ const HARNESS_FORWARD_MIGRATIONS = [
     run: migrateDeepseekFirerouterOnUpgrade,
     success: "FireRouter is now Nexus Auto: moved DeepSeek Harness to `auto`. Restart dsh to pick it up.",
     failure: "Couldn't move DeepSeek Harness from FireRouter to Nexus Auto. Re-run nexus deepseek on.",
+  },
+  {
+    run: migrateDeepseekProfileOnUpgrade,
+    success: "Cleaned up legacy Nexus DeepSeek settings. Use nexus deepseek launch to open the Nexus profile after connecting.",
+    failure: deepseekProfileMigrationFailure,
   },
   {
     run: migrateClaudeBakedAnthropicKeyOnUpgrade,
@@ -374,7 +390,7 @@ async function migrationNote({ run, success, failure, skipped }, home) {
     if (skipped && isMigrationSkipped(error)) {
       return typeof skipped === "function" ? skipped(error) : skipped;
     }
-    return failure;
+    return typeof failure === "function" ? failure(error) : failure;
   }
 }
 

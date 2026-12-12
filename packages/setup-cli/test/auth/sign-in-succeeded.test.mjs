@@ -14,6 +14,8 @@ import { persistApiKeyToKeychain } from "../../lib/keys/api-key.mjs";
 import { resetSecretStoreForTests } from "../../lib/keys/secret-store.mjs";
 import { signInSucceeded } from "../../lib/cli/commands/login.mjs";
 
+delete process.env.DSH_HOME;
+
 const VALID_KEY = "fw_sis_valid_key_0000000000000000";
 const REJECTED_KEY = "fw_sis_rejected_key_00000000000";
 

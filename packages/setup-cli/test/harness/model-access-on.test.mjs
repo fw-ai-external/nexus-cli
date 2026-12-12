@@ -4,7 +4,9 @@
 // other account's catalog.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 
+import { readGlobalConfig } from "../../lib/config/global-config.mjs";
 import { engineOn } from "../../lib/harness/engine.mjs";
 import { buildServerlessCatalogSnapshot } from "../../lib/fireworks/models.mjs";
 import {
@@ -79,6 +81,41 @@ function inTempHome(prefix, fn) {
 }
 
 describe("on: a configured model the catalog no longer lists", () => {
+  it("keeps a new custom path when a failed enable left something to restore", async () => {
+    await inTempHome("retain-failed-harness-profile-", async (home) => {
+      const { profile } = fakeProfile("served-model");
+      const configPath = path.join(home, "custom", "opencode.json");
+      let partial = false;
+      profile.paths = (ctx) => ({ configPath: ctx.configPath || path.join(home, "default.json") });
+      profile.providerStatus = async () => null;
+      profile.enable = async () => {
+        partial = true;
+        throw new Error("could not save route");
+      };
+      profile.needsRestore = async (paths) => paths.configPath === configPath && partial;
+      await assert.rejects(engineOn(profile, { home, configPath, quiet: true }), /could not save route/);
+      const { harnesses } = await readGlobalConfig(home);
+      assert.deepEqual(harnesses.opencode.customPaths, [{ configPath }]);
+    });
+  });
+
+  it("does not offer a Codex model switch when only MiniMax is listed", async () => {
+    await inTempHome("model-access-on-codex-", async (home) => {
+      cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot([
+        mockServerlessModel({ id: "accounts/fireworks/models/minimax-latest" }),
+      ]), { apiKey: KEY });
+      const { profile, calls } = fakeProfile("gpt-example-account-only");
+      const questions = [];
+      const stderr = await withStderr(() => engineOn({ ...profile, id: "codex" }, {
+        home, askModelSwitch: async (question) => { questions.push(question); return true; },
+      }));
+      assert.deepEqual(questions, []);
+      assert.deepEqual(calls, [""]);
+      assert.match(stderr, /lists no Codex-compatible model to switch to/);
+      assert.doesNotMatch(stderr, /--model minimax-latest/);
+    });
+  });
+
   it("re-on at a terminal switches a blocked model to a served one on yes", async () => {
     await inTempHome("model-access-on-yes-", async (home) => {
       cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot(ROWS), { apiKey: KEY });

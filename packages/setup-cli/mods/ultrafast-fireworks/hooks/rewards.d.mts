@@ -24,6 +24,8 @@ export function keyFromHelperOutput(stdout: unknown): string
 export const HELPER_KEY_MS: number
 export const HELPER_TIMEOUT_MS: number
 export const HELPER_MAX_NODES: number
+export const WINDOWS_NODE_ENV_CLEAR: string
+export const WINDOWS_BARE: RegExp
 export const HELPER_BLANK_ENV: Readonly<Record<string, string>>
 export type HelperKeyCache = { argv: string[], key: string, at: number, outcome: string }
 export function keyFromNexusHelper(options: {

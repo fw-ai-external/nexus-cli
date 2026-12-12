@@ -27,8 +27,18 @@ import { lookupFireworksPricing } from "../fireworks/pricing.mjs";
 import {
   firerouterDisplayName,
   preferLatestAliases,
+  prettyModelName,
 } from "../fireworks/models.mjs";
-import { prettyClaudeLabel, providerListPricing } from "./incumbent-detect.mjs";
+import { providerListPricing } from "./list-pricing.mjs";
+
+function prettyClaudeLabel(modelId) {
+  const id = String(modelId).toLowerCase();
+  if (id.includes("opus")) return "Claude Opus";
+  if (id.includes("haiku")) return "Claude Haiku";
+  if (id.includes("sonnet")) return "Claude Sonnet";
+  if (id.includes("claude")) return "Claude";
+  return prettyModelName(modelId) || "Claude";
+}
 
 /** Claude Code subscription aliases — routed through Fireworks when fireconnected. */
 export const ANTHROPIC_SLOT_IDS = Object.freeze(["opus", "sonnet", "haiku", "fable"]);

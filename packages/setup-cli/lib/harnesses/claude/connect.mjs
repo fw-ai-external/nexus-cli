@@ -38,11 +38,6 @@ export function claudeSlotOverridesFromCtx(ctx) {
   return overrides;
 }
 
-/** Whether any tier-slot flag (`--opus` … `--subagent`) was passed. */
-export function hasClaudeSlotOverrides(ctx) {
-  return CLAUDE_TIER_SLOTS.some((slot) => Boolean(ctx[slot]?.trim()));
-}
-
 /**
  * @param {{ main?: string }} ctx
  * @returns {string | null} normalized model id, or null when unset / native

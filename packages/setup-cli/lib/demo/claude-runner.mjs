@@ -106,7 +106,7 @@ export function parseStreamJson(obj) {
       // "responding" over an empty pane reads as a stall.
       out.status = "Model reasoning — no output yet…";
       // The model that ACTUALLY served the request — not the alias we asked for.
-      // See the `assistant` branch for why this is what pricing must use.
+      // See the `assistant` branch for when pricing uses the resolved model.
       if (typeof ev.message?.model === "string" && ev.message.model) {
         out.resolvedModel = ev.message.model;
       }
@@ -129,13 +129,9 @@ export function parseStreamJson(obj) {
   }
 
   if (obj.type === "assistant") {
-    // Each assistant message names the model that actually served it. This is
-    // the ONLY reliable price key: the `--model` argument is often an alias that
-    // resolves to something else — `firerouter[1m]` and even `glm-fast-latest[1m]`
-    // both report `accounts/fireworks/models/glm-5p2`. Pricing by the requested
-    // alias therefore bills the wrong model (and for firerouter there is no
-    // alias price at all, so it fell through to a generic reference rate).
-    // This is the same per-message model `claude usage`/`claude live` price from.
+    // Each assistant message names the model that actually served it, which
+    // can differ from `--model`: a router or alias resolves to a base model.
+    // priceClaudeUsage chooses between the two as the price key.
     if (typeof obj.message?.model === "string" && obj.message.model) {
       out.resolvedModel = obj.message.model;
     }
@@ -486,14 +482,10 @@ export async function runClaude({
     args.push("--append-system-prompt", systemPrompt);
   }
   // Tools are disabled by default (`--tools ""`). The demo asks for one
-  // self-contained HTML file, which needs no tools — and leaving them on is
-  // expensive in both time and tokens:
-  //   * tool definitions bloat the prompt (glm input 111k -> 49k without them);
-  //   * the model burns a turn on TodoWrite before starting;
-  //   * it writes the file with Write AND echoes it as text, generating the
-  //     whole document twice (opus output 11,995 -> 2,578 tokens).
-  // Measured on the same tictactoe prompt: glm-fast 18s -> 10s, opus 135s -> 28s
-  // (~4.8x) with cache-write down 120,689 -> 73,539.
+  // self-contained HTML file, which needs no tools, and leaving them on costs
+  // time and tokens: tool definitions bloat the prompt, the model spends a
+  // turn on TodoWrite, and it writes the file with Write and then echoes it as
+  // text, generating the document twice.
   //
   // User MCPs (Google Drive, filesystem servers, etc.) live in ~/.claude.json
   // and are NOT covered by `--tools ""`. `--strict-mcp-config` with no
@@ -593,13 +585,10 @@ export async function runClaude({
       return; // non-JSON line (banner/etc.) — ignore
     }
     const parsed = parseStreamJson(obj);
-    // ANY event proves the stream is alive. The first-token watchdog exists to
-    // catch a DEAD connection, not a slow model — so reset it here rather than
-    // only on events that happen to carry a status string. Opus streams
-    // `signature_delta` events during encrypted reasoning; those match none of
-    // the status-setting branches, so a long think emitted no status, the timer
-    // ran out, we SIGTERMed the model, and Claude Code reported the kill back as
-    // "error_during_execution · terminal aborted_streaming".
+    // Any event proves the stream is alive. The first-token watchdog catches a
+    // dead connection, not a slow model, so reset it here rather than only on
+    // events that set a status: `signature_delta` events during encrypted
+    // reasoning set none, and a long think would otherwise be killed as a stall.
     resetFirstTokenTimer();
     if (parsed.error) {
       // An in-stream error event OR a `result` event with subtype error. Don't
@@ -668,22 +657,9 @@ export async function runClaude({
       if (typeof parsed.outputTokens === "number") resultOutput = parsed.outputTokens;
       if (typeof parsed.costUsd === "number") resultCostUsd = parsed.costUsd;
       if (parsed.sessionId) sessionId = parsed.sessionId;
-      // Cost via the shared computeClaudeUsageCost (the same function
-      // `claude usage`/`claude live` use on session data) — correct cache
-      // write/read bucketing plus geo/batch/web-search handling.
-      //
-      // Choosing the price key is subtle, because the two candidates carry
-      // different information:
-      //   * the REQUESTED id is the router, which is what determines the serving
-      //     TIER and therefore the rate (glm-fast-latest = $2.10/$6.60 fast,
-      //     glm-latest = $1.40/$4.40 standard);
-      //   * the RESOLVED id from the assistant messages is the BASE MODEL, which
-      //     identifies the family but NOT the tier — glm-fast-latest, glm-latest
-      //     and glm-5p2-fast all report accounts/fireworks/models/glm-5p2.
-      // So prefer the requested id whenever it has its own Fireworks price, or a
-      // fast router silently gets billed at standard rates. Only fall back to
-      // the resolved model when the request was an opaque router with no price
-      // of its own (firerouter), where the backend it picked is the only key.
+      // Cost via the shared computeClaudeUsageCost, the function
+      // `claude usage`/`claude live` use on session data. priceClaudeUsage
+      // chooses the requested or the resolved model as the price key.
       usagePricing = priceClaudeUsage({ model, resolvedModel, usage: parsed.usage });
       // The result event's totals are authoritative — surface them to the live
       // meter so the cost reflects real usage as soon as the run finishes.

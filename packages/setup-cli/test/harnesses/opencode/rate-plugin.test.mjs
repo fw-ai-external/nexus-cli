@@ -61,10 +61,9 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
       assert.equal(existsSync(path.join(dir, "rate.mjs")), true);
       const tuiSource = await readFile(path.join(dir, "tui.tsx"), "utf8");
       assert.match(tuiSource, /slash:\s*\{\s*name:\s*"rate",\s*arguments:\s*true\s*\}/);
-      assert.match(tuiSource, /slash:\s*\{\s*name:\s*"rate-good",\s*arguments:\s*true\s*\}/);
-      assert.match(tuiSource, /slash:\s*\{\s*name:\s*"rate-bad",\s*arguments:\s*true\s*\}/);
-      assert.doesNotMatch(tuiSource, /please try \/rate again/, "retry copy directs users to /rate-good [reason] or /rate-bad [reason]");
-      assert.match(tuiSource, /please try \/rate-good \[reason\] or \/rate-bad \[reason\] again/);
+      assert.doesNotMatch(tuiSource, /please try \/rate again/, "retry copy directs users to an actionable /rate command");
+      assert.match(tuiSource, /please try \/rate good \[reason\] or \/rate bad \[reason\] again/);
+      assert.match(tuiSource, /Open a session first, then run \/rate good \[reason\] or \/rate bad \[reason\]\./);
       assert.match(tuiSource, /const providerId = activeSessionProviderId\(/, "tui resolves non-reverted session providerId");
       assert.match(tuiSource, /runtimeBaseURLs:\s*runtimeProviderBaseURLs\(context,\s*providerId\)/, "tui forwards all runtime provider baseURLs to submitOpencodeRating");
       assert.match(tuiSource, /const showRateFeedback = \(message: string, variant: "success" \| "warning" \| "info"\)/, "showRateFeedback accepts explicit toast variant including info");
@@ -82,12 +81,15 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
       const demoFn = tuiSource.match(/function DemoCommand\(\)\s*\{[\s\S]*?\n  \}/);
       assert.ok(demoFn && !demoFn[0].includes("fireworks.nexus.rate"), "DemoCommand only registers ultrafast-demo");
       const rateFn = tuiSource.match(/function RateCommands\(\)\s*\{[\s\S]*?\n  \}/);
-      assert.ok(rateFn && rateFn[0].includes('mode: "global"') && rateFn[0].includes("fireworks.nexus.rate-good"), "RateCommands registers global rating layer");
+      assert.ok(rateFn && rateFn[0].includes('mode: "global"') && rateFn[0].includes("fireworks.nexus.rate"), "RateCommands registers global rating layer");
       assert.doesNotMatch(rateFn[0], /if\s*\(\s*env\?\.NEXUS_RATINGS\s*===\s*"0"\s*\)\s*return\s+null/, "RateCommands keeps slash interception registered when NEXUS_RATINGS=0");
-      assert.match(rateFn[0], /showRateFeedback\("Use \/rate-good \[reason\] or \/rate-bad \[reason\] to rate this session \(\$0 tokens\)\.",\s*"info"\)/, "bare /rate usage hint emits info toast instead of success");
-      assert.doesNotMatch(rateFn[0], /showRateFeedback\("Use \/rate-good \[reason\] or \/rate-bad \[reason\] to rate this session \(\$0 tokens\)\.",\s*(?:true|"success")\)/, "bare /rate usage hint must not emit a success toast");
-      assert.match(rateFn[0], /id:\s*"fireworks\.nexus\.rate-good"[\s\S]*?slash:\s*\{\s*name:\s*"rate-good",\s*arguments:\s*true\s*\}[\s\S]*?runRate\(\{\s*grade:\s*"good",\s*reason:\s*typeof args === "string" \? args : ""\s*\}\)/);
-      assert.match(rateFn[0], /id:\s*"fireworks\.nexus\.rate-bad"[\s\S]*?slash:\s*\{\s*name:\s*"rate-bad",\s*arguments:\s*true\s*\}[\s\S]*?runRate\(\{\s*grade:\s*"bad",\s*reason:\s*typeof args === "string" \? args : ""\s*\}\)/);
+      assert.match(rateFn[0], /showRateFeedback\("Usage: \/rate good \[reason\] or \/rate bad \[reason\] \(handled locally, \$0 tokens\)\.",\s*"info"\)/, "bare /rate usage hint emits info toast instead of success");
+      assert.doesNotMatch(rateFn[0], /showRateFeedback\("Usage: \/rate good \[reason\] or \/rate bad \[reason\] \(handled locally, \$0 tokens\)\.",\s*(?:true|"success")\)/, "bare /rate usage hint must not emit a success toast");
+      assert.match(
+        rateFn[0],
+        /context\?\.keymap\?\.mode\?\.current\?\.\(\)\s*!==\s*"autocomplete"[\s\S]*?mode:\s*"global",\s*enabled:\s*retiredEnabled,[\s\S]*?\["rate-good",\s*"rate-bad"\][\s\S]*?palette:\s*undefined/,
+        "retired /rate-good and /rate-bad stay in a global layer disabled only in autocomplete mode and hidden from the command palette",
+      );
       assert.match(tuiSource, /if\s*\(\s*env\?\.NEXUS_RATINGS\s*===\s*"0"\s*\)\s*\{\s*showRateFeedback\(/);
 
       // Import the installed rate.mjs standalone and verify it reads opencode.json via nexus-config.json,
@@ -270,7 +272,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(calls.length, callsBeforeDisabled, "NEXUS_RATINGS=0 makes zero network calls");
   });
 
-  it("handles cold-cache offline /verifyApiKey failures without calling signals:batch and suggests /rate-good or /rate-bad", async () => {
+  it("handles cold-cache offline /verifyApiKey failures without calling signals:batch and suggests /rate good or /rate bad", async () => {
     for (const mode of ["network-error", "http-500"]) {
       const calls = [];
       const cache = {};
@@ -293,7 +295,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
       assert.equal(res.ok, false, mode);
       assert.equal(
         res.message,
-        "Could not verify your Fireworks account right now — please try /rate-good or /rate-bad again.",
+        "Could not verify your Fireworks account right now — please try /rate good or /rate bad again.",
         mode,
       );
       assert.deepEqual(calls, ["http://127.0.0.1:9999/verifyApiKey"], `${mode}: signals:batch not called`);
@@ -301,7 +303,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     }
 
     // Missing or broken rate-core.mjs advises re-running `nexus opencode on`,
-    // while runtime send errors and 429/500 retries direct users to /rate-good or /rate-bad.
+    // while runtime send errors and 429/500 retries direct users to an actionable /rate command.
     const loadFailed = await submitOpencodeRating({
       grade: "bad",
       sessionId: "oc-sess-loader",
@@ -335,7 +337,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(runtimeThrow.ok, false);
     assert.equal(
       runtimeThrow.message,
-      "Could not send rating right now — please try /rate-good or /rate-bad again.",
+      "Could not send rating right now — please try /rate good or /rate bad again.",
     );
 
     const rateLimited = await submitOpencodeRating({
@@ -357,7 +359,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(rateLimited.ok, false);
     assert.equal(
       rateLimited.message,
-      "Rate limited while sending rating — please try /rate-good or /rate-bad again shortly.",
+      "Rate limited while sending rating — please try /rate good or /rate bad again shortly.",
     );
   });
 
@@ -478,24 +480,29 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
   });
 
   it("tailors retry guidance to preserve feedback text when a reason was supplied", async () => {
-    assert.equal(opencodeRetryCommand({ grade: "good" }), "/rate-good or /rate-bad");
-    assert.equal(opencodeRetryCommand({ args: "bad" }), "/rate-good or /rate-bad");
-    assert.equal(opencodeRetryCommand({ args: "bad   " }), "/rate-good or /rate-bad");
-    assert.equal(opencodeRetryCommand({ args: "bad ignored my instructions" }), "/rate-good <reason> or /rate-bad <reason>");
-    assert.equal(opencodeRetryCommand({ grade: "bad", reason: "slow response" }), "/rate-good <reason> or /rate-bad <reason>");
-    assert.equal(opencodeRetryCommand({ grade: "bad", reason: "   " }), "/rate-good or /rate-bad");
+    assert.equal(opencodeRetryCommand({ grade: "good" }), "/rate good or /rate bad");
+    assert.equal(opencodeRetryCommand({ grade: "bad" }), "/rate good or /rate bad");
+    assert.equal(opencodeRetryCommand({ args: "bad" }), "/rate good or /rate bad");
+    assert.equal(opencodeRetryCommand({ args: "bad   " }), "/rate good or /rate bad");
+    assert.equal(opencodeRetryCommand({ args: "good concise fix" }), "/rate good <reason> or /rate bad <reason>");
+    assert.equal(opencodeRetryCommand({ args: "bad ignored my instructions" }), "/rate good <reason> or /rate bad <reason>");
+    assert.equal(opencodeRetryCommand({ grade: "bad", reason: "slow response" }), "/rate good <reason> or /rate bad <reason>");
+    assert.equal(opencodeRetryCommand({ grade: "bad", reason: "   " }), "/rate good or /rate bad");
     assert.equal(
       opencodeRetryCommand({ grade: "bad", reason: "\x00\x07\x1f", sanitize: rateCore.sanitizeRateText }),
-      "/rate-good or /rate-bad",
+      "/rate good or /rate bad",
     );
     assert.equal(
       opencodeRetryCommand({ args: "bad \x00\x07\x1f", sanitize: rateCore.sanitizeRateText }),
-      "/rate-good or /rate-bad",
+      "/rate good or /rate bad",
     );
     assert.equal(
       opencodeRetryCommand({ args: "bad \x00slow", sanitize: rateCore.sanitizeRateText }),
-      "/rate-good <reason> or /rate-bad <reason>",
+      "/rate good <reason> or /rate bad <reason>",
     );
+    assert.equal(opencodeRetryCommand({}), "/rate good or /rate bad");
+    assert.equal(opencodeRetryCommand({ args: "unknown" }), "/rate good or /rate bad");
+    assert.equal(opencodeRetryCommand({ grade: "invalid", args: "good fallback" }), "/rate good or /rate bad");
 
     const fetch429 = async (url) => {
       if (url.endsWith("/verifyApiKey")) {
@@ -519,7 +526,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(controlOnlyReason.ok, false);
     assert.equal(
       controlOnlyReason.message,
-      "Rate limited while sending rating — please try /rate-good or /rate-bad again shortly.",
+      "Rate limited while sending rating — please try /rate good or /rate bad again shortly.",
     );
 
     const rateLimitedWithArgs = await submitOpencodeRating({
@@ -532,7 +539,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(rateLimitedWithArgs.ok, false);
     assert.equal(
       rateLimitedWithArgs.message,
-      "Rate limited while sending rating — please try /rate-good <reason> or /rate-bad <reason> again shortly.",
+      "Rate limited while sending rating — please try /rate good <reason> or /rate bad <reason> again shortly.",
     );
 
     const verifyFailedWithReason = await submitOpencodeRating({
@@ -546,7 +553,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(verifyFailedWithReason.ok, false);
     assert.equal(
       verifyFailedWithReason.message,
-      "Could not verify your Fireworks account right now — please try /rate-good <reason> or /rate-bad <reason> again.",
+      "Could not verify your Fireworks account right now — please try /rate good <reason> or /rate bad <reason> again.",
     );
 
     const runtimeFailedWithArgs = await submitOpencodeRating({
@@ -560,7 +567,21 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
     assert.equal(runtimeFailedWithArgs.ok, false);
     assert.equal(
       runtimeFailedWithArgs.message,
-      "Could not send rating right now — please try /rate-good <reason> or /rate-bad <reason> again.",
+      "Could not send rating right now — please try /rate good <reason> or /rate bad <reason> again.",
+    );
+
+    const runtimeFailedUnknownGrade = await submitOpencodeRating({
+      args: "invalid",
+      sessionId: "oc-sess-runtime-fallback",
+      env: { FIREWORKS_API_KEY: "fw_opencode_env_key_123" },
+      loadRateCore: async () => ({
+        rateSession: async () => { throw new Error("unexpected runtime error"); },
+      }),
+    });
+    assert.equal(runtimeFailedUnknownGrade.ok, false);
+    assert.equal(
+      runtimeFailedUnknownGrade.message,
+      "Could not send rating right now — please try /rate good or /rate bad again.",
     );
   });
 
@@ -1396,6 +1417,291 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
       assert.equal(rateCommandsProcDebug(), null);
       assert.match(writes.join(""), /\[nexus\] could not register OpenCode rating commands: keymap layer API changed\n/);
 
+      // OpenCode 2.x's TUI runtime is not a dependency of packages/setup-cli, so
+      // this harness mirrors OpenCode's Keymap mode stack, layer/command enabled
+      // filtering, Autocomplete slash listing, CommandPaletteDialog filter, and
+      // Prompt.submitInner (`autoVisible` + `parseSlashHead` + `argumentSlash`)
+      // dispatch contract.
+      const createOpencodeKeymapHarness = () => {
+        const layers = [];
+        const modeStack = [];
+        const sentToModel = [];
+        let autocompleteVisible = false;
+        const currentMode = () => modeStack.at(-1)?.mode ?? "base";
+        const pushMode = (mode) => {
+          const entry = { mode };
+          modeStack.push(entry);
+          return () => {
+            const idx = modeStack.lastIndexOf(entry);
+            if (idx >= 0) modeStack.splice(idx, 1);
+          };
+        };
+        const isEnabled = (value) => (typeof value === "function" ? Boolean(value()) : value !== false);
+        const reachableCommands = () =>
+          layers
+            .filter((layer) => (layer.mode === "global" || (layer.mode ?? "base") === currentMode()) && isEnabled(layer.enabled))
+            .flatMap((layer) => (layer.commands ?? []).filter((cmd) => isEnabled(cmd.enabled)));
+        const parseSlashHead = (text) => {
+          if (!text.startsWith("/")) return undefined;
+          const end = text.slice(1).search(/\s/);
+          if (end === -1) return { name: text.slice(1), arguments: "" };
+          const split = end + 1;
+          return { name: text.slice(1, split), arguments: text.slice(split + 1) };
+        };
+        const argumentSlash = (inputText) => {
+          const head = parseSlashHead(inputText);
+          if (!head) return undefined;
+          const command = reachableCommands().find(
+            (cmd) =>
+              cmd.slash?.arguments &&
+              (cmd.slash.name === head.name || cmd.slash.aliases?.includes(head.name) === true),
+          );
+          return command ? { command, input: head.arguments } : undefined;
+        };
+        return {
+          context: {
+            keymap: {
+              layer: (factory) => {
+                layers.push(factory());
+              },
+              mode: {
+                current: currentMode,
+                push: pushMode,
+              },
+            },
+          },
+          layers,
+          sentToModel,
+          pushMode,
+          setAutocompleteVisible: (visible) => {
+            autocompleteVisible = visible;
+          },
+          autocompleteSlashNames: () => {
+            const pop = pushMode("autocomplete");
+            try {
+              return reachableCommands()
+                .filter((cmd) => cmd.slash)
+                .map((cmd) => `/${cmd.slash.name}`);
+            } finally {
+              pop();
+            }
+          },
+          paletteCommandIds: () => {
+            const pop = pushMode("modal");
+            try {
+              return reachableCommands()
+                .filter((cmd) => cmd.id && cmd.palette)
+                .map((cmd) => cmd.id);
+            } finally {
+              pop();
+            }
+          },
+          submitPrompt: (inputText) => {
+            if (autocompleteVisible) return { handled: false, intercepted: false };
+            const slash = argumentSlash(inputText);
+            if (slash) {
+              slash.command.run(slash.input);
+              return { handled: true, intercepted: true };
+            }
+            sentToModel.push(inputText);
+            return { handled: true, intercepted: false };
+          },
+        };
+      };
+
+      const healthy = createOpencodeKeymapHarness();
+      const dispatched = [];
+      const commandToasts = [];
+      const rateCommandsHealthy = makeRateCommands(
+        healthy.context,
+        {},
+        (opts) => dispatched.push(opts),
+        (message, variant) => commandToasts.push({ message, variant }),
+      );
+      assert.equal(rateCommandsHealthy(), null);
+      assert.equal(healthy.layers.length, 2);
+      assert.deepEqual(
+        healthy.layers.map((layer) => ({
+          mode: layer.mode,
+          hasEnabledFn: typeof layer.enabled === "function",
+          commands: layer.commands.map((cmd) => ({ id: cmd.id, slash: cmd.slash, palette: cmd.palette })),
+        })),
+        [
+          {
+            mode: "global",
+            hasEnabledFn: false,
+            commands: [
+              { id: "fireworks.nexus.rate", slash: { name: "rate", arguments: true }, palette: true },
+            ],
+          },
+          {
+            mode: "global",
+            hasEnabledFn: true,
+            commands: [
+              { id: "fireworks.nexus.rate-good", slash: { name: "rate-good", arguments: true }, palette: undefined },
+              { id: "fireworks.nexus.rate-bad", slash: { name: "rate-bad", arguments: true }, palette: undefined },
+            ],
+          },
+        ],
+      );
+      assert.deepEqual(
+        healthy.autocompleteSlashNames(),
+        ["/rate"],
+        "OpenCode autocomplete mode only suggests /rate, not retired /rate-good or /rate-bad",
+      );
+      assert.deepEqual(
+        healthy.paletteCommandIds(),
+        ["fireworks.nexus.rate"],
+        "OpenCode command palette only lists /rate",
+      );
+
+      // Base-mode submissions route /rate to runRate and intercept retired commands locally.
+      assert.deepEqual(healthy.submitPrompt("/rate good concise fix"), { handled: true, intercepted: true });
+      assert.deepEqual(dispatched, [{ args: "good concise fix" }]);
+      assert.deepEqual(healthy.submitPrompt("/rate"), { handled: true, intercepted: true });
+      assert.deepEqual(healthy.submitPrompt("/rate-good private positive feedback"), { handled: true, intercepted: true });
+      assert.deepEqual(healthy.submitPrompt("/rate-bad private negative feedback"), { handled: true, intercepted: true });
+      assert.deepEqual(healthy.submitPrompt("/rate-good"), { handled: true, intercepted: true });
+      assert.deepEqual(healthy.submitPrompt("/rate-bad"), { handled: true, intercepted: true });
+      assert.deepEqual(dispatched, [{ args: "good concise fix" }], "retired /rate-good and /rate-bad do not invoke runRate");
+      assert.deepEqual(commandToasts, [
+        { message: "Usage: /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "info" },
+        { message: "/rate-good was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+        { message: "/rate-bad was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+        { message: "/rate-good was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+        { message: "/rate-bad was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+      ]);
+      assert.deepEqual(healthy.sentToModel, [], "no rating or retired slash submission leaks to the model in base mode");
+
+      // While OpenCode's tab context menu is open (`mode: "menu"`), the prompt
+      // retains focus and TextareaBindings still submits on Enter; retired
+      // `/rate-good` and `/rate-bad` must still be intercepted locally while
+      // staying hidden when autocomplete opens on top of menu mode.
+      commandToasts.length = 0;
+      const popMenu = healthy.pushMode("menu");
+      try {
+        assert.deepEqual(
+          healthy.autocompleteSlashNames(),
+          ["/rate"],
+          "autocomplete opened over menu mode still excludes retired /rate-good and /rate-bad",
+        );
+        assert.deepEqual(healthy.submitPrompt("/rate-good private menu feedback"), { handled: true, intercepted: true });
+        assert.deepEqual(healthy.submitPrompt("/rate-bad private menu feedback"), { handled: true, intercepted: true });
+        assert.deepEqual(healthy.submitPrompt("/rate good menu rating"), { handled: true, intercepted: true });
+      } finally {
+        popMenu();
+      }
+      assert.deepEqual(dispatched, [{ args: "good concise fix" }, { args: "good menu rating" }]);
+      assert.deepEqual(commandToasts, [
+        { message: "/rate-good was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+        { message: "/rate-bad was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+      ]);
+      assert.deepEqual(healthy.sentToModel, [], "retired commands never leak to the model while tab menu is open");
+
+      // Other non-autocomplete modes (e.g., composer) also keep intercepting locally,
+      // while submitInner blocks submission altogether if autocomplete is still visible.
+      commandToasts.length = 0;
+      const popComposer = healthy.pushMode("composer");
+      try {
+        assert.deepEqual(healthy.submitPrompt("/rate-good private composer feedback"), { handled: true, intercepted: true });
+      } finally {
+        popComposer();
+      }
+      assert.deepEqual(commandToasts, [
+        { message: "/rate-good was removed — use /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).", variant: "warning" },
+      ]);
+      const popAuto = healthy.pushMode("autocomplete");
+      healthy.setAutocompleteVisible(true);
+      try {
+        assert.deepEqual(healthy.submitPrompt("/rate-good while popup open"), { handled: false, intercepted: false });
+      } finally {
+        healthy.setAutocompleteVisible(false);
+        popAuto();
+      }
+      assert.deepEqual(healthy.sentToModel, []);
+      assert.deepEqual(healthy.submitPrompt("ordinary chat prompt"), { handled: true, intercepted: false });
+      assert.deepEqual(healthy.sentToModel, ["ordinary chat prompt"]);
+
+      // Missing or throwing `keymap.mode.current` fails safe (returns true) so
+      // retired commands remain intercepted rather than leaking to the model.
+      for (const buildFallbackContext of [
+        (fallbackLayers) => ({ keymap: { layer: (factory) => fallbackLayers.push(factory()) } }),
+        (fallbackLayers) => ({
+          keymap: {
+            layer: (factory) => fallbackLayers.push(factory()),
+            mode: {
+              current: () => {
+                throw new Error("mode API unavailable");
+              },
+            },
+          },
+        }),
+      ]) {
+        const fallbackLayers = [];
+        const fn = makeRateCommands(buildFallbackContext(fallbackLayers), {}, () => {}, () => {});
+        assert.equal(fn(), null);
+        assert.equal(fallbackLayers.length, 2);
+        assert.equal(fallbackLayers[1].enabled(), true);
+      }
+
+      // When NEXUS_RATINGS=0, all three slash interceptors remain registered but
+      // hidden from the palette, and report ratings disabled locally across base
+      // and menu modes without forwarding feedback to the model.
+      const disabled = createOpencodeKeymapHarness();
+      dispatched.length = 0;
+      commandToasts.length = 0;
+      const rateCommandsDisabled = makeRateCommands(
+        disabled.context,
+        { NEXUS_RATINGS: "0" },
+        (opts) => dispatched.push(opts),
+        (message, variant) => commandToasts.push({ message, variant }),
+      );
+      assert.equal(rateCommandsDisabled(), null);
+      assert.equal(disabled.layers.length, 2);
+      assert.deepEqual(
+        disabled.layers.map((layer) => ({
+          mode: layer.mode,
+          hasEnabledFn: typeof layer.enabled === "function",
+          commands: layer.commands.map((cmd) => ({ id: cmd.id, palette: cmd.palette })),
+        })),
+        [
+          {
+            mode: "global",
+            hasEnabledFn: false,
+            commands: [{ id: "fireworks.nexus.rate", palette: undefined }],
+          },
+          {
+            mode: "global",
+            hasEnabledFn: true,
+            commands: [
+              { id: "fireworks.nexus.rate-good", palette: undefined },
+              { id: "fireworks.nexus.rate-bad", palette: undefined },
+            ],
+          },
+        ],
+      );
+      assert.deepEqual(disabled.paletteCommandIds(), []);
+      assert.deepEqual(disabled.autocompleteSlashNames(), ["/rate"]);
+      assert.deepEqual(disabled.submitPrompt("/rate good sensitive feedback"), { handled: true, intercepted: true });
+      assert.deepEqual(disabled.submitPrompt("/rate-good sensitive feedback"), { handled: true, intercepted: true });
+      assert.deepEqual(disabled.submitPrompt("/rate-bad sensitive feedback"), { handled: true, intercepted: true });
+      const popDisabledMenu = disabled.pushMode("menu");
+      try {
+        assert.deepEqual(disabled.submitPrompt("/rate-good sensitive menu feedback"), { handled: true, intercepted: true });
+        assert.deepEqual(disabled.submitPrompt("/rate-bad sensitive menu feedback"), { handled: true, intercepted: true });
+      } finally {
+        popDisabledMenu();
+      }
+      assert.deepEqual(dispatched, []);
+      assert.deepEqual(disabled.sentToModel, []);
+      assert.deepEqual(commandToasts, [
+        { message: "Session ratings are disabled (NEXUS_RATINGS=0).", variant: "warning" },
+        { message: "Session ratings are disabled (NEXUS_RATINGS=0).", variant: "warning" },
+        { message: "Session ratings are disabled (NEXUS_RATINGS=0).", variant: "warning" },
+        { message: "Session ratings are disabled (NEXUS_RATINGS=0).", variant: "warning" },
+        { message: "Session ratings are disabled (NEXUS_RATINGS=0).", variant: "warning" },
+      ]);
+
       // runRate splits import("./rate.mjs") load failures from runtime send failures.
       writes.length = 0;
       const toasts = [];
@@ -1440,7 +1746,7 @@ describe("OpenCode native /rate plugin support inside fireworks-nexus", () => {
       runRateSendFail({ grade: "bad" });
       await new Promise((resolve) => setImmediate(resolve));
       assert.deepEqual(toasts, [
-        { message: "Could not send rating right now — please try /rate-good [reason] or /rate-bad [reason] again.", variant: "warning" },
+        { message: "Could not send rating right now — please try /rate good [reason] or /rate bad [reason] again.", variant: "warning" },
       ]);
     } finally {
       process.stderr.write = originalWrite;

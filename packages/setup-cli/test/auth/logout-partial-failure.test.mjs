@@ -27,6 +27,7 @@ function fileStoreEnv(home, extra = {}) {
     ...extra,
   };
   delete env.NEXUS_SECRET_STORE;
+  delete env.DSH_HOME;
   return env;
 }
 
@@ -67,7 +68,11 @@ describe("logout when removing the stored key fails", () => {
     try {
       await withTempHome("logout-delete-fails", async (home) => {
         const seed = spawnSync(process.execPath, ["--input-type=module", "-e",
-          `const m = await import(${JSON.stringify(importSpecifier(API_KEY_MODULE))}); await m.persistApiKeyToKeychain(process.env.HOME, "fw_logout_test_key_0000000000000");`,
+          `
+            if (process.env.DSH_HOME !== undefined) throw Error("Inherited DeepSeek home");
+            const m = await import(${JSON.stringify(importSpecifier(API_KEY_MODULE))});
+            await m.persistApiKeyToKeychain(process.env.HOME, "fw_logout_test_key_0000000000000");
+          `,
         ], { env: fileStoreEnv(home), encoding: "utf8", timeout: 30_000 });
         assert.equal(seed.status, 0, seed.stderr);
         await writeFile(path.join(home, ".nexus", "minted-key.json"), JSON.stringify({

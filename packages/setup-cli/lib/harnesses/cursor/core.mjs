@@ -132,9 +132,8 @@ const FIRECONNECT_DISABLED_FIELD = "fireconnectDisabledModels";
 const FIRECONNECT_TOGGLED_OFF_FIELD = "fireconnectToggledOffModels";
 
 /**
- * Resolve the path to Cursor's state.vscdb for the current platform.
  * @param {{ home?: string, dbPath?: string }} opts
- * @returns {string}
+ * @returns {string} Cursor's state.vscdb for the current platform
  */
 export function cursorStateDbPath({ home = "", dbPath = "" } = {}) {
   if (dbPath) {
@@ -144,10 +143,9 @@ export function cursorStateDbPath({ home = "", dbPath = "" } = {}) {
 }
 
 /**
- * Resolve Cursor's `Local State` file — the Chromium user-data root that holds
- * the OSCrypt `os_crypt.encrypted_key` (DPAPI-protected AES-256 key) on Windows.
- * state.vscdb lives at `<userData>/User/globalStorage/state.vscdb`, so `Local
- * State` is three levels up. Only used on Windows; harmless elsewhere.
+ * Cursor's `Local State` file, which holds the OSCrypt `os_crypt.encrypted_key`
+ * (DPAPI-protected AES-256 key) on Windows. state.vscdb lives at
+ * `<userData>/User/globalStorage/state.vscdb`, so it is three levels up.
  * @param {string} dbPath
  * @returns {string}
  */
@@ -262,8 +260,7 @@ export function emptyAiSettings() {
 
 /**
  * Shallow-clone `blob` and its `aiSettings`, hand the aiSettings clone to `fn`
- * for mutation, then reattach it. Collapses the repeated clone-and-assign
- * ceremony shared by every blob transform.
+ * for mutation, then reattach it.
  * @param {object} blob
  * @param {(ai: object) => void} fn
  * @returns {object} new blob
@@ -629,13 +626,10 @@ export function cursorProviderStatus(blob, openAIKey) {
   const using = blob?.useOpenAIKey === true;
   const key = openAIKey || "";
   if (!using || !key) {
-    // An unreadable key does not mean Cursor is unmanaged. A half-finished
-    // teardown clears the key cell but can leave the blob untouched — the base
-    // URL still points at us, our models are still registered, and the built-ins
-    // we hid are still hidden. Reporting "none" here made `off` a no-op and hid
-    // the harness from `uninstall`, so those built-ins could never come back.
-    // Our own markers settle it: if they are present, report where we pointed
-    // Cursor so the teardown can finish.
+    // An unreadable key does not mean Cursor is unmanaged: a half-finished
+    // teardown clears the key cell but can leave the blob routed, with our
+    // models registered and built-ins hidden. If our markers are present,
+    // report where we pointed Cursor so `off` and `uninstall` can finish.
     if (cursorHasFireconnectMarkers(blob)) {
       const managedBase = typeof blob?.openAIBaseUrl === "string" ? blob.openAIBaseUrl : "";
       if (managedBase) {
@@ -729,9 +723,7 @@ export function dropCursorFirerouterSelection(blob) {
   return { blob: changed ? pruned : blob, changed };
 }
 
-// prettyModelName is shared across harnesses — see fireworks-models.mjs for the
-// canonical implementation. Re-exported here so existing cursor imports resolve
-// to the single source of truth.
+// Re-exported from lib/fireworks/models.mjs for existing cursor imports.
 export { prettyModelName };
 
 /** @param {string[]} arr */
@@ -787,10 +779,9 @@ export function cursorBackupPath(dataDir, dbPath) {
 }
 
 /**
- * Read any existing backup for this DB. Returns `{}` (no `.snapshot`) when none.
  * @param {string} dataDir
  * @param {string} dbPath
- * @returns {Promise<object>}
+ * @returns {Promise<object>} the backup for this DB; `{}` (no `.snapshot`) when none
  */
 export async function readCursorBackup(dataDir, dbPath) {
   return readJsonIfExists(cursorBackupPath(dataDir, dbPath));
@@ -840,8 +831,6 @@ export async function relocateLegacyCursorBackups({ home, dataDir }) {
  */
 export async function writeCursorBackup(dataDir, dbPath, snapshot) {
   const backupPath = cursorBackupPath(dataDir, dbPath);
-  // The backup can hold the user's prior API key — keep the dir + file
-  // owner-only so a permissive umask can't leak it.
   ensurePrivateParent(backupPath);
   await writeJson(backupPath, { dbPath: path.resolve(dbPath), snapshot }, { mode: 0o600 });
 }
@@ -1118,11 +1107,6 @@ export async function enableCursorAzure({ dbPath, dataDir, apiKey, baseUrl, mode
  * the applicationUser blob + OpenAI key cell byte-for-byte; otherwise strip
  * only what nexus owns (legacy/no-backup case).
  *
- * The strip path is gated on our ownership markers alone. It deliberately does
- * not also require Cursor to look "active": a teardown that cleared the key cell
- * without finishing the blob strip leaves no readable key, and requiring one made
- * this a permanent no-op on exactly the state that most needs repairing.
- *
  * @param {{ dbPath: string, dataDir: string }} opts
  * @returns {Promise<"restored" | "stripped" | "none">}
  */
@@ -1177,13 +1161,9 @@ export async function disableCursorFireworks({ dbPath, dataDir }) {
     return "none";
   }
 
-  // The markers above are the only gate. There used to be an additional
-  // "is Cursor actually active?" check here, which stranded a half-finished
-  // teardown: one that cleared the key cell without completing the blob strip
-  // leaves Cursor with no readable key (so it looks inactive) while still
-  // routed, our models registered, and its built-ins hidden. `off` then
-  // reported "nothing changed" on every run and the built-ins could not be
-  // recovered. Markers mean the config is ours and there is work to do.
+  // The markers are the only gate; Cursor need not look "active". A teardown
+  // that cleared the key cell without finishing the blob strip leaves no
+  // readable key while still routed, and must remain repairable here.
 
   let next = removeFireconnectModels(blob);
   next = resetFireconnectModelConfig(next);
@@ -1193,8 +1173,7 @@ export async function disableCursorFireworks({ dbPath, dataDir }) {
   const blobRaw = JSON.stringify(next);
   await applyCursorWrites(dbPath, [
     { op: "set", key: APPLICATION_USER_KEY, value: blobRaw },
-    // Match Cursor's own "no key" shape: empty ciphertext in the secret cell,
-    // legacy plaintext row removed.
+    // Cursor's own "no key" shape, as in the restore path above.
     { op: "set", key: CURSOR_AUTH_OPENAI_KEY_SECRET, value: EMPTY_SAFE_STORAGE_CIPHERTEXT },
     { op: "del", key: CURSOR_AUTH_OPENAI_KEY },
   ]);

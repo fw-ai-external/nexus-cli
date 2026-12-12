@@ -23,7 +23,8 @@ import { harnessCommandEnv, resolveHarnessCommandAsync } from "../../harness/det
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { cp, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import {
   assertResolvedKeyNotRejected,
   keyStoreUnreadableError,
@@ -42,12 +43,13 @@ import {
 } from "./platform.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 import { ensureShimSecret, probeShimIdentity, readShimSecret } from "./shim-auth.mjs";
-import { isDesktopToken } from "./desktop-token.mjs";
+import { desktopTokenFingerprint, isDesktopToken, readDesktopToken, readDesktopTokenFingerprint } from "./desktop-token.mjs";
 import { readServiceGatewayKey, removeDesktopCredential, selectDesktopCredential } from "./gateway-key.mjs";
 import { isLoopbackHostname } from "../../system/loopback.mjs";
 
 const SHIM_DEFAULT_PORT = 8799;
 const SHIM_LABEL = SHIM_AGENT_LABEL;
+const MAX_DESKTOP_PROFILE_BYTES = 4 * 1024 * 1024;
 
 export function shimStatePath(home) {
   return path.join(claudeDesktopDataDir(home), "shim-state.json");
@@ -82,8 +84,33 @@ async function readJson(file) {
 }
 
 export async function readProfileState(home) {
-  const state = await readJson(profileStatePath(home));
-  return state?.profileId !== undefined && !validProfileId(state.profileId) ? null : state;
+  const state = await readDesktopProfileJson(profileStatePath(home));
+  return state?.profileId !== undefined && !validProfileId(state.profileId) ? null : state ?? null;
+}
+
+async function readDesktopProfileFile(file) {
+  const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const handle = await open(file, flags).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+  if (!handle) return null;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_DESKTOP_PROFILE_BYTES) throw new Error("Can't read Claude Desktop settings.");
+    const bytes = Buffer.alloc(info.size + 1);
+    const { bytesRead } = await handle.read(bytes);
+    if (bytesRead !== info.size) throw new Error("Claude Desktop settings changed while reading.");
+    return { content: bytes.toString("utf8", 0, bytesRead), mode: info.mode & 0o777 };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readDesktopProfileJson(file) {
+  try {
+    const original = await readDesktopProfileFile(file);
+    return original === null ? undefined : JSON.parse(original.content);
+  } catch {
+    return null;
+  }
 }
 
 function validProfileId(id) {
@@ -769,46 +796,97 @@ function buildProfile({
  * default port may change): fingerprint on the full shape only we write —
  * loopback host + Nexus credential + gateway/static credentials. */
 function isShimProfile(profile, shimUrl) {
+  const url = desktopGatewayUrl(profile);
+  return isLoopbackHostname(url?.hostname)
+    && (url.port === "" || url.port === new URL(shimUrl).port)
+    && hasNexusCredential(profile)
+    && hasShimProviderFields(profile);
+}
+
+function hasShimProviderFields(profile) {
+  return profile?.inferenceProvider === "gateway" && profile?.inferenceCredentialKind === "static";
+}
+
+function desktopGatewayUrl(profile) {
   const url = profile?.inferenceGatewayBaseUrl;
-  if (typeof url !== "string") return false;
-  let host = "", port = "";
-  try { ({ hostname: host, port } = new URL(url)); } catch { return false; }
-  const loopback = isLoopbackHostname(host);
-  if (!loopback) return false;
+  if (typeof url !== "string") return null;
+  try { return new URL(url); } catch { return null; }
+}
+
+function hasNexusCredential(profile) {
   const key = profile?.inferenceGatewayApiKey;
-  // Older installs also wrote Fire Pass (fpk_) keys; `off` must still find them.
-  const fingerprint = typeof key === "string" && (/^(fw_|fpk_)/.test(key) || isDesktopToken(key))
-    && profile?.inferenceProvider === "gateway" && profile?.inferenceCredentialKind === "static";
-  return fingerprint && (port === "" || port === String(new URL(shimUrl).port));
+  return typeof key === "string" && (/^(fw_|fpk_)/.test(key) || isDesktopToken(key));
+}
+
+async function readRecordedDesktopProfile(home) {
+  const state = await readProfileState(home);
+  if (!state?.enabled || !state.profileId) return null;
+  const filePath = profilePath(configLibraryDir(home), state.profileId);
+  const profile = await readDesktopProfileJson(filePath);
+  const url = desktopGatewayUrl(profile);
+  const loopback = isLoopbackHostname(url?.hostname);
+  const routesToShim = loopback && url.protocol === "http:"
+    && (url.port || "80") === String(state.port ?? SHIM_DEFAULT_PORT)
+    && (url.hostname === "127.0.0.1" || hasShimProviderFields(profile))
+    && hasNexusCredential(profile);
+  return { filePath, profileId: state.profileId, profile, url, loopback, routesToShim };
+}
+
+async function readOwnShimProfile(home) {
+  const recorded = await readRecordedDesktopProfile(home);
+  return recorded?.routesToShim ? recorded : null;
+}
+
+async function usesIssuedToken(home, profile) {
+  const token = profile.inferenceGatewayApiKey;
+  return isDesktopToken(token) && token === await readDesktopToken(claudeDesktopDataDir(home));
+}
+
+export async function claudeDesktopHasManagedRoute(home, globallyEnabled, retiringKey) {
+  const recorded = await readRecordedDesktopProfile(home);
+  if (!recorded && !globallyEnabled) return false;
+  if (recorded?.profile === undefined) {
+    const meta = await readDesktopProfileJson(path.join(configLibraryDir(home), "_meta.json"));
+    if (!Array.isArray(meta?.entries)) return true;
+    if (!recorded) return meta.appliedId !== null || meta.entries.length !== 0;
+    const { profileId } = recorded;
+    return (meta.appliedId !== null && !validProfileId(meta.appliedId)) || meta.appliedId === profileId
+      || meta.entries.some((entry) => !validProfileId(entry?.id) || entry.id === profileId);
+  }
+  if (!recorded.url) return true;
+  return recorded.routesToShim
+    || (Boolean(retiringKey) && recorded.profile.inferenceGatewayApiKey === retiringKey)
+    || (recorded.loopback && await usesIssuedToken(home, recorded.profile));
 }
 
 async function writeCredentialProfile(filePath, build, options) {
-  const original = await readFile(filePath, "utf8").catch((error) => { if (error.code === "ENOENT") return null; throw error; });
-  const mode = await stat(filePath).then((info) => info.mode & 0o777, () => 0o600);
+  const original = await readDesktopProfileFile(filePath);
   return selectDesktopCredential({ ...options, writeProfile: async (credential) => {
     const value = build(credential);
     if (value === null) return;
     await writeFileAtomic(filePath, value, { mode: 0o600 });
-    return () => original === null ? rm(filePath, { force: true }) : writeFileAtomic(filePath, original, { mode });
+    return () => original === null ? rm(filePath, { force: true })
+      : writeFileAtomic(filePath, original.content, { mode: original.mode });
   } });
 }
 
 /**
  * Refresh the applied Nexus profile's credential. Returns true when changed.
- * @param {{ home: string, fireworksKey: string }} params
+ * @param {{ home: string, fireworksKey: string, allowLiteral?: boolean }} params
  */
-export async function refreshClaudeDesktopGatewayKey({ home, fireworksKey, readServiceKey = readServiceGatewayKey, warn = printNote }) {
+export async function refreshClaudeDesktopGatewayKey({ home, fireworksKey, readServiceKey = readServiceGatewayKey, warn = printNote, allowLiteral = true }) {
   const key = fireworksKey?.trim();
   // Like `on`, bake only the stored key, never one from this shell's environment.
   if (!key || key !== await tryReadKeychainSecret(home)) return false;
-  const state = await readProfileState(home);
-  if (!state?.enabled || !state.profileId) return false;
-  const filePath = profilePath(configLibraryDir(home), state.profileId);
-  const profile = await readJson(filePath);
-  if (!isShimProfile(profile, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`)) return false;
+  const own = await readOwnShimProfile(home);
+  if (!own) return false;
+  const { filePath, profile } = own;
   const credential = await writeCredentialProfile(filePath, (value) => profile.inferenceGatewayApiKey === value ? null
-    : JSON.stringify({ ...profile, inferenceGatewayApiKey: value }, null, 2), { home, dataDir: claudeDesktopDataDir(home), key, readServiceKey, warn });
-  return profile.inferenceGatewayApiKey !== credential;
+    : JSON.stringify({ ...profile, inferenceGatewayApiKey: value }, null, 2), {
+    home, dataDir: claudeDesktopDataDir(home), key, readServiceKey, warn,
+    allowLiteral: allowLiteral && hasShimProviderFields(profile),
+  });
+  return credential !== null && profile.inferenceGatewayApiKey !== credential;
 }
 
 /**
@@ -818,26 +896,54 @@ export async function refreshClaudeDesktopGatewayKey({ home, fireworksKey, readS
  * @returns {Promise<string | null>}
  */
 export async function readClaudeDesktopProfileKey(home) {
-  const state = await readProfileState(home);
-  if (!state?.enabled || !state.profileId) return null;
-  const profile = await readJson(profilePath(configLibraryDir(home), state.profileId));
-  if (!isShimProfile(profile, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`)) return null;
-  return isDesktopToken(profile.inferenceGatewayApiKey)
-    ? await tryReadKeychainSecret(home).catch(() => null) || null : profile.inferenceGatewayApiKey;
+  const profile = (await readOwnShimProfile(home))?.profile;
+  if (!profile) return null;
+  if (!isDesktopToken(profile.inferenceGatewayApiKey)) return profile.inferenceGatewayApiKey;
+  const key = await tryReadKeychainSecret(home).catch(() => "");
+  return await tokenBoundToKey(home, profile, key) ? key : null;
+}
+
+async function tokenBoundToKey(home, profile, key) {
+  return Boolean(key) && await usesIssuedToken(home, profile)
+    && await readDesktopTokenFingerprint(claudeDesktopDataDir(home)) === desktopTokenFingerprint(profile.inferenceGatewayApiKey, key.trim());
 }
 
 /**
  * Whether the Claude Desktop lane is on with a token profile: it holds no copy
  * of the key, since the local proxy reads the stored one on each request.
+ * With `key`, the token must also be bound to that key (its saved
+ * fingerprint), or the proxy refuses it until `on` issues a new one.
  * @param {string} home
+ * @param {{ key?: string }} [options]
  * @returns {Promise<boolean>}
  */
-export async function claudeDesktopProfileUsesToken(home) {
-  const state = await readProfileState(home);
-  if (!state?.enabled || !state.profileId) return false;
-  const profile = await readJson(profilePath(configLibraryDir(home), state.profileId));
-  return isShimProfile(profile, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`)
-    && isDesktopToken(profile.inferenceGatewayApiKey);
+export async function claudeDesktopProfileUsesToken(home, { key } = {}) {
+  const profile = (await readOwnShimProfile(home))?.profile;
+  if (!isDesktopToken(profile?.inferenceGatewayApiKey)) return false;
+  if (key === undefined) return true;
+  return tokenBoundToKey(home, profile, key);
+}
+
+/**
+ * True when Desktop will fail with the stored key `key` until `on` runs
+ * again: the lane is on, `key` is the stored key, the applied Nexus profile
+ * still points at the shim with an unusable credential, or presents the
+ * shim's token at another loopback address. Never throws.
+ * @param {string} home
+ * @param {string} key
+ */
+export async function claudeDesktopProfileIsStale(home, key) {
+  try {
+    const stored = key?.trim();
+    if (!stored || stored !== await tryReadKeychainSecret(home).catch(() => "")) return false;
+    const recorded = await readRecordedDesktopProfile(home);
+    if (!recorded) return false;
+    const { profile, routesToShim } = recorded;
+    if (!routesToShim) return recorded.loopback && await usesIssuedToken(home, profile);
+    return profile.inferenceGatewayApiKey !== stored && !await tokenBoundToKey(home, profile, stored);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -845,10 +951,8 @@ export async function claudeDesktopProfileUsesToken(home) {
  * from the keychain (a Desktop token gives null). For prompt-free callers.
  */
 export async function readClaudeDesktopProfileLiteralKey(home) {
-  const state = await readProfileState(home);
-  if (!state?.enabled || !state.profileId) return null;
-  const profile = await readJson(profilePath(configLibraryDir(home), state.profileId));
-  if (!isShimProfile(profile, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`)) return null;
+  const profile = (await readOwnShimProfile(home))?.profile;
+  if (!profile) return null;
   return isDesktopToken(profile.inferenceGatewayApiKey) ? null : profile.inferenceGatewayApiKey || null;
 }
 

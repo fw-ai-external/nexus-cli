@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   blockedConfiguredModels,
   formatBlockedModelsStatusNote,
+  formatModelAccessStatusNote,
   isModelAccessDenial,
   isModelInCatalog,
   modelAccessReport,
@@ -13,7 +14,6 @@ import {
   pickReplacementModel,
   staleCatalogDate,
 } from "../../lib/fireworks/model-access.mjs";
-import { probeModelServable } from "../../lib/fireworks/model-servability.mjs";
 import { buildServerlessCatalogSnapshot } from "../../lib/fireworks/models.mjs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -259,6 +259,22 @@ describe("pickReplacementModel", () => {
 });
 
 describe("offerModelAccessSwitch", () => {
+  it("describes a Codex GPT pin as unverified rather than definitely blocked", async () => {
+    const blocked = [{ slot: "main", model: "gpt-example-account-only" }];
+    const note = formatModelAccessStatusNote("codex", {
+      checked: true, catalogUpdatedAt: null, blocked: [], unverified: blocked,
+    });
+    assert.match(note, /To try Nexus Auto, run `nexus codex on --model auto`/);
+    const notes = [];
+    assert.equal(await offerModelAccessSwitch({
+      harnessCommand: "codex", blocked, replacement: "", note: (message) => notes.push(message),
+    }), false);
+    for (const text of [note, ...notes]) {
+      assert.match(text, /couldn't verify current access to gpt-example-account-only/);
+      assert.doesNotMatch(text, /isn't available|will fail/);
+    }
+  });
+
   const blocked = [{ slot: "main", model: "blocked-model" }];
 
   it("without a terminal, switches nothing and says how to switch", async () => {
@@ -345,29 +361,5 @@ describe("offerModelAccessSwitch", () => {
       harnessCommand: "opencode", blocked: [], replacement: "auto", note: (l) => notes.push(l),
     }), false);
     assert.deepEqual(notes, []);
-  });
-});
-
-describe("probeModelServable and Model Access refusals", () => {
-  async function probeWith(status, body) {
-    const prior = process.env.NEXUS_TEST;
-    delete process.env.NEXUS_TEST;
-    try {
-      return await probeModelServable("blocked-model", "fw_example", {
-        fetchImpl: async () => new Response(body, { status }),
-      });
-    } finally {
-      process.env.NEXUS_TEST = prior;
-    }
-  }
-
-  it("a policy 403 means this account can't use the model", async () => {
-    assert.equal(await probeWith(403, POLICY_403), false);
-  });
-
-  it("any other 403 is no verdict on the model", async () => {
-    assert.equal(await probeWith(403, '{"error":"forbidden"}'), true);
-    assert.equal(await probeWith(404, "Model not found"), false);
-    assert.equal(await probeWith(200, "{}"), true);
   });
 });

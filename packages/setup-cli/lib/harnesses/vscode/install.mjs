@@ -10,11 +10,11 @@ import { windowsProgramFilesRoots, withDefaultWindowsProgramFilesRoots } from ".
  *
  * The folder is used so `chatLanguageModelsPath` and `vscodeStateDbPath` target
  * the same variant the user actually has installed, and the variant drives the
- * Electron app name used by `vscode-safestorage.mjs` when reading the OS
+ * Electron app name used by `safestorage.mjs` when reading the OS
  * `safeStorage` master key. `--vscode-path` overrides the resolved location.
  *
  * (VS Code Chat's BYOK secrets are NOT individual OS keychain entries — they are
- * `safeStorage`-encrypted blobs in `state.vscdb`; see `vscode-safestorage.mjs`.)
+ * `safeStorage`-encrypted blobs in `state.vscdb`; see `safestorage.mjs`.)
  */
 
 /**

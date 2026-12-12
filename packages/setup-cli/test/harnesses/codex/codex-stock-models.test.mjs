@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { linkSync } from "node:fs";
-import { chmod, mkdir, readFile, readdir, stat, utimes, writeFile } from "node:fs/promises";
+import childProcess, { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { chmod, mkdir, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { afterEach, describe, it } from "node:test";
@@ -16,7 +19,8 @@ import {
   cachedCodexStockModels,
   chatgptAppCodexCommand,
   chatgptAppCodexCommands,
-  CODEX_NPM_SHIM,
+  codexDesktopApps,
+  installedCodexVersion,
   codexVersionCore,
   pickCodexProbeCommand,
   codexStockCommand,
@@ -26,7 +30,9 @@ import {
   setCodexStockModelsForTests,
 } from "../../../lib/harnesses/codex/stock-models.mjs";
 import { scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
-import { withTempHome, withTempHomeEnv } from "../../helpers.mjs";
+import { withTempHome as withTempHomePath, withTempHomeEnv } from "../../helpers.mjs";
+
+const withTempHome = (prefix, fn) => withTempHomePath(prefix, async (home) => fn(await realpath(home)));
 
 // A synthetic `codex debug models` document, in the shape stock Codex prints.
 const nativeRow = (slug, priority, extra = {}) => ({
@@ -55,6 +61,31 @@ const DEBUG_MODELS = {
 };
 
 // Resolve codex only under a temp root, so specs never find or run a host codex.
+const CODEX_NPM_ENTRY = path.join("/example", "node_modules", "@openai", "codex-linux-x64", "vendor", "codex");
+
+function npmFixturePaths(prefix, platform, nested = false) {
+  const modules = path.join(prefix, platform === "win32" ? "" : "lib", "node_modules");
+  const pkg = path.join(modules, "@openai", "codex");
+  const payload = nested ? path.join(pkg, "node_modules", "@openai", `codex-${platform}-${process.arch}`) : pkg;
+  const cpu = process.arch === "arm64" ? "aarch64" : "x86_64";
+  const os = { linux: "unknown-linux-musl", darwin: "apple-darwin", win32: "pc-windows-msvc" }[platform];
+  return {
+    launcher: path.join(pkg, "bin", "codex.js"),
+    metadata: path.join(payload, "package.json"),
+    bin: path.join(payload, "vendor", `${cpu}-${os}`, "bin", platform === "win32" ? "codex.exe" : "codex"),
+  };
+}
+
+async function writeNpmFixture(prefix, platform, nested = false) {
+  const fixture = npmFixturePaths(prefix, platform, nested);
+  await mkdir(path.dirname(fixture.launcher), { recursive: true, mode: 0o755 });
+  await mkdir(path.dirname(fixture.bin), { recursive: true, mode: 0o755 });
+  await writeFile(fixture.launcher, "", { mode: 0o755 });
+  if (nested) await writeFile(fixture.metadata, "{}", { mode: 0o644 });
+  await writeFile(fixture.bin, "", { mode: 0o755 });
+  return fixture;
+}
+
 const noHostCodex = (home) => ({
   home,
   resolverOptions: { root: home, platform: "darwin", env: { PATH: "", NEXUS_DETECT_LOGIN_SHELL: "0" } },
@@ -65,160 +96,46 @@ afterEach(() => {
 });
 
 describe("stock Codex catalog", () => {
-  it("runs native Windows Codex without a shell", () => {
-    const executable = String.raw`C:\tools\codex.exe`;
-    const args = ["debug", "models"];
-    assert.deepEqual(codexStockCommand(args, {
-      platform: "win32",
-      env: { PATH: String.raw`C:\tools` },
-      isFile: (file) => file === executable,
-      find: () => { throw new Error("native executable should win"); },
-    }), [executable, args]);
-  });
-
-  it("runs the Windows codex.exe the probe picked, not the one on PATH", () => {
-    const picked = String.raw`C:\Users\x\AppData\Local\OpenAI\Codex\bin\0123abcd\codex.exe`;
-    const args = ["debug", "models"];
-    const options = {
-      platform: "win32",
-      env: { PATH: String.raw`C:\tools` },
-      isFile: () => { throw new Error("the picked binary should win"); },
-      find: () => { throw new Error("the picked binary should win"); },
-    };
-    assert.deepEqual(codexStockCommand(args, { ...options, bin: picked }), [picked, args]);
-    // Only an absolute executable skips the PATH lookup.
-    const onPath = String.raw`C:\tools\codex.exe`;
-    const lookup = { ...options, isFile: (file) => file === onPath };
-    assert.deepEqual(codexStockCommand(args, { ...lookup, bin: "codex" }), [onPath, args]);
-    assert.deepEqual(codexStockCommand(args, { ...lookup, bin: String.raw`C:\npm\codex.cmd` }), [onPath, args]);
-    assert.deepEqual(codexStockCommand(args, { bin: "/opt/codex", platform: "linux" }), ["/opt/codex", args]);
-  });
-
-  it("never runs a Windows codex from a root-relative path", () => {
-    const args = ["debug", "models"];
-    const options = {
-      platform: "win32",
-      execPath: String.raw`C:\tools\node.exe`,
-      isFile: () => false,
-      exists: () => true,
-    };
-    // A root-relative PATH entry resolves on whatever drive Nexus runs from.
-    const find = (_name, { env }) => (env.PATH.split(";").includes(String.raw`\tools`) ? String.raw`\tools\codex.cmd` : "");
-    assert.equal(codexStockCommand(args, { ...options, env: { PATH: String.raw`\tools` }, find }), null);
-    assert.equal(codexStockCommand(args, { ...options, env: { PATH: "" }, find: () => String.raw`\tools\codex.cmd` }), null);
-    // A picked binary must be on a drive or share to skip the PATH lookup.
-    assert.equal(codexStockCommand(args, { ...options, env: { PATH: "" }, find: () => "", bin: String.raw`\tools\codex.exe` }), null);
-  });
-
-  it("runs an npm Windows shim's JavaScript entry with Node", () => {
-    const prefix = String.raw`C:\example home\npm`;
-    const script = path.win32.join(prefix, "node_modules", "@openai", "codex", "bin", "codex.js");
-    const node = String.raw`C:\tools\node.exe`;
+  it("runs only the selected absolute Windows executable, not the npm wrapper", () => {
     const args = ["debug", "models", "--bundled"];
-    const options = {
-      platform: "win32",
-      env: { PATH: prefix },
-      execPath: node,
-      isFile: () => false,
-      find: () => path.win32.join(prefix, "codex.cmd"),
-      exists: (file) => file === script,
-    };
-    assert.deepEqual(codexStockCommand(args, options), [node, [script, ...args]]);
-    assert.equal(codexStockCommand(args, { ...options, exists: () => false }), null);
-    assert.equal(codexStockCommand(args, { ...options, find: () => "" }), null);
-    assert.equal(codexStockCommand(args, { ...options, find: () => "codex.cmd" }), null);
-    assert.deepEqual(codexStockCommand(args, { platform: "linux" }), ["codex", args]);
-  });
-
-  it("resolves an npm shim from a quoted Windows PATH entry", () => {
-    const prefix = String.raw`C:\Users\x\AppData\Roaming\npm`;
-    const script = path.win32.join(prefix, "node_modules", "@openai", "codex", "bin", "codex.js");
-    const node = String.raw`C:\tools\node.exe`;
-    const args = ["debug", "models"];
-    for (const key of ["PATH", "Path"]) {
-      const env = { [key]: `C:\\other;"${prefix}"` };
-      assert.deepEqual(codexStockCommand(args, {
-        platform: "win32",
-        env,
-        execPath: node,
-        isFile: () => false,
-        find: (_name, { env: searchEnv }) => searchEnv.PATH.split(";").includes(prefix)
-          ? path.win32.join(prefix, "codex.cmd") : "",
-        exists: (file) => file === script,
-      }), [node, [script, ...args]]);
-      assert.deepEqual(env, { [key]: `C:\\other;"${prefix}"` });
+    const executable = String.raw`C:\example\codex.exe`;
+    const script = String.raw`C:\example\node_modules\@openai\codex\bin\codex.js`;
+    const options = { platform: "win32", env: { PATH: "C:\\project\\node_modules\\.bin" } };
+    assert.deepEqual(codexStockCommand(args, { ...options, bin: executable }), [executable, args]);
+    assert.equal(codexStockCommand(args, { ...options, bin: script }), null);
+    for (const bin of ["codex", String.raw`\tools\codex.exe`, String.raw`C:\example\codex.cmd`]) {
+      assert.equal(codexStockCommand(args, { ...options, bin }), null);
     }
+    assert.equal(codexStockCommand(args, { platform: "linux", bin: "codex" }), null);
   });
 
   for (const outcome of ["success", "empty", "error"]) {
-    it(`hard-links auth after symlink EPERM and cleans up on ${outcome}`, async () => {
-      await withTempHome("codex-probe-link-", async (home) => {
-        const codexHome = path.join(home, ".codex");
-        await mkdir(codexHome);
-        const auth = JSON.stringify({ example: "synthetic credential fixture" });
-        await writeFile(path.join(codexHome, "auth.json"), auth);
-        const updatedAuth = JSON.stringify({ example: "synthetic refreshed fixture" });
+    it(`keeps the probe home empty and cleans it up on ${outcome}`, { skip: process.platform === "win32" }, async () => {
+      await withTempHome("codex-probe-home-", async (home) => {
+        const bin = path.join(home, ".npm-global", "bin", "codex");
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+        await writeFile(bin, "#!/bin/sh\n", { mode: 0o755 });
+        const auth = path.join(home, ".codex", "auth.json");
+        await mkdir(path.dirname(auth));
+        await writeFile(auth, "example-auth-fixture");
         let probe;
-        let links = 0;
-        let observedAuth;
-        let sameInode;
         const calls = [];
-        const rows = await readStockCatalog(codexHome, {
+        const rows = await readStockCatalog({
           ...noHostCodex(home),
-          version: async () => "",
-          symlink: () => { throw Object.assign(new Error("symlink unavailable"), { code: "EPERM" }); },
-          link: (source, destination) => { links++; linkSync(source, destination); },
           run: async (args, probeHome) => {
             probe = probeHome;
-            calls.push(args);
-            const probeAuth = path.join(probeHome, "auth.json");
-            observedAuth = await readFile(probeAuth, "utf8");
-            const original = await stat(path.join(codexHome, "auth.json"));
-            const linked = await stat(probeAuth);
-            sameInode = original.ino === linked.ino && original.dev === linked.dev;
-            await writeFile(probeAuth, updatedAuth);
+            calls.push([args, await readdir(probeHome)]);
             if (outcome === "error") throw new Error("probe failed");
             return outcome === "success" ? [{ slug: "example-model" }] : [];
           },
         });
         assert.deepEqual(rows, outcome === "success" ? [{ slug: "example-model" }] : []);
-        assert.deepEqual(calls, outcome === "empty" ? [[], ["--bundled"]] : [[]]);
-        assert.ok(probe);
-        assert.equal(links, 1);
-        assert.equal(observedAuth, outcome === "empty" ? updatedAuth : auth);
-        assert.equal(sameInode, true);
+        assert.deepEqual(calls, [[["--bundled"], []]]);
         await assert.rejects(stat(probe), { code: "ENOENT" });
-        assert.equal(await readFile(path.join(codexHome, "auth.json"), "utf8"), updatedAuth);
+        assert.equal(await readFile(auth, "utf8"), "example-auth-fixture");
       });
     });
   }
-
-  it("probes without auth when both links fail, never copying credentials", async () => {
-    await withTempHome("codex-probe-no-link-", async (home) => {
-      const auth = JSON.stringify({ example: "synthetic credential fixture" });
-      await writeFile(path.join(home, "auth.json"), auth);
-      let probe;
-      let links = 0;
-      const entries = [];
-      const rows = await readStockCatalog(home, {
-        ...noHostCodex(home),
-        version: async () => "",
-        symlink: () => { throw Object.assign(new Error("symlink unavailable"), { code: "EPERM" }); },
-        link: () => { links++; throw Object.assign(new Error("different volume"), { code: "EXDEV" }); },
-        run: async (_args, probeHome) => {
-          probe = probeHome;
-          entries.push(await readdir(probeHome));
-          return [{ slug: "example-bundled-model" }];
-        },
-      });
-      assert.deepEqual(rows, [{ slug: "example-bundled-model" }]);
-      assert.equal(links, 1);
-      assert.deepEqual(entries, [[]]);
-      assert.ok(probe);
-      await assert.rejects(stat(probe), { code: "ENOENT" });
-      assert.equal(await readFile(path.join(home, "auth.json"), "utf8"), auth);
-    });
-  });
 
   it("keeps visible rows and drops hidden ones", () => {
     assert.deepEqual(parseCodexCatalogModels(DEBUG_MODELS).map((row) => row.slug), ["gpt-9-astra", "gpt-9-sol", "o-example"]);
@@ -232,8 +149,9 @@ describe("stock Codex catalog", () => {
       process.env.HOME = home;
       try {
         process.env.NEXUS_TEST_CODEX_MODELS = JSON.stringify(DEBUG_MODELS);
-        assert.equal(await refreshCodexStockModels({ codexHome: path.join(home, ".codex") }), true);
+        assert.equal(await refreshCodexStockModels(), true);
         const onDisk = JSON.parse(await readFile(scopedCacheFilePath("codex-stock-models.json"), "utf8"));
+        assert.equal(onDisk.bundled, true);
         assert.deepEqual(onDisk.models.map((row) => row.slug), ["gpt-9-astra", "gpt-9-sol", "o-example"]);
 
         setCodexStockModelsForTests(undefined);
@@ -241,7 +159,7 @@ describe("stock Codex catalog", () => {
 
         for (const doc of ['{"models":[]}', "not json"]) {
           process.env.NEXUS_TEST_CODEX_MODELS = doc;
-          assert.equal(await refreshCodexStockModels({ codexHome: path.join(home, ".codex") }), false);
+          assert.equal(await refreshCodexStockModels(), false);
           assert.equal(cachedCodexStockModels().length, 3);
         }
       } finally {
@@ -251,6 +169,29 @@ describe("stock Codex catalog", () => {
         } else {
           process.env.NEXUS_TEST_CODEX_MODELS = saved.list;
         }
+      }
+    });
+  });
+
+  it("does not accept account-only models from a legacy stock cache", async () => {
+    await withTempHome("codex-legacy-stock-cache-", async (home) => {
+      const saved = process.env.HOME;
+      const savedCacheDir = process.env.NEXUS_CACHE_DIR;
+      process.env.HOME = home;
+      process.env.NEXUS_CACHE_DIR = path.join(home, "cache");
+      try {
+        const file = scopedCacheFilePath("codex-stock-models.json");
+        await mkdir(path.dirname(file), { recursive: true });
+        const slug = "gpt-example-account-only";
+        await writeFile(file, JSON.stringify({ cachedAt: Date.now(), models: [{ slug }] }));
+        setCodexStockModelsForTests(undefined);
+        assert.equal(cachedCodexStockModels(), null);
+        assert.equal(isCodexOpenaiModelSlug(slug), false);
+      } finally {
+        if (saved === undefined) delete process.env.HOME;
+        else process.env.HOME = saved;
+        if (savedCacheDir === undefined) delete process.env.NEXUS_CACHE_DIR;
+        else process.env.NEXUS_CACHE_DIR = savedCacheDir;
       }
     });
   });
@@ -266,7 +207,8 @@ describe("stock Codex catalog", () => {
     const sol = buildCodexOpenaiCatalogEntry("gpt-9-sol", { "gpt-9-sol": { label: "Ignored", contextWindow: 1 } });
     assert.deepEqual(
       sol,
-      { ...stock, prefer_websockets: false, auto_review_model_override: "gpt-9-sol" },
+      { ...stock, prefer_websockets: false, auto_review_model_override: "gpt-9-sol",
+        nexus_bundled_default_reasoning_level: stock.default_reasoning_level },
       "stock Codex's row as is, plus only what the Fireworks route needs",
     );
     assert.ok(!rows.some((row) => row.slug.startsWith("firerouter")), "no FireRouter row in the sign-in block");
@@ -295,7 +237,7 @@ describe("stock Codex catalog", () => {
     assert.equal(cold.supports_search_tool, true, "without stock rows, GPT rows follow stock Codex's default");
   });
 
-  it("falls back to models.dev's newest model per family without stock rows", () => {
+  it("falls back to shipped defaults without stock rows", () => {
     setCodexStockModelsForTests(null);
     const rows = withCodexSignInRows([]);
     const slugs = rows.map((row) => row.slug);
@@ -307,6 +249,32 @@ describe("stock Codex catalog", () => {
         ["low", "medium", "high", "xhigh"],
         `${row.slug} keeps Codex's Extra high tier without a stock row`,
       );
+    }
+  });
+
+  it("adopts the first bundled default without losing a customized fallback effort", () => {
+    setCodexStockModelsForTests(null);
+    const [fallback] = withCodexSignInRows([]);
+    assert.equal(fallback.default_reasoning_level, "medium");
+    assert.equal(fallback.nexus_bundled_default_reasoning_level, "medium");
+    const legacy = { ...fallback };
+    delete legacy.nexus_bundled_default_reasoning_level;
+    const bundled = nativeRow(fallback.slug, 1, {
+      default_reasoning_level: "high",
+      supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }, { effort: "xhigh" }],
+    });
+    setCodexStockModelsForTests([bundled]);
+    try {
+      for (const row of [fallback, legacy]) {
+        const [updated] = withCodexSignInRows([row]);
+        assert.equal(updated.default_reasoning_level, "high");
+        assert.equal(updated.nexus_bundled_default_reasoning_level, "high");
+        const [customized] = withCodexSignInRows([{ ...row, default_reasoning_level: "xhigh" }]);
+        assert.equal(customized.default_reasoning_level, "xhigh");
+        assert.equal(customized.nexus_bundled_default_reasoning_level, "high");
+      }
+    } finally {
+      setCodexStockModelsForTests(null);
     }
   });
 
@@ -353,11 +321,11 @@ describe("stock Codex catalog", () => {
     assert.deepEqual(await run({}, [cli, ""]), ["codex model probe: codex command (only one installed)"]);
     assert.deepEqual(await run({}, ["", ""]), ["codex model probe: no codex found"]);
     assert.deepEqual(
-      await run({ [CODEX_NPM_SHIM]: "codex-cli 0.170.0", [app]: "codex-cli 0.169.0" }, [CODEX_NPM_SHIM, app]),
+      await run({ [CODEX_NPM_ENTRY]: "codex-cli 0.170.0", [app]: "codex-cli 0.169.0" }, [CODEX_NPM_ENTRY, app]),
       ["codex model probe: npm codex (command 0.170.0, app 0.169.0)"],
       "the npm install is named as such",
     );
-    assert.deepEqual(await run({}, [CODEX_NPM_SHIM, ""]), ["codex model probe: npm codex (only one installed)"]);
+    assert.deepEqual(await run({}, [CODEX_NPM_ENTRY, ""]), ["codex model probe: npm codex (only one installed)"]);
     for (const line of [...await run({ [cli]: "codex-cli 0.170.0" }), ...await run({}, ["", app])]) {
       assert.ok(!line.includes("/"), `no path in: ${line}`);
     }
@@ -372,111 +340,107 @@ describe("stock Codex catalog", () => {
     }), "/app");
   });
 
-  it("on Windows compares the app's codex with an npm install and falls back to it", async () => {
+  it("compares the simulated Windows app's codex with an npm install and falls back to it", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-windows-npm-", async (home) => {
       const app = path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin", "0123456789abcdef", "codex.exe");
-      await mkdir(path.dirname(app), { recursive: true });
+      await mkdir(path.dirname(app), { recursive: true, mode: 0o755 });
       await writeFile(app, "synthetic");
       const resolverOptions = { platform: "win32", env: { PATH: "", NEXUS_DETECT_LOGIN_SHELL: "0" } };
-      const label = (bin) => (bin === app ? "app" : bin === CODEX_NPM_SHIM ? "npm" : /codex\.exe$/i.test(bin) ? "exe" : bin);
-      // `npm`: whether an npm install's codex.cmd shim is on PATH.
+      const prefix = path.join(home, "AppData", "Roaming", "npm");
+      const native = npmFixturePaths(prefix, "win32").bin;
+      const label = (bin) => (bin === app ? "app" : bin === native ? "npm" : "exe");
       const probe = async ({ npm, versions, rowsFor }) => {
         const calls = [];
-        const rows = await readStockCatalog(path.join(home, ".codex"), {
+        if (npm) await writeNpmFixture(prefix, "win32");
+        else await rm(native, { force: true });
+        const rows = await readStockCatalog({
           home,
           resolverOptions,
-          stockCommand: (args, { bin }) => (bin === CODEX_NPM_SHIM && npm ? ["node", ["codex.js", ...args]] : null),
           version: async (bin) => versions[label(bin)] ?? "",
           run: async (args, _probeHome, bin) => {
-            calls.push(`${label(bin)} ${args.join(" ") || "signed-in"}`);
+            calls.push(`${label(bin)} ${args.join(" ") || "unexpected"}`);
             return rowsFor(label(bin), args);
           },
         });
         return { slugs: rows.map((row) => row.slug), calls };
       };
-      const only = (who) => (bin, args) => (bin === who && !args.length ? [{ slug: `gpt-${who}` }] : []);
+      const only = (who) => (bin, args) => (bin === who && args.includes("--bundled") ? [{ slug: `gpt-${who}` }] : []);
 
       assert.deepEqual(await probe({ npm: true, versions: { app: "codex-cli 0.169.0", npm: "codex-cli 0.170.0" }, rowsFor: only("npm") }), {
         slugs: ["gpt-npm"],
-        calls: ["npm signed-in"],
+        calls: ["npm --bundled"],
       }, "a newer npm install wins");
       assert.deepEqual(await probe({ npm: true, versions: { app: "codex-cli 0.169.0", npm: "codex-cli 0.163.0" }, rowsFor: only("npm") }), {
         slugs: ["gpt-npm"],
-        calls: ["app signed-in", "npm signed-in"],
+        calls: ["app --bundled", "npm --bundled"],
       }, "the npm install backs up a failed app probe");
       assert.deepEqual(await probe({ npm: false, versions: {}, rowsFor: () => [] }), {
         slugs: [],
-        calls: ["app signed-in", "app --bundled"],
+        calls: ["app --bundled"],
       }, "with no npm install there is no placeholder command to run");
 
-      // A codex.exe the resolver finds (here off PATH) is a candidate too.
-      // PATHEXT spells the extension `.EXE`; Linux file names are case-sensitive.
-      const exe = path.join(home, "AppData", "Roaming", "npm", "codex.EXE");
-      await mkdir(path.dirname(exe), { recursive: true });
+      // A native executable in the global npm directory is a candidate too.
+      const exe = path.join(home, "AppData", "Roaming", "npm", "codex.exe");
+      await mkdir(path.dirname(exe), { recursive: true, mode: 0o755 });
       await writeFile(exe, "synthetic");
       assert.deepEqual(await probe({ npm: true, versions: { exe: "codex-cli 0.170.0", app: "codex-cli 0.169.0" }, rowsFor: only("npm") }), {
         slugs: ["gpt-npm"],
-        calls: ["exe signed-in", "app signed-in", "npm signed-in"],
+        calls: ["exe --bundled", "app --bundled", "npm --bundled"],
       }, "a broken codex.exe still falls back to the npm install");
       assert.deepEqual(await probe({ npm: true, versions: { exe: "codex-cli 0.163.0", npm: "codex-cli 0.170.0", app: "codex-cli 0.169.0" }, rowsFor: only("npm") }), {
         slugs: ["gpt-npm"],
-        calls: ["npm signed-in"],
+        calls: ["npm --bundled"],
       }, "a codex.exe doesn't hide a newer npm install");
     });
   });
 
-  it("gives each probe pass one time budget, however many candidates there are", async () => {
+  it("gives the probe one time budget, however many candidates there are", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-budget-", async (home) => {
       const binDir = path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin");
       for (const [dir, seconds] of [["aaaa000000000001", 1_000], ["bbbb000000000002", 2_000], ["cccc000000000003", 3_000]]) {
-        await mkdir(path.join(binDir, dir), { recursive: true });
+        await mkdir(path.join(binDir, dir), { recursive: true, mode: 0o755 });
         await writeFile(path.join(binDir, dir, "codex.exe"), "synthetic");
         await utimes(path.join(binDir, dir, "codex.exe"), seconds, seconds);
       }
       let clock = 0;
       const calls = [];
-      const rows = await readStockCatalog(path.join(home, ".codex"), {
+      const rows = await readStockCatalog({
         home,
         resolverOptions: { platform: "win32", env: { PATH: "", NEXUS_DETECT_LOGIN_SHELL: "0" } },
-        stockCommand: (args) => ["node", ["codex.js", ...args]],
         version: async () => "",
         now: () => clock,
         // Every attempt hangs until its timeout.
         run: async (args, _probeHome, bin, _stockCommand, timeoutMs) => {
-          calls.push([bin === CODEX_NPM_SHIM ? "npm" : path.basename(path.dirname(bin)), args.join(" ") || "signed-in", timeoutMs]);
+          calls.push([path.basename(path.dirname(bin)), args.join(" "), timeoutMs]);
           clock += timeoutMs;
           return [];
         },
       });
       assert.deepEqual(rows, []);
-      // npm first (unreadable versions keep the command), then two app copies
-      // at most; 20 s for the signed-in pass, 10 s for the bundled one, which
-      // starts with the copy that hasn't timed out yet.
       assert.deepEqual(calls, [
-        ["npm", "signed-in", 10_000],
-        ["cccc000000000003", "signed-in", 10_000],
+        ["cccc000000000003", "--bundled", 10_000],
         ["bbbb000000000002", "--bundled", 10_000],
       ]);
     });
   });
 
-  it("tries the other codex before retrying one that timed out", async () => {
+  it("tries the other codex after one times out", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-hung-", async (home) => {
       const cli = path.join(home, ".npm-global", "bin", "codex");
       const app = path.join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
       for (const bin of [cli, app]) {
-        await mkdir(path.dirname(bin), { recursive: true });
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
         await writeFile(bin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
       }
       let clock = 0;
       const calls = [];
-      const rows = await readStockCatalog(path.join(home, ".codex"), {
+      const rows = await readStockCatalog({
         ...noHostCodex(home),
         now: () => clock,
         version: async () => "",
         run: async (args, _probeHome, bin, _stockCommand, timeoutMs) => {
           const who = bin === cli ? "cli" : "app";
-          calls.push(`${who} ${args.join(" ") || "signed-in"}`);
+          calls.push(`${who} ${args.join(" ") || "unexpected"}`);
           if (who === "cli") {
             clock += timeoutMs; // hangs until its timeout
             return [];
@@ -485,26 +449,55 @@ describe("stock Codex catalog", () => {
         },
       });
       assert.deepEqual(rows.map((row) => row.slug), ["gpt-example-bundled"]);
-      assert.deepEqual(calls, ["cli signed-in", "app signed-in", "app --bundled"]);
+      assert.deepEqual(calls, ["cli --bundled", "app --bundled"]);
     });
   });
 
-  it("reads each codex's version once", async () => {
+  it("falls back when a bundled catalog probe ignores SIGTERM", {
+    skip: process.platform === "win32",
+    timeout: 10_000,
+  }, async () => {
+    await withTempHome("codex-probe-stubborn-catalog-", async (home) => {
+      const cli = path.join(home, ".local", "bin", "codex");
+      const fallback = path.join(home, ".npm-global", "bin", "codex");
+      const started = path.join(home, "catalog-started");
+      for (const bin of [cli, fallback]) {
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      }
+      await writeFile(cli, `#!/bin/sh
+[ "$*" = "debug models --bundled" ] || exit 1
+trap '' TERM
+printf 'started' > ${JSON.stringify(started)}
+exec /bin/sleep 15
+`, { mode: 0o755 });
+      await writeFile(fallback, "#!/bin/sh\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-example-bundled\"}]}'\n", { mode: 0o755 });
+      let clock = 0;
+      const rows = await readStockCatalog({
+        ...noHostCodex(home),
+        now: () => clock++ === 0 ? 0 : 19_000,
+        version: async () => "",
+      });
+      assert.equal(await readFile(started, "utf8"), "started");
+      assert.deepEqual(rows, [{ slug: "gpt-example-bundled" }]);
+    });
+  });
+
+  it("reads each codex's version once", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-version-once-", async (home) => {
       const app = path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin", "0123456789abcdef", "codex.exe");
-      await mkdir(path.dirname(app), { recursive: true });
+      await mkdir(path.dirname(app), { recursive: true, mode: 0o755 });
       await writeFile(app, "synthetic");
-      const exe = path.join(home, "AppData", "Roaming", "npm", "codex.EXE");
-      await mkdir(path.dirname(exe), { recursive: true });
+      const exe = path.join(home, "AppData", "Roaming", "npm", "codex.exe");
+      await mkdir(path.dirname(exe), { recursive: true, mode: 0o755 });
       await writeFile(exe, "synthetic");
+      const { bin: native } = await writeNpmFixture(path.join(home, "AppData", "Roaming", "npm"), "win32");
       const asked = [];
-      await readStockCatalog(path.join(home, ".codex"), {
+      await readStockCatalog({
         home,
         resolverOptions: { platform: "win32", env: { PATH: "", NEXUS_DETECT_LOGIN_SHELL: "0" } },
-        stockCommand: (args, { bin }) => (bin === CODEX_NPM_SHIM ? ["node", ["codex.js", ...args]] : null),
         version: async (bin) => {
-          asked.push(bin === app ? "app" : bin === CODEX_NPM_SHIM ? "npm" : "exe");
-          return bin === CODEX_NPM_SHIM ? "codex-cli 0.170.0" : "codex-cli 0.163.0";
+          asked.push(bin === app ? "app" : bin === native ? "npm" : "exe");
+          return bin === native ? "codex-cli 0.170.0" : "codex-cli 0.163.0";
         },
         run: async () => [{ slug: "gpt-example" }],
       });
@@ -512,11 +505,11 @@ describe("stock Codex catalog", () => {
     });
   });
 
-  it("on Windows falls back to an older app copy when the newest won't run", async () => {
+  it("falls back to an older simulated Windows app copy when the newest won't run", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-windows-older-", async (home) => {
       const copy = (dir) => path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin", dir, "codex.exe");
       for (const [dir, seconds] of [["aaaa000000000001", 1_000], ["bbbb000000000002", 2_000]]) {
-        await mkdir(path.dirname(copy(dir)), { recursive: true });
+        await mkdir(path.dirname(copy(dir)), { recursive: true, mode: 0o755 });
         await writeFile(copy(dir), "synthetic");
         await utimes(copy(dir), seconds, seconds);
       }
@@ -524,35 +517,33 @@ describe("stock Codex catalog", () => {
       assert.deepEqual(chatgptAppCodexCommands(home, resolverOptions), [copy("bbbb000000000002"), copy("aaaa000000000001")]);
       const label = (bin) => (bin === copy("bbbb000000000002") ? "newest" : bin === copy("aaaa000000000001") ? "older" : bin);
       const calls = [];
-      const rows = await readStockCatalog(path.join(home, ".codex"), {
+      const rows = await readStockCatalog({
         home,
         resolverOptions,
-        stockCommand: () => null,
         version: async () => "",
         run: async (args, _probeHome, bin) => {
-          calls.push(`${label(bin)} ${args.join(" ") || "signed-in"}`);
+          calls.push(`${label(bin)} ${args.join(" ") || "unexpected"}`);
           return label(bin) === "older" ? [{ slug: "gpt-example-older" }] : [];
         },
       });
       assert.deepEqual(rows.map((row) => row.slug), ["gpt-example-older"]);
-      assert.deepEqual(calls, ["newest signed-in", "older signed-in"]);
+      assert.deepEqual(calls, ["newest --bundled", "older --bundled"]);
     });
   });
 
-  it("launches the probe with the codex it picked", async () => {
+  it("launches the probe with the codex it picked", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-launch-", async (home) => {
       const app = path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin", "0123456789abcdef", "codex.exe");
-      await mkdir(path.dirname(app), { recursive: true });
+      await mkdir(path.dirname(app), { recursive: true, mode: 0o755 });
       await writeFile(app, "synthetic");
       const launched = [];
       // The real runDebugModels runs whatever this returns; record which codex
       // it was asked for, then print a one-row catalog.
       const stockCommand = (args, { bin }) => {
         if (args[0] === "debug") launched.push(bin);
-        if (bin === CODEX_NPM_SHIM) return null;
         return [process.execPath, ["-e", "console.log(JSON.stringify({ models: [{ slug: 'gpt-example-launched' }] }))"]];
       };
-      const rows = await readStockCatalog(path.join(home, ".codex"), {
+      const rows = await readStockCatalog({
         home,
         resolverOptions: { platform: "win32", env: { PATH: "", NEXUS_DETECT_LOGIN_SHELL: "0" } },
         stockCommand,
@@ -573,16 +564,15 @@ describe("stock Codex catalog", () => {
         process.env.NEXUS_TEST = "1";
         delete process.env.NEXUS_CODEX_MODEL_PROBE;
         process.env.NEXUS_CACHE_DIR = path.join(home, "cache");
-        const codexHome = path.join(home, ".codex");
         process.env.NEXUS_TEST_CODEX_MODELS = JSON.stringify({ models: [nativeRow("gpt-example-cached", 1)] });
-        assert.equal(await refreshCodexStockModels({ codexHome, home }), true);
+        assert.equal(await refreshCodexStockModels({ home }), true);
         process.env.NEXUS_TEST_CODEX_MODELS = JSON.stringify(DEBUG_MODELS);
         process.env.NEXUS_CODEX_MODEL_PROBE = "0";
-        assert.equal(await refreshCodexStockModels({ codexHome, home }), false);
+        assert.equal(await refreshCodexStockModels({ home }), false);
         setCodexStockModelsForTests(undefined);
         assert.deepEqual(cachedCodexStockModels().map((row) => row.slug), ["gpt-example-cached"], "the cached list survives");
         delete process.env.NEXUS_CODEX_MODEL_PROBE;
-        assert.equal(await refreshCodexStockModels({ codexHome, home }), true);
+        assert.equal(await refreshCodexStockModels({ home }), true);
         assert.deepEqual(cachedCodexStockModels().map((row) => row.slug), ["gpt-9-astra", "gpt-9-sol", "o-example"]);
       } finally {
         for (const name of names) {
@@ -593,67 +583,371 @@ describe("stock Codex catalog", () => {
     });
   });
 
-  it("falls back to the other codex when the newer one lists nothing, signed-in lists first", { skip: process.platform === "win32" }, async () => {
+  it("prefers the newest version across three trusted CLI installs", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-probe-third-cli-", async (home) => {
+      const versions = new Map();
+      for (const [prefix, version] of [[".local", "0.169.0"], [".npm-global", "0.170.0"], [".volta", "0.171.0"]]) {
+        const bin = path.join(home, prefix, "bin", "codex");
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+        await writeFile(bin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+        versions.set(bin, version);
+      }
+      const probe = (empty = "") => readStockCatalog({
+        ...noHostCodex(home),
+        version: async (bin) => versions.get(bin),
+        run: async (_args, _probeHome, bin) => versions.get(bin) === empty ? [] : [{ slug: versions.get(bin) }],
+      });
+      assert.deepEqual(await probe(), [{ slug: "0.171.0" }]);
+      assert.deepEqual(await probe("0.171.0"), [{ slug: "0.170.0" }]);
+    });
+  });
+
+  it("reads the catalog when a secondary version probe ignores SIGTERM", {
+    skip: process.platform === "win32",
+    timeout: 10_000,
+  }, async () => {
+    await withTempHome("codex-probe-stubborn-version-", async (home) => {
+      const cli = path.join(home, ".local", "bin", "codex");
+      const secondary = path.join(home, ".npm-global", "bin", "codex");
+      const started = path.join(home, "version-started");
+      for (const bin of [cli, secondary]) {
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      }
+      await writeFile(cli, "#!/bin/sh\nprintf 'codex-cli 0.169.0\\n'\n", { mode: 0o755 });
+      await writeFile(secondary, `#!/bin/sh
+[ "$1" = "--version" ] || exit 1
+trap '' TERM
+printf 'started' > ${JSON.stringify(started)}
+exec /bin/sleep 15
+`, { mode: 0o755 });
+      const rows = await readStockCatalog({
+        ...noHostCodex(home),
+        run: async (_args, _probeHome, bin) => bin === cli ? [{ slug: "gpt-example-bundled" }] : [],
+      });
+      assert.equal(await readFile(started, "utf8"), "started");
+      assert.deepEqual(rows, [{ slug: "gpt-example-bundled" }]);
+    });
+  });
+
+  it("falls back to the other codex when the newer one lists nothing", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-probe-fallback-", async (home) => {
       const cli = path.join(home, ".npm-global", "bin", "codex");
       const app = path.join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
       for (const bin of [cli, app]) {
-        await mkdir(path.dirname(bin), { recursive: true });
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
         await writeFile(bin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
       }
       const label = (bin) => (bin === cli ? "cli" : bin === app ? "app" : bin);
       const run = async (rowsFor) => {
         const calls = [];
-        const rows = await readStockCatalog(path.join(home, ".codex"), {
+        const rows = await readStockCatalog({
           ...noHostCodex(home),
           version: async (bin) => (bin === app ? "codex-cli 0.169.0" : "codex-cli 0.163.0"),
           run: async (args, _probeHome, bin) => {
-            calls.push(`${label(bin)} ${args.join(" ") || "signed-in"}`);
+            calls.push(`${label(bin)} ${args.join(" ") || "unexpected"}`);
             return rowsFor(label(bin), args);
           },
         });
         return { slugs: rows.map((row) => row.slug), calls };
       };
-      assert.deepEqual(await run((bin, args) => (bin === "cli" && !args.length ? [{ slug: "gpt-example-cli" }] : [])), {
+      assert.deepEqual(await run((bin, args) => (bin === "cli" && args.includes("--bundled") ? [{ slug: "gpt-example-cli" }] : [])), {
         slugs: ["gpt-example-cli"],
-        calls: ["app signed-in", "cli signed-in"],
+        calls: ["app --bundled", "cli --bundled"],
       });
       assert.deepEqual(await run((bin, args) => (bin === "app" && args.length ? [{ slug: "gpt-example-bundled" }] : [])), {
         slugs: ["gpt-example-bundled"],
-        calls: ["app signed-in", "cli signed-in", "app --bundled"],
+        calls: ["app --bundled"],
       });
       assert.deepEqual(await run(() => []), {
         slugs: [],
-        calls: ["app signed-in", "cli signed-in", "app --bundled", "cli --bundled"],
+        calls: ["app --bundled", "cli --bundled"],
       });
     });
   });
 
-  it("finds the codex inside the macOS ChatGPT app, machine-wide or per-user", { skip: process.platform === "win32" }, async () => {
+  it("probes only a trusted machine-wide macOS ChatGPT app", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-chatgpt-app-", async (home) => {
       const root = path.join(home, "root");
       const bundled = (dir) => path.join(dir, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
       assert.equal(chatgptAppCodexCommand(home, { platform: "darwin", root }), "");
 
-      await mkdir(path.dirname(bundled(home)), { recursive: true });
+      await mkdir(path.dirname(bundled(home)), { recursive: true, mode: 0o755 });
       await writeFile(bundled(home), "#!/bin/sh\n", { mode: 0o644 });
       assert.equal(chatgptAppCodexCommand(home, { platform: "darwin", root }), "", "not executable");
       await chmod(bundled(home), 0o755);
-      assert.equal(chatgptAppCodexCommand(home, { platform: "darwin", root }), bundled(home));
+      assert.equal(chatgptAppCodexCommand(home, { platform: "darwin", root }), "", "per-user bundles are not verified");
+      const calls = [];
+      const probe = () => readStockCatalog({
+        home,
+        resolverOptions: { platform: "darwin", root },
+        run: async (_args, _probeHome, bin) => {
+          calls.push(bin);
+          return [{ slug: "gpt-example-bundled" }];
+        },
+      });
+      assert.deepEqual(await probe(), []);
+      assert.deepEqual(calls, []);
 
-      await mkdir(path.dirname(bundled(root)), { recursive: true });
+      await mkdir(path.dirname(bundled(root)), { recursive: true, mode: 0o755 });
       await writeFile(bundled(root), "#!/bin/sh\n", { mode: 0o755 });
       assert.equal(chatgptAppCodexCommand(home, { platform: "darwin", root }), bundled(root), "/Applications first");
+      assert.deepEqual(await probe(), [{ slug: "gpt-example-bundled" }]);
+      assert.deepEqual(calls, [bundled(root)]);
+      await chmod(path.join(root, "Applications"), 0o777);
+      assert.equal(chatgptAppCodexCommand(home, { platform: "darwin", root }), "", "world-writable Applications rejected");
       assert.equal(chatgptAppCodexCommand(home, { platform: "linux", root }), "", "macOS only");
     });
   });
 
-  it("finds the Windows app's extracted codex.exe, newest build first", async () => {
+  it("trusts a macOS Applications directory writable only by root and admin", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-app-admin-owner-", async (root) => {
+      const apps = path.join(root, "Applications");
+      const bin = path.join(apps, "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await writeFile(bin, "", { mode: 0o755 });
+      const user = process.getuid() || 501;
+      const uid = t.mock.method(process, "getuid", () => user);
+      const adminDir = { uid: 0, gid: 80, mode: 0o40775 };
+      const mocks = ["statSync", "lstatSync"].map((method) => {
+        const original = fs[method];
+        return t.mock.method(fs, method, (file, ...args) => {
+          const info = original(file, ...args);
+          return file === apps ? Object.assign(info, adminDir) : info;
+        });
+      });
+      syncBuiltinESMExports();
+      try {
+        const resolverOptions = { platform: "darwin", root };
+        const find = () => chatgptAppCodexCommand(root, resolverOptions);
+        assert.equal(find(), bin);
+        assert.deepEqual(codexDesktopApps(root, resolverOptions), [bin]);
+        const rows = [{ slug: "gpt-example-bundled" }];
+        const run = t.mock.fn(async () => rows);
+        const probe = () => readStockCatalog({ home: root, resolverOptions, run });
+        assert.deepEqual(await probe(), rows);
+        assert.equal(run.mock.calls[0].arguments[2], bin);
+        for (const [reason, overrides] of [
+          ["another group", { gid: 81 }],
+          ["the invoking user", { uid: user }],
+          ["everyone", { mode: 0o40777 }],
+        ]) {
+          Object.assign(adminDir, { uid: 0, gid: 80, mode: 0o40775 }, overrides);
+          assert.equal(find(), "", `rejects Applications writable by ${reason}`);
+          assert.deepEqual(codexDesktopApps(root, resolverOptions), [""]);
+          assert.deepEqual(await probe(), []);
+        }
+        assert.equal(run.mock.callCount(), 1);
+
+        const cli = path.join(apps, ".local", "bin", "codex");
+        await mkdir(path.dirname(cli), { recursive: true, mode: 0o755 });
+        await writeFile(cli, "", { mode: 0o755 });
+        Object.assign(adminDir, { uid: 0, gid: 80, mode: 0o40775 });
+        const linux = { platform: "linux", root };
+        const findCli = (resolverOptions) => installedCodexVersion({
+          env: {}, command: cli, resolverOptions, version: async () => "0.172.0",
+        });
+        const originalUserInfo = t.mock.method(os, "userInfo", () => ({ homedir: apps }));
+        try {
+          assert.equal(await findCli(resolverOptions), "0.172.0", "Darwin also trusts an admin-writable anchor");
+          assert.equal(await findCli(linux), "", "Linux does not grant special trust to gid 80");
+          adminDir.mode = 0o40755;
+          assert.equal(await findCli(linux), "0.172.0", "Linux accepts the same install without group write");
+        } finally {
+          originalUserInfo.mock.restore();
+        }
+      } finally {
+        for (const mock of mocks) mock.mock.restore();
+        uid.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("uses a Homebrew Codex launcher only when its cask target is trusted", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-homebrew-", async (home) => {
+      const prefix = path.join(home, "opt", "homebrew");
+      const launcher = path.join(prefix, "bin", "codex");
+      const target = path.join(prefix, "Caskroom", "codex", "example-version", "bin", "codex");
+      const project = path.join(home, "project", "codex");
+      for (const file of [target, project]) {
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
+        await writeFile(file, "", { mode: 0o755 });
+      }
+      await mkdir(path.dirname(launcher), { recursive: true, mode: 0o755 });
+      const calls = [];
+      const probe = () => readStockCatalog({
+        ...noHostCodex(home),
+        run: async (_args, _probeHome, bin) => {
+          calls.push(bin);
+          return [{ slug: "gpt-example-brew" }];
+        },
+      });
+      await symlink(project, launcher);
+      assert.deepEqual(await probe(), []);
+      await rm(launcher);
+      await symlink(target, launcher);
+      await chmod(target, 0o775);
+      assert.deepEqual(await probe(), []);
+      await chmod(target, 0o755);
+      assert.deepEqual(await probe(), [{ slug: "gpt-example-brew" }]);
+      assert.deepEqual(calls, [target]);
+    });
+  });
+
+  it("does not probe a home-local Codex symlink even to a non-writable executable", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-local-symlink-", async (home) => {
+      const bin = path.join(home, ".local", "bin", "codex");
+      const target = path.join(home, "fixture", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await mkdir(path.dirname(target), { mode: 0o755 });
+      await writeFile(target, "", { mode: 0o555 });
+      const calls = [];
+      const probe = () => readStockCatalog({
+        ...noHostCodex(home),
+        run: async (_args, _home, executable) => {
+          calls.push(executable);
+          return [];
+        },
+      });
+
+      await symlink(target, bin);
+      await probe();
+      assert.deepEqual(calls, []);
+
+      await rm(bin);
+      await writeFile(bin, "", { mode: 0o555 });
+      await probe();
+      assert.deepEqual(calls, [bin]);
+    });
+  });
+
+  it("probes only the explicit npm prefix, even if a host CLI and app are installed", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-prefix-only-", async (home) => {
+      const prefix = path.join(home, "fixture");
+      const { bin: native, launcher } = await writeNpmFixture(prefix, "darwin", true);
+      const cli = path.join(home, ".npm-global", "bin", "codex");
+      const app = path.join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+      for (const file of [cli, app]) {
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
+        await writeFile(file, "", { mode: 0o755 });
+      }
+      const calls = [];
+      const version = async (bin) => { calls.push(["version", bin]); return ""; };
+      const run = async (_args, _probeHome, bin) => { calls.push(["models", bin]); return []; };
+      const { resolverOptions } = noHostCodex(home);
+      const probe = () => readStockCatalog({ home, resolverOptions: { ...resolverOptions, installPrefix: prefix }, version, run });
+      assert.deepEqual(await probe(), []);
+      assert.deepEqual(calls, [["models", native]]);
+      calls.length = 0;
+      await chmod(native, 0o775);
+      assert.deepEqual(await probe(), []);
+      assert.deepEqual(calls, []);
+      await chmod(native, 0o755);
+      await rm(launcher);
+      assert.deepEqual(await probe(), []);
+      assert.deepEqual(calls, []);
+    });
+  });
+
+  it("finds a bundled npm payload despite platform metadata in NODE_PATH", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-external-platform-package-", async (home) => {
+      const prefix = path.join(home, "installed");
+      const { bin } = await writeNpmFixture(prefix, "linux");
+      const nodePath = path.join(home, "external", "node_modules");
+      const metadata = path.join(nodePath, "@openai", `codex-linux-${process.arch}`, "package.json");
+      await mkdir(path.dirname(metadata), { recursive: true, mode: 0o755 });
+      await writeFile(metadata, "{}", { mode: 0o644 });
+      const moduleUrl = new URL("../../../lib/harnesses/codex/stock-models.mjs", import.meta.url);
+      const output = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import { readStockCatalog } from ${JSON.stringify(moduleUrl.href)};
+        const rows = await readStockCatalog({
+          resolverOptions: { installPrefix: process.argv[1], platform: "linux" },
+          run: async (_args, _home, bin) => [{ slug: bin }],
+        });
+        process.stdout.write(JSON.stringify(rows));
+      `, prefix], { env: { NODE_PATH: nodePath }, encoding: "utf8" });
+      assert.deepEqual(JSON.parse(output), [{ slug: bin }]);
+    });
+  });
+
+  it("rejects a Codex installation under a writable anchor or ancestor", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-app-ancestry-", async (home) => {
+      const root = path.join(home, "parent", "root");
+      const bin = path.join(root, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await writeFile(bin, "", { mode: 0o755 });
+      const find = () => chatgptAppCodexCommand(home, { platform: "darwin", root });
+      for (const dir of [root, path.dirname(root)]) {
+        await chmod(dir, 0o777);
+        assert.equal(find(), "");
+        await chmod(dir, 0o755);
+      }
+      assert.ok(find());
+    });
+  });
+
+  it("uses numeric macOS ACL output and rejects numeric principals with write access", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-numeric-acl-", async (fixture) => {
+      const root = await realpath(fixture);
+      const bin = path.join(root, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await writeFile(bin, "", { mode: 0o755 });
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      let permission = "read";
+      const ls = t.mock.method(childProcess, "execFileSync", (file, [flags, separator, ...paths], options) => {
+        assert.equal(file, "/bin/ls");
+        assert.equal(flags, "-ledqn");
+        assert.equal(separator, "--");
+        assert.equal(paths[0], bin);
+        assert.equal(options.timeout, 1000);
+        return paths.map((entry, index) => index === 0
+          ? `-rwxr-xr-x+ 1 501 20 0 Dec 1 00:00 ${entry}\n 0: user:502 allow ${permission}\n 1: group:80 deny delete`
+          : `drwxr-xr-x 1 0 0 0 Dec 1 00:00 ${entry}`).join("\n");
+      });
+      Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+      syncBuiltinESMExports();
+      try {
+        const find = () => chatgptAppCodexCommand(root, { platform: "darwin", root });
+        assert.equal(find(), bin);
+        permission = "write";
+        assert.equal(find(), "");
+        assert.equal(ls.mock.callCount(), 2);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+        ls.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("rejects macOS Codex candidates with write ACLs on the file or an ancestor", { skip: process.platform !== "darwin" }, async () => {
+    await withTempHome("codex-app-acl-", async (home) => {
+      const root = path.join(home, "root");
+      const bin = path.join(root, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await writeFile(bin, "", { mode: 0o755 });
+      const find = () => chatgptAppCodexCommand(home, { platform: "darwin", root });
+
+      execFileSync("/bin/chmod", ["+a", "group:everyone deny delete", bin]);
+      assert.equal(find(), await realpath(bin));
+      execFileSync("/bin/chmod", ["+a", "group:everyone allow write", bin]);
+      assert.equal((await stat(bin)).mode & 0o022, 0);
+      assert.equal(find(), "");
+      execFileSync("/bin/chmod", ["-N", bin]);
+      assert.equal(find(), await realpath(bin));
+
+      execFileSync("/bin/chmod", ["+a", "group:everyone allow add_file", home]);
+      assert.equal((await stat(home)).mode & 0o022, 0);
+      assert.equal(find(), "");
+    });
+  });
+
+  it("orders the simulated Windows app's extracted codex.exe copies newest first", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-windows-app-", async (home) => {
       const binDir = path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin");
       const exe = (dir) => path.join(binDir, dir, "codex.exe");
       const write = async (dir, seconds) => {
-        await mkdir(path.join(binDir, dir), { recursive: true });
+        await mkdir(path.join(binDir, dir), { recursive: true, mode: 0o755 });
         await writeFile(exe(dir), "synthetic");
         await utimes(exe(dir), seconds, seconds);
       };
@@ -673,14 +967,48 @@ describe("stock Codex catalog", () => {
         [exe("cccc000000000003"), exe("bbbb000000000002"), exe("aaaa000000000001")],
         "ties keep a fixed order",
       );
-      // A relative LOCALAPPDATA would resolve against the current directory.
-      assert.equal(find({ LOCALAPPDATA: "relative" }), exe("cccc000000000003"), "relative LOCALAPPDATA ignored");
-      if (process.platform === "win32") {
-        const elsewhere = path.join(home, "Elsewhere");
-        await mkdir(path.join(elsewhere, "OpenAI", "Codex", "bin", "dddd000000000004"), { recursive: true });
-        await writeFile(path.join(elsewhere, "OpenAI", "Codex", "bin", "dddd000000000004", "codex.exe"), "synthetic");
-        assert.equal(find({ LOCALAPPDATA: elsewhere }), path.join(elsewhere, "OpenAI", "Codex", "bin", "dddd000000000004", "codex.exe"));
+      assert.equal(find({ LOCALAPPDATA: path.join(home, "project") }), exe("cccc000000000003"));
+    });
+  });
+
+  it("does not run a Windows installation without an ACL trust check", async (t) => {
+    await withTempHome("codex-windows-unverified-", async (home) => {
+      const cli = path.join(home, "AppData", "Roaming", "npm", "node_modules", "@openai", "codex", "bin", "codex.js");
+      const app = path.join(home, "AppData", "Local", "OpenAI", "Codex", "bin", "abcd", "codex.exe");
+      for (const file of [cli, app]) {
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
+        await writeFile(file, "synthetic");
       }
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      if (process.platform !== "win32") {
+        Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+        t.after(() => Object.defineProperty(process, "platform", platform));
+      }
+      const run = t.mock.fn(async () => [{ slug: "gpt-example" }]);
+      const version = t.mock.fn(async () => "0.170.0");
+      assert.deepEqual(await readStockCatalog({ home, run, version }), []);
+      assert.equal(await installedCodexVersion({ env: {}, resolverOptions: { installPrefix: path.join(home, "AppData", "Roaming", "npm") }, version }), "");
+      assert.equal(run.mock.callCount(), 0);
+      assert.equal(version.mock.callCount(), 0);
+      Object.defineProperty(process, "platform", platform);
+    });
+  });
+
+  it("does not look for automatic Codex installs in the configured HOME", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHomeEnv("codex-config-home-", async (home) => {
+      const root = await realpath(home);
+      const installedHome = path.join(root, "account");
+      await writeNpmFixture(path.join(root, ".npm-global"), "linux");
+      const { bin: installed, launcher } = await writeNpmFixture(path.join(installedHome, ".npm-global"), "linux");
+      t.mock.method(os, "userInfo", () => ({ homedir: installedHome }));
+      const version = t.mock.fn(async () => "codex-cli 0.171.0");
+      const models = [{ slug: "gpt-example" }];
+      const run = t.mock.fn(async () => models);
+      const resolverOptions = { root, platform: "linux" };
+      assert.deepEqual(await readStockCatalog({ resolverOptions, version, run }), models);
+      assert.equal(await installedCodexVersion({ env: {}, command: launcher, resolverOptions, version }), "0.171.0");
+      assert.deepEqual(run.mock.calls.map(({ arguments: args }) => args[2]), [installed]);
+      assert.deepEqual(version.mock.calls.map(({ arguments: args }) => args[0]), [installed]);
     });
   });
 });

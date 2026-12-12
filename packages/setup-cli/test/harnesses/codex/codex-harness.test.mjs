@@ -1,11 +1,14 @@
-import { mkdtemp, readFile, writeFile, mkdir, unlink, access, stat } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, mkdir, unlink, access, stat, chmod } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import process from "node:process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { parseCli } from "../../../lib/cli/parse-args.mjs";
+import { codexModelSwitchTarget } from "../../../lib/harness/context.mjs";
 import {
+  CODEX_CATALOG_TOML_REF,
   codexBackupPath,
   codexCatalogPath,
   codexConfigPath,
@@ -24,6 +27,7 @@ import {
   seedKeychainConfig,
   seedServerlessCatalogCache,
   splitLoginArgs,
+  withTempHome,
   withoutEnvFireworksKey,
   writeCodexConfig,
 } from "../../helpers.mjs";
@@ -54,6 +58,168 @@ describe("codex harness integration", () => {
     const result = await (await runFireconnect(["login", "--api-key", "fw_test_key_12345"], { HOME: home, FIREWORKS_API_KEY: "" }), await runFireconnect(["codex", "on"], { HOME: home, FIREWORKS_API_KEY: "" }));
     assert.equal(result.code, 0, result.stderr);
     assert.equal(parseToml(await readFile(configPath, "utf8")).root.model, "o4-mini");
+  });
+
+  it("re-on prints recovery guidance when it keeps an unverified GPT selection", async () => {
+    await withTempHome("codex-unverified-selection-", async (home) => {
+      const slug = "gpt-example-account-only";
+      const configPath = await writeCodexConfig(home);
+      const config = await readFile(configPath, "utf8");
+      await writeFile(configPath, config.replace(/^model = .*$/m,
+        `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\nmodel = "${slug}"`));
+      await writeFile(codexCatalogPath(home), JSON.stringify({
+        models: [{ slug, base_instructions: "Saved account model." }],
+      }));
+
+      const result = await runFireconnect(["codex", "on"], {
+        HOME: home,
+        FIREWORKS_API_KEY: FW_CODEX_KEY,
+        NEXUS_CACHE_DIR: path.join(home, ".nexus-cache"),
+        NEXUS_CODEX_MODEL_PROBE: "0",
+      });
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.stdout, /Kept your Codex model selection, but Nexus couldn't verify access\./);
+      assert.match(result.stdout, /To switch, run `nexus codex on --model auto`\./);
+      assert.equal(parseToml(await readFile(configPath, "utf8")).root.model, slug);
+    });
+  });
+
+  it("includes the custom Codex paths in noninteractive recovery and status advice", async () => {
+    await withTempHome("codex-unverified-custom-path-", async (home) => {
+      const codexHome = path.join(home, "custom home");
+      const configPath = path.join(codexHome, "alternate config.toml");
+      const dataDir = path.join(codexHome, "alternate data");
+      const slug = "gpt-example-account-only";
+      const defaultConfigPath = await writeCodexConfig(codexHome);
+      const config = (await readFile(defaultConfigPath, "utf8")).replace(/^model = .*$/m, `model = "${slug}"`);
+      await writeFile(defaultConfigPath, config);
+      await writeFile(configPath, config);
+      const savedCacheDir = process.env.NEXUS_CACHE_DIR;
+      const cacheDir = path.join(home, "cache");
+      process.env.NEXUS_CACHE_DIR = cacheDir;
+      try {
+        const rows = [
+          mockServerlessModel({ name: "accounts/fireworks/models/minimax-latest" }),
+          mockServerlessModel({ name: "accounts/fireworks/models/no-tools-latest", supports_tools: false }),
+          mockServerlessModel({ name: "accounts/fireworks/models/example-replacement-1p2" }),
+          mockServerlessModel({ name: "accounts/fireworks/models/example-replacement-1p3", supports_tools: false }),
+        ];
+        seedServerlessCatalogCache(home, rows);
+        seedServerlessCatalogCache(codexHome, rows);
+        const env = { HOME: home, FIREWORKS_API_KEY: FW_CODEX_KEY, NEXUS_CACHE_DIR: cacheDir, NEXUS_CODEX_MODEL_PROBE: "0" };
+        const flags = ["--home", codexHome, "--config-path", configPath, "--data-dir", dataDir];
+        const command = (model) => `\`nexus codex on --model ${model}\` with the same \`--home\`, \`--config-path\`, \`--data-dir\` values`;
+
+        const status = await runFireconnect(["codex", "status", ...flags], env);
+        assert.equal(status.code, 0, status.stderr);
+        assert.ok(status.stdout.includes("To try Nexus Auto, run " + command("auto")), status.stdout);
+        assert.doesNotMatch(status.stdout, /switch to an allowed model/);
+
+        const statusJson = await runFireconnect(["codex", "status", "--json", ...flags], env);
+        assert.equal(statusJson.code, 0, statusJson.stderr);
+        const report = JSON.parse(statusJson.stdout).modelAccess;
+        assert.deepEqual(report.blocked, []);
+        assert.deepEqual(report.unverified, [{ slot: "main", model: slug }]);
+
+        const globalStatus = await runFireconnect(["status", "--home", codexHome], env);
+        assert.equal(globalStatus.code, 1, globalStatus.stderr);
+        assert.match(globalStatus.stdout, /codex: Nexus couldn't verify current access to gpt-example-account-only/);
+        assert.match(globalStatus.stdout, /To try Nexus Auto, run `nexus codex on --model auto` with the same `--home` values/);
+        const globalStatusJson = await runFireconnect(["status", "--json", "--home", codexHome], env);
+        assert.equal(globalStatusJson.code, 1, globalStatusJson.stderr);
+        const globalReport = JSON.parse(globalStatusJson.stdout).perHarness.find(({ id }) => id === "codex").modelAccess;
+        assert.deepEqual(globalReport, report);
+
+        const explicit = await runFireconnect(["codex", "on", "--model", slug, ...flags], {
+          ...env,
+          NEXUS_TEST_CODEX_PS: "  301 /usr/local/bin/codex",
+        });
+        assert.notEqual(explicit.code, 0);
+        assert.match(explicit.stderr, /Nexus couldn't verify current access to "gpt-example-account-only"/);
+        assert.ok(explicit.stderr.includes(command("auto")), explicit.stderr);
+
+        const on = await runFireconnect(["codex", "on", ...flags], env);
+        assert.equal(on.code, 0, on.stderr);
+        assert.ok(on.stderr.includes(command("example-replacement-1p2")), on.stderr);
+        assert.doesNotMatch(on.stderr, /--model minimax-latest/);
+        assert.doesNotMatch(on.stderr, /--model no-tools-latest/);
+        assert.ok(on.stdout.includes(command("auto")), on.stdout);
+        for (const output of [status.stdout, on.stdout, on.stderr]) {
+          assert.ok(!output.split("\n").filter((line) => line.includes("nexus codex on --model")).some((line) => line.includes(codexHome)));
+        }
+        assert.equal(parseToml(await readFile(configPath, "utf8")).root.model, slug);
+      } finally {
+        if (savedCacheDir === undefined) delete process.env.NEXUS_CACHE_DIR;
+        else process.env.NEXUS_CACHE_DIR = savedCacheDir;
+      }
+    });
+  });
+
+  it("gives the same switch advice for blocked models in Codex and global status", async () => {
+    await withTempHome("codex-blocked-status-", async (home) => {
+      const configPath = await writeCodexConfig(home);
+      const config = await readFile(configPath, "utf8");
+      await writeFile(configPath, config.replace(/^model = .*$/m, 'model = "accounts/fireworks/models/example-blocked"'));
+      seedServerlessCatalogCache(home, [mockServerlessModel({ name: "accounts/fireworks/models/example-allowed" })]);
+      const env = { HOME: home, FIREWORKS_API_KEY: FW_CODEX_KEY, NEXUS_CODEX_MODEL_PROBE: "0" };
+      const advice = "Run `nexus codex on` to switch to an allowed model.";
+
+      const codex = await runFireconnect(["codex", "status"], env);
+      assert.equal(codex.code, 0, codex.stderr);
+      assert.match(codex.stdout, /example-blocked isn't available to this account/);
+      assert.ok(codex.stdout.includes(advice), codex.stdout);
+      assert.doesNotMatch(codex.stdout, /To try Nexus Auto/);
+
+      const global = await runFireconnect(["status"], env);
+      assert.match(global.stdout, /codex:.*example-blocked isn't available to this account/);
+      assert.ok(global.stdout.includes(advice), global.stdout);
+    });
+  });
+
+  it("omits path values from model switch advice regardless of their spelling", () => {
+    const home = path.resolve("alternate home");
+    const dataDir = path.join(home, "“alternate data”");
+    const configPath = String.raw`\\example-host\example-share\config.toml`;
+    assert.equal(
+      codexModelSwitchTarget({ home, configPath, dataDir }, "auto"),
+      "`nexus codex on --model auto` with the same `--home`, `--config-path`, `--data-dir` values",
+    );
+  });
+
+  it("includes the home flag only when the recovery command needs it", () => {
+    const home = process.cwd();
+    const recoveryArgs = ["codex", "on", "--model", "auto"];
+    const target = "`nexus codex on --model auto`";
+    const explicitTarget = target + " with the same `--home` values";
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      delete process.env.HOME;
+      delete process.env.USERPROFILE;
+      assert.equal(codexModelSwitchTarget({ home }, "auto"), explicitTarget);
+      assert.equal(parseCli(recoveryArgs).ctx.home, "");
+      process.env.USERPROFILE = home;
+      assert.equal(codexModelSwitchTarget({ home }, "auto"), explicitTarget);
+      assert.equal(parseCli(recoveryArgs).ctx.home, "");
+      assert.equal(parseCli([...recoveryArgs, "--home", home]).ctx.home, home);
+      process.env.HOME = path.join(home, "different");
+      assert.equal(codexModelSwitchTarget({ home }, "auto"), explicitTarget);
+      process.env.HOME = home;
+      assert.equal(codexModelSwitchTarget({ home }, "auto"), target);
+      assert.equal(parseCli(recoveryArgs).ctx.home, home);
+      delete process.env.HOME;
+      Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+      assert.equal(codexModelSwitchTarget({ home }, "auto"), explicitTarget);
+      assert.equal(parseCli(recoveryArgs).ctx.home, "");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedProfile;
+    }
   });
 
   it("re-on preserves a cataloged Fireworks gpt-oss model", async () => {
@@ -101,11 +267,14 @@ describe("codex harness integration", () => {
     const original = '{"models":[{"slug":"user-model"}]}\n';
     await writeFile(codexCatalogPath(home), original);
 
+    if (process.platform !== "win32") await chmod(codexCatalogPath(home), 0o640);
     const on = await (await runFireconnect(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], { HOME: home, FIREWORKS_API_KEY: "" }), await runFireconnect(["codex", "on"], { HOME: home, FIREWORKS_API_KEY: "" }));
     assert.equal(on.code, 0, on.stderr);
+    await unlink(codexCatalogPath(home));
     const off = await runFireconnect(["codex", "off"], { HOME: home });
     assert.equal(off.code, 0, off.stderr);
     assert.equal(await readFile(codexCatalogPath(home), "utf8"), original);
+    if (process.platform !== "win32") assert.equal((await stat(codexCatalogPath(home))).mode & 0o777, 0o640);
   });
 
   it("adds an explicit model from a stale catalog cache", async () => {
@@ -418,7 +587,8 @@ describe("codex harness integration", () => {
 
     const unknown = await (await runFireconnect(["login", "--api-key", "fw_test_key_12345"], { HOME: home, FIREWORKS_API_KEY: "" }), await runFireconnect(["codex", "on", "--model", "gpt-example-model"], { HOME: home, FIREWORKS_API_KEY: "" }));
     assert.notEqual(unknown.code, 0);
-    assert.match(unknown.stderr, /isn't in this account's model list/);
+    assert.match(unknown.stderr, /Nexus couldn't verify current access to "gpt-example-model"/);
+    assert.match(unknown.stderr, /To switch, run `nexus codex on --model auto`/);
   });
 
   it("Codex forwards only the saved Anthropic key: never an OpenAI key, never an exported key", async () => {
@@ -460,26 +630,45 @@ describe("codex harness integration", () => {
     assert.match(off.stderr, /Codex's own sign-in covers GPT turns/);
   });
 
-  it("on --model with an older GPT picker id lists it after models.dev moves on", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "fc-codex-chatgpt-gpt-older-"));
-    const prevHome = process.env.HOME;
-    process.env.HOME = home;
-    try {
-      setListPriceCacheRates({
-        openai: { "gpt-99-astra": { family: "gpt-astra", label: "GPT-99 Astra", contextWindow: 1_000_000 } },
-      }, { persist: true });
-    } finally {
-      clearListPriceCache();
-      process.env.HOME = prevHome;
-    }
-    const on = await (await runFireconnect(["login", "--api-key", "fw_test_key_12345"], { HOME: home, FIREWORKS_API_KEY: "" }), await runFireconnect(["codex", "on", "--model", "gpt-6-astra"], { HOME: home, FIREWORKS_API_KEY: "" }));
-    assert.equal(on.code, 0, on.stderr);
-    const doc = parseToml(await readFile(codexConfigPath(home), "utf8"));
-    assert.equal(doc.root.model, "gpt-6-astra");
-    assert.ok(doc.root.model_catalog_json, "model_catalog_json is set");
-    const slugs = JSON.parse(await readFile(codexCatalogPath(home), "utf8")).models.map((row) => row.slug);
-    assert.ok(slugs.includes("gpt-99-astra"), slugs.join(", "));
-    assert.ok(slugs.includes("gpt-6-astra"), slugs.join(", "));
+  it("lists shipped GPT defaults without granting access to a pricing-only GPT model", async () => {
+    await withTempHome("codex-pricing-only", async (home) => {
+      const cacheDir = path.join(home, "cache");
+      const prevCacheDir = process.env.NEXUS_CACHE_DIR;
+      process.env.NEXUS_CACHE_DIR = cacheDir;
+      const pricingOnly = "gpt-99-astra";
+      try {
+        setListPriceCacheRates({
+          openai: { [pricingOnly]: { family: "gpt-astra", label: "GPT-99 Astra", contextWindow: 1_000_000 } },
+        }, { persist: true });
+      } finally {
+        clearListPriceCache();
+        if (prevCacheDir === undefined) delete process.env.NEXUS_CACHE_DIR;
+        else process.env.NEXUS_CACHE_DIR = prevCacheDir;
+      }
+      const env = { HOME: home, NEXUS_CACHE_DIR: cacheDir, FIREWORKS_API_KEY: "" };
+      const login = await runFireconnect(["login", "--api-key", "fw_cataloged_v1_example000000"], env);
+      assert.equal(login.code, 0, login.stderr);
+      const on = await runFireconnect(["codex", "on", "--model", "gpt-6-astra"], env);
+      assert.equal(on.code, 0, on.stderr);
+      const doc = parseToml(await readFile(codexConfigPath(home), "utf8"));
+      assert.equal(doc.root.model, "gpt-6-astra");
+      assert.ok(doc.root.model_catalog_json, "model_catalog_json is set");
+      const file = codexCatalogPath(home);
+      const catalog = JSON.parse(await readFile(file, "utf8"));
+      const shipped = catalog.models.find((row) => row.slug === "gpt-6-astra");
+      assert.ok(shipped);
+      assert.ok(!catalog.models.some((row) => row.slug === pricingOnly));
+
+      catalog.models.push({ ...shipped, slug: pricingOnly });
+      await writeFile(file, JSON.stringify(catalog));
+      const rejected = await runFireconnect(["codex", "on", "--model", pricingOnly], env);
+      assert.notEqual(rejected.code, 0);
+      assert.match(rejected.stderr, /couldn't verify current access/);
+      const reOn = await runFireconnect(["codex", "on"], env);
+      assert.equal(reOn.code, 0, reOn.stderr);
+      const updated = JSON.parse(await readFile(file, "utf8"));
+      assert.ok(!updated.models.some((row) => row.slug === pricingOnly));
+    });
   });
 
   it("a re-on removes the provider-key headers an earlier release wrote, and says so once", async () => {
@@ -876,6 +1065,7 @@ describe("codex harness integration", () => {
       "",
     ].join("\n");
     await writeFile(configPath, original);
+    if (process.platform !== "win32") await chmod(configPath, 0o640);
 
     const onResult = await (await runFireconnect(["login", "--api-key", "fw_test_key_12345"], { HOME: home, FIREWORKS_API_KEY: "" }), await runFireconnect(["codex", "on"], { HOME: home, FIREWORKS_API_KEY: "" }));
     assert.equal(onResult.code, 0);
@@ -894,12 +1084,14 @@ describe("codex harness integration", () => {
     assert.match(enabled, /wire_api = "responses"/);
     assert.match(enabled, /\[\[mcp_servers\]\]/);
 
+    if (process.platform !== "win32") await chmod(configPath, 0o600);
     const offResult = await runFireconnect(["codex", "off"], { HOME: home });
     assert.equal(offResult.code, 0);
     assert.match(offResult.stdout, /restored to your previous setup/);
 
     const restored = await readFile(configPath, "utf8");
     assert.equal(restored, original);
+    if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o640);
     assert.equal(existsSync(catalogPath), false);
   });
 
@@ -1207,6 +1399,7 @@ describe("codex harness integration", () => {
       "",
     ].join("\n");
     await writeFile(configPath, original);
+    if (process.platform !== "win32") await chmod(configPath, 0o640);
 
     const env = { HOME: home, FIREWORKS_API_KEY: "" };
     assert.equal((await (await runFireconnect(["login", "--api-key", "fw_test_key_12345"], env), await runFireconnect(["codex", "on"], env))).code, 0);
@@ -1216,11 +1409,13 @@ describe("codex harness integration", () => {
     assert.doesNotMatch(enabled, /profile = "fireconnect"/);
     assert.match(enabled, /base_url = "https:\/\/api\.fireworks\.ai\/inference\/v1"/);
 
+    await unlink(configPath);
     const offResult = await runFireconnect(["codex", "off"], { HOME: home });
     assert.equal(offResult.code, 0);
     assert.match(offResult.stdout, /restored to your previous setup/);
 
     const restored = await readFile(configPath, "utf8");
     assert.equal(restored, original);
+    if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o640);
   });
 });

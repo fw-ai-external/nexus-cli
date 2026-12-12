@@ -6,12 +6,24 @@ import { claudeSettingsUseNexusKeyHelper } from "../harnesses/claude/key-helper.
 import { codexConfigPath, codexConfigUsesKeyExport, codexDataDir, refreshCodexGatewayKey, removeCodexSavedProviderKeys } from "../harnesses/codex/core.mjs";
 import { refreshCodexUltrafastPet } from "../harnesses/codex/ultrafast.mjs";
 import {
-  deepseekEnvPath,
-  deepseekPatchPaths,
-  deepseekSettingsPath,
+  assertUnlinkedDeepseekWindowsDirectories,
+  deepseekNeedsKeySync,
+  deepseekNeedsRestore,
+  UnverifiedDeepseekProviderKeysError,
+  deepseekLegacyFiles,
+  deepseekNexusProfile,
+  deepseekPathIdentity,
+  isDeepseekProfileClaimedBy,
+  isDeepseekUncPath,
+  hasUnresolvedDeepseekLegacyKey,
+  hasInterruptedDeepseekCredentialWrite,
+  readClaimedDeepseekKey,
   refreshDeepseekGatewayKey,
   removeDeepseekSavedProviderKeys,
+  removeScopedDeepseekProviderKeys,
+  verifiedDeepseekDirectory,
 } from "../harnesses/deepseek/core.mjs";
+import { DEEPSEEK_HOME_RELATIVE_DIR } from "../harnesses/deepseek/constants.mjs";
 import {
   hermesBackupPath,
   hermesConfigPath,
@@ -20,6 +32,14 @@ import {
   refreshHermesGatewayKey,
   removeHermesSavedProviderKeys,
 } from "../harnesses/hermes/core.mjs";
+import {
+  droidBackupPath,
+  droidDataDir,
+  droidHoldsKey,
+  droidSettingsPath,
+  refreshDroidGatewayKey,
+  removeDroidSavedProviderKeys,
+} from "../harnesses/droid/core.mjs";
 import {
   opencodeConfigPath,
   opencodeDataDir,
@@ -31,7 +51,14 @@ import {
   refreshPiGatewayKey,
   removePiSavedProviderKeys,
 } from "../harnesses/pi/core.mjs";
-import { claudeDesktopProfileUsesToken, refreshClaudeDesktopGatewayKey } from "../harnesses/claude-desktop/profile-lane.mjs";
+import { backedUpPiSettingsPaths, managedAzurePiSettingsPaths } from "../harnesses/pi/upgrade-migrations.mjs";
+import {
+  claudeDesktopHasManagedRoute,
+  claudeDesktopProfileIsStale,
+  claudeDesktopProfileUsesToken,
+  readClaudeDesktopProfileLiteralKey,
+  refreshClaudeDesktopGatewayKey,
+} from "../harnesses/claude-desktop/profile-lane.mjs";
 import {
   chatLanguageModelsPath,
   isVscodeRunning,
@@ -61,6 +88,10 @@ import {
   copilotAppPathsFor,
   copilotCliPathsFor,
   deepseekPathsFor,
+  deepseekRecoveryInventory,
+  deepseekRecoveryTargets,
+  deepseekRestoreOverrides,
+  droidPathsFor,
   hermesPathsFor,
   opencodePathsFor,
   pathOverrideFlags,
@@ -78,6 +109,11 @@ import { isEnvConfigRef, migrateLegacyGlobalApiKey } from "./config-ref.mjs";
  */
 function shouldSyncFireworksHarness(harnesses, harnessId) {
   return isEnabledFireworksHarness(harnesses, harnessId);
+}
+
+async function verifiedDeepseekKeySyncIdentity(directory) {
+  if (process.platform === "win32") await assertUnlinkedDeepseekWindowsDirectories(directory);
+  return deepseekPathIdentity(directory);
 }
 
 /**
@@ -104,41 +140,113 @@ export async function syncBakedKeysAfterStore(home, fireworksKey) {
 /**
  * {@link syncBakedKeysAfterStore}, plus the enabled harnesses not confirmed
  * to use `fireworksKey` now: ones whose update threw, ones with nothing to
- * re-point at their default config (set up with a custom config path, or
- * routed elsewhere), and ones only `<harness> on` writes (Cursor). A
+ * re-point at an expected default config (for example, one routed elsewhere),
+ * and ones only `<harness> on` writes (Cursor). A
  * rotation keeps the previous key while any is left, since they may still
  * send it.
  * @param {string} home
  * @param {string} fireworksKey
  * @returns {Promise<{ notes: string[], unconfirmed: { label: string, hint: string }[] }>}
  */
-export async function syncBakedKeys(home, fireworksKey) {
+export async function syncBakedKeys(home, fireworksKey, { previousKey, readDesktopServiceKey } = {}) {
   if (!home || !fireworksKey?.trim()) {
     return { notes: [], unconfirmed: [] };
   }
   const { harnesses = {} } = await readGlobalConfig(home);
   const notes = [];
   const unconfirmed = [];
-  const targets = keySyncTargets(home, fireworksKey);
-  /** Files this run already re-pointed (or tried to), so a second record of one isn't counted twice. */
-  const handled = new Set();
-  for (const { id, label, hint, file, refresh, readsStoredKey } of targets) {
-    if (!shouldSyncFireworksHarness(harnesses, id)) {
-      continue;
-    }
-    if (file) handled.add(path.resolve(file));
+  const recordedDeepseekPaths = harnesses.deepseek?.customPaths ?? [];
+  const authorizedDeepseekHomes = new Set();
+  const linkedDeepseekHomes = new Set();
+  for (const { configPath } of recordedDeepseekPaths) {
+    if (!configPath || isDeepseekUncPath(configPath)) continue;
     try {
-      if (await refresh()) {
-        notes.push(`Updated ${label}'s Fireworks settings with this key — restart ${label} to pick it up.`);
-      } else if (!await readsStoredKey?.().catch(() => false)) {
-        unconfirmed.push({ label, hint });
-      }
+      const recorded = path.resolve(path.dirname(configPath));
+      const directory = verifiedDeepseekDirectory(recorded, { requireTrusted: true });
+      (directory === recorded ? authorizedDeepseekHomes : linkedDeepseekHomes).add(await verifiedDeepseekKeySyncIdentity(directory));
     } catch {
-      notes.push(`Couldn't update ${label}'s Fireworks settings — re-run ${hint} to use this key there.`);
-      unconfirmed.push({ label, hint });
+      // An unverified alias cannot authorize a credential write.
     }
   }
-  await syncCustomPathCopies(home, fireworksKey, harnesses, notes, unconfirmed, handled);
+  let defaultDeepseekHome;
+  if (!isDeepseekUncPath(home)) {
+    const canonicalHome = path.dirname(deepseekNexusProfile(path.join(home, "settings.yaml")).home);
+    defaultDeepseekHome = await verifiedDeepseekKeySyncIdentity(path.join(canonicalHome, DEEPSEEK_HOME_RELATIVE_DIR)).catch(() => undefined);
+  }
+  const preferredDeepseekBackups = new Map();
+  const deepseekInventory = await deepseekRecoveryInventory(home, recordedDeepseekPaths, { keyOnly: true }).catch(() => null);
+  let deepseekInventoryUnconfirmed = !deepseekInventory;
+  for (const { backups, backupFailures } of deepseekInventory ?? []) {
+    if (backupFailures.length || backups.length > 1) {
+      deepseekInventoryUnconfirmed = true;
+      continue;
+    }
+    if (backups.length === 0) continue;
+    const { settingsPath, dataDir } = backups[0].paths;
+    preferredDeepseekBackups.set(path.resolve(settingsPath), dataDir);
+  }
+  const deepseekSync = { authorizedDeepseekHomes, linkedDeepseekHomes, preferredDeepseekBackups, defaultDeepseekHome,
+    enabledDefaultDeepseek: recordedDeepseekPaths.length === 0 && shouldSyncFireworksHarness(harnesses, HARNESS.DEEPSEEK),
+    readExpectedCurrentKey: () => previousKey === undefined ? tryReadKeychainSecret(home) : previousKey };
+  const desktopSync = {
+    desktopFlagEnabled: shouldSyncFireworksHarness(harnesses, HARNESS.CLAUDE_DESKTOP),
+    readDesktopServiceKey,
+    retiringKey: previousKey !== fireworksKey.trim() ? previousKey : undefined,
+  };
+  const targets = await keySyncTargets(home, fireworksKey, {}, deepseekSync, true, desktopSync);
+  /** Files this run already re-pointed (or tried to), so a second record of one isn't counted twice. */
+  const handled = new Set();
+  const state = { piTrustRevoked: false, piTrustFailed: false };
+  for (const { id, label, hint, file, dedupKey, refresh, readsStoredKey, unresolvedLegacyKey, hasManagedRoute, unconfirmedNote } of targets) {
+    if (!(hasManagedRoute ? await hasManagedRoute().catch(() => true) : shouldSyncFireworksHarness(harnesses, id))) {
+      if (id === HARNESS.PI && harnesses[HARNESS.PI]?.enabled) {
+        try {
+          await refresh();
+        } catch (error) {
+          if (error?.code === "PI_PROJECT_TRUST_REVOKED") {
+            state.piTrustRevoked = true;
+            notes.push(`Pi routing removed: ${error.message}`);
+          } else if (error?.code === "PI_PROJECT_TRUST_FAILED") {
+            state.piTrustFailed = true;
+            notes.push(`Pi trust check failed: ${error.message}`);
+          }
+        }
+      }
+      continue;
+    }
+    if ((id === HARNESS.CODEX || id === HARNESS.OPENCODE) && harnesses[id]?.customPaths?.length && !await anyExists([file])) continue;
+    const handledKey = dedupKey ?? (file ? path.resolve(file) : "");
+    if (handledKey) handled.add(handledKey);
+    try {
+      const legacyUnconfirmed = await unresolvedLegacyKey?.().catch(() => true);
+      const refreshed = await refresh({ legacyUnconfirmed });
+      if (refreshed) {
+        notes.push(`Updated ${label}'s Fireworks settings with this key — restart ${label} to pick it up.`);
+      }
+      if (legacyUnconfirmed || (!refreshed && !await readsStoredKey?.().catch(() => false))) {
+        unconfirmed.push({ label, hint });
+        const note = await unconfirmedNote?.().catch(() => "");
+        if (note) notes.push(note);
+      }
+    } catch (error) {
+      if (error?.code === "PI_PROJECT_TRUST_REVOKED") {
+        if (id === HARNESS.PI) state.piTrustRevoked = true;
+        notes.push(`${label} routing removed: ${error.message}`);
+      } else {
+        if (id === HARNESS.PI && error?.code === "PI_PROJECT_TRUST_FAILED") {
+          state.piTrustFailed = true;
+        }
+        notes.push(`Couldn't update ${label}'s Fireworks settings — re-run ${hint} to use this key there.`);
+        unconfirmed.push({ label, hint });
+      }
+    }
+  }
+  await syncCustomPathCopies(home, fireworksKey, harnesses, notes, unconfirmed, handled, deepseekSync, state, desktopSync);
+  if (deepseekInventoryUnconfirmed) {
+    const { label, hint } = targets.find(({ id }) => id === HARNESS.DEEPSEEK);
+    notes.push("Couldn't verify DeepSeek recovery backups. Review the original DeepSeek home and backup paths before retiring the previous key.");
+    if (!unconfirmed.some((entry) => entry.label === label)) unconfirmed.push({ label, hint });
+  }
   const synced = new Set(targets.map(({ id }) => id));
   for (const id of Object.keys(harnesses)) {
     if (!synced.has(id) && shouldSyncFireworksHarness(harnesses, id)) {
@@ -159,9 +267,17 @@ export async function syncBakedKeys(home, fireworksKey) {
  * @param {string} home
  * @param {string} fireworksKey
  * @param {Record<string, string>} [overrides]
+ * @param {{ authorizedDeepseekHomes: Set<string>, linkedDeepseekHomes: Set<string>, preferredDeepseekBackups: Map<string,string>, defaultDeepseekHome: string, enabledDefaultDeepseek: boolean, readExpectedCurrentKey: () => Promise<string>|string }} deepseekSync
  */
-function keySyncTargets(home, fireworksKey, overrides = {}) {
+async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepseekHomes, linkedDeepseekHomes, preferredDeepseekBackups, defaultDeepseekHome, enabledDefaultDeepseek, readExpectedCurrentKey }, includeDeepseek, { desktopFlagEnabled, readDesktopServiceKey, retiringKey }) {
   const ctx = { home, ...overrides };
+  const deepseek = deepseekPathsFor(ctx);
+  deepseek.dataDir = preferredDeepseekBackups.get(path.resolve(deepseek.settingsPath)) ?? deepseek.dataDir;
+  const deepseekProfile = !includeDeepseek || isDeepseekUncPath(deepseek.settingsPath) ? null : deepseekNexusProfile(deepseek.settingsPath);
+  const deepseekHome = deepseekProfile && await verifiedDeepseekKeySyncIdentity(path.dirname(deepseekProfile.home)).catch(() => undefined);
+  const recordedDeepseek = deepseekHome && authorizedDeepseekHomes.has(deepseekHome);
+  const defaultDeepseek = deepseekHome && deepseekHome === defaultDeepseekHome;
+  const eligibleDeepseek = recordedDeepseek || defaultDeepseek || linkedDeepseekHomes.has(deepseekHome);
   return [
     {
       id: HARNESS.CLAUDE,
@@ -193,13 +309,38 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       readsStoredKey: () => codexConfigUsesKeyExport(codexPathsFor(ctx).configPath),
       readsStoredKeyAtPath: true,
     },
-    {
-      id: HARNESS.PI,
-      label: "Pi",
-      hint: "nexus pi on",
-      file: piPathsFor(ctx).authPath,
-      refresh: () => refreshPiGatewayKey({ authPath: piPathsFor(ctx).authPath, fireworksKey }),
-    },
+    (() => {
+      const basePiPaths = piPathsFor(ctx);
+      const piPaths = {
+        ...basePiPaths,
+        ...(typeof ctx.authPath === "string" && ctx.authPath ? { authPath: ctx.authPath } : {}),
+        ...(typeof ctx.modelsPath === "string" && ctx.modelsPath ? { modelsPath: ctx.modelsPath } : {}),
+      };
+      return {
+        id: HARNESS.PI,
+        label: "Pi",
+        hint: "nexus pi on",
+        file: piPaths.authPath,
+        dedupKey: `${path.resolve(piPaths.authPath)}\0${path.resolve(piPaths.settingsPath)}`,
+        also: [piPaths.modelsPath],
+        refresh: () => refreshPiGatewayKey({
+          authPath: piPaths.authPath,
+          settingsPath: piPaths.settingsPath,
+          modelsPath: piPaths.modelsPath,
+          dataDir: piPaths.dataDir,
+          home: ctx.home,
+          fireworksKey,
+        }),
+        // Same-directory alternate Pi settings share auth.json: when the canonical
+        // pass already rotated auth.json, a safe second settings check returns false
+        // because the key is already written and should be confirmed, not unconfirmed.
+        readsStoredKey: async () => {
+          const auth = await readJsonIfExists(piPaths.authPath).catch(() => ({}));
+          return auth?.fireworks?.managedBy === "fireconnect" && auth?.fireworks?.key === fireworksKey;
+        },
+        readsStoredKeyAtPath: true,
+      };
+    })(),
     {
       id: HARNESS.OPENCODE,
       label: "OpenCode",
@@ -211,16 +352,27 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       id: HARNESS.DEEPSEEK,
       label: "DeepSeek Harness",
       hint: "nexus deepseek on",
-      file: deepseekPathsFor(ctx).settingsPath,
-      also: async () => [
-        deepseekPathsFor(ctx).credentialsPath,
-        deepseekEnvPath(deepseekPathsFor(ctx).credentialsPath),
-        ...await deepseekPatchPaths(deepseekPathsFor(ctx).settingsPath),
-      ],
-      refresh: () => {
-        const { settingsPath, credentialsPath } = deepseekPathsFor(ctx);
-        return refreshDeepseekGatewayKey({ settingsPath, credentialsPath, fireworksKey });
-      },
+      file: deepseekProfile?.patchPath,
+      also: deepseekProfile ? [deepseekProfile.credentialsPath] : [],
+      assertProbePaths: process.platform === "win32" ? async () => {
+        await assertUnlinkedDeepseekWindowsDirectories(deepseekProfile?.dir ?? deepseek.settingsPath);
+        await assertUnlinkedDeepseekWindowsDirectories(deepseek.dataDir);
+      } : undefined,
+      legacyFiles: () => deepseekLegacyFiles(deepseek),
+      unresolvedLegacyKey: async () => await hasInterruptedDeepseekCredentialWrite(deepseek.settingsPath)
+        || await hasUnresolvedDeepseekLegacyKey(deepseek),
+      refresh: async ({ legacyUnconfirmed }) => eligibleDeepseek
+        ? refreshDeepseekGatewayKey({
+          settingsPath: deepseek.settingsPath, fireworksKey, profile: deepseekProfile, installationHome: home,
+          preserveSharedCurrentKey: legacyUnconfirmed,
+          ...(recordedDeepseek || (defaultDeepseek && (enabledDefaultDeepseek
+            || await isDeepseekProfileClaimedBy(deepseek.settingsPath, home)))
+            ? {} : { expectedCurrentKey: (await readExpectedCurrentKey())?.trim() ?? "" }),
+        }) : false,
+      hasManagedRoute: () => deepseekNeedsKeySync(deepseek),
+      readsStoredKey: async () => eligibleDeepseek
+        && await readClaimedDeepseekKey(deepseek.settingsPath, { profile: deepseekProfile, installationHome: home }) === fireworksKey.trim(),
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.HERMES,
@@ -237,6 +389,22 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
         dataDir: hermesPathsFor(ctx).dataDir,
         fireworksKey,
       }),
+    },
+    {
+      id: HARNESS.FACTORY,
+      label: "Factory Droid",
+      hint: "nexus factory on",
+      file: droidPathsFor(ctx).settingsPath,
+      also: [droidBackupPath(droidPathsFor(ctx).dataDir, droidPathsFor(ctx).settingsPath)],
+      // The backup there records a checksum the refresh keeps in step.
+      refresh: () => refreshDroidGatewayKey({
+        settingsPath: droidPathsFor(ctx).settingsPath,
+        dataDir: droidPathsFor(ctx).dataDir,
+        fireworksKey,
+      }),
+      // Rows already holding the new key are confirmed, not "couldn't update".
+      readsStoredKey: () => droidHoldsKey(droidPathsFor(ctx).settingsPath, fireworksKey, { home: ctx.home }),
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.COPILOT_APP,
@@ -264,9 +432,17 @@ function keySyncTargets(home, fireworksKey, overrides = {}) {
       id: HARNESS.CLAUDE_DESKTOP,
       label: "Claude Desktop",
       hint: "nexus claude-desktop on",
-      refresh: () => refreshClaudeDesktopGatewayKey({ home, fireworksKey }),
-      // A token profile holds no key: the local proxy reads the stored one.
-      readsStoredKey: () => claudeDesktopProfileUsesToken(home),
+      refresh: () => refreshClaudeDesktopGatewayKey({ home, fireworksKey, readServiceKey: readDesktopServiceKey, allowLiteral: desktopFlagEnabled }),
+      // A token profile holds no key: the local proxy reads the stored one,
+      // but only accepts a token bound to it. A legacy profile holds the key.
+      readsStoredKey: async () => await claudeDesktopProfileUsesToken(home, { key: fireworksKey })
+        || await readClaudeDesktopProfileLiteralKey(home) === fireworksKey.trim(),
+      hasManagedRoute: () => claudeDesktopHasManagedRoute(home, desktopFlagEnabled, retiringKey),
+      // A quit and reopen can't fix a token bound to the old key.
+      unconfirmedNote: async () => (await claudeDesktopProfileIsStale(home, fireworksKey)
+        ? "Couldn't update Claude Desktop for this key, so it will keep failing until you run "
+          + "`nexus claude-desktop on`, then quit and reopen Claude Desktop."
+        : ""),
     },
   ];
 }
@@ -280,6 +456,7 @@ const BACKED_UP_CONFIGS = {
   [HARNESS.CODEX]: { dataDir: codexDataDir, configPath: codexConfigPath },
   [HARNESS.OPENCODE]: { dataDir: (home) => opencodeDataDir(home, ""), configPath: opencodeConfigPath },
   [HARNESS.HERMES]: { dataDir: hermesDataDir, configPath: hermesConfigPath },
+  [HARNESS.FACTORY]: { dataDir: droidDataDir, configPath: droidSettingsPath },
 };
 
 async function isRegularFile(file) {
@@ -302,17 +479,17 @@ function sameOverrides(a, b) {
   return key(a) === key(b);
 }
 
-async function anyNonRegularFile(files) {
+async function anyNonRegularFile(files, inspect = stat) {
   for (const file of files) {
     if (!file) continue;
-    const info = await stat(file).catch(() => null);
+    const info = await inspect(file).catch(() => null);
     if (info && !info.isFile()) return true;
   }
   return false;
 }
 
 /** A path as printed in a note: control characters (terminal escapes) shown as "?". */
-function printable(text) {
+export function printable(text) {
   return String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 }
 
@@ -324,6 +501,27 @@ function printable(text) {
  * @returns {Promise<Record<string, string>[]>}
  */
 async function backedUpCustomConfigs(home, harnessId) {
+  if (harnessId === HARNESS.PI) {
+    const defaultPiPaths = piPathsFor({ home });
+    const defaultSettings = path.resolve(defaultPiPaths.settingsPath);
+    const defaultDataDir = path.resolve(defaultPiPaths.dataDir);
+    const backedUp = await backedUpPiSettingsPaths(home).catch(() => []);
+    const managedAzure = await managedAzurePiSettingsPaths(home).catch(() => []);
+    const merged = new Map();
+    for (const entry of [...managedAzure, ...backedUp]) {
+      const resolvedSettings = path.resolve(entry.settingsPath);
+      if (resolvedSettings === defaultSettings) continue;
+      if (!merged.has(resolvedSettings)) {
+        merged.set(resolvedSettings, {
+          settingsPath: resolvedSettings,
+          ...(entry.authPath ? { authPath: entry.authPath } : {}),
+          ...(entry.modelsPath ? { modelsPath: entry.modelsPath } : {}),
+          ...(entry.dataDir && path.resolve(entry.dataDir) !== defaultDataDir ? { dataDir: entry.dataDir } : {}),
+        });
+      }
+    }
+    return [...merged.values()];
+  }
   const layout = BACKED_UP_CONFIGS[harnessId];
   if (!layout) return [];
   const dir = layout.dataDir(home);
@@ -338,6 +536,31 @@ async function backedUpCustomConfigs(home, harnessId) {
     const configPath = backup?.configPath;
     if (typeof configPath === "string" && path.isAbsolute(configPath) && path.resolve(configPath) !== defaultConfig) {
       found.push({ configPath: path.resolve(configPath) });
+    }
+  }
+  return found;
+}
+
+/**
+ * The non-default configs each harness may be connected at, as path
+ * overrides: the ones `on` recorded (`customPaths`) and the ones its backups
+ * name. Uninstall restores each, as key sync re-points each. Never throws.
+ * @param {string} home
+ * @param {import("../config/global-config.mjs").HarnessConfigMap} harnesses
+ * @returns {Promise<{ harnessId: string, overrides: Record<string, string> }[]>}
+ */
+export async function harnessCustomConfigs(home, harnesses = {}) {
+  const found = [];
+  const ids = new Set([...Object.keys(harnesses ?? {}), ...Object.keys(BACKED_UP_CONFIGS), HARNESS.PI]);
+  for (const id of ids) {
+    const recorded = harnesses?.[id]?.customPaths;
+    const seen = new Set();
+    for (const overrides of [...(Array.isArray(recorded) ? recorded : []), ...await backedUpCustomConfigs(home, id)]) {
+      if (!overrides || typeof overrides !== "object" || Object.keys(overrides).length === 0) continue;
+      const key = JSON.stringify(Object.entries(overrides).sort());
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({ harnessId: id, overrides });
     }
   }
   return found;
@@ -374,40 +597,92 @@ export async function connectedConfigFiles(home, harnessId, customPaths = []) {
  * @param {string[]} notes
  * @param {{ label: string, hint: string }[]} unconfirmed
  * @param {Set<string>} handled files already re-pointed this run
+ * @param {{ authorizedDeepseekHomes: Set<string>, preferredDeepseekBackups: Map<string,string> }} deepseekSync
  */
-async function syncCustomPathCopies(home, fireworksKey, harnesses, notes, unconfirmed, handled) {
-  const ids = new Set([...Object.keys(harnesses), ...Object.keys(BACKED_UP_CONFIGS)]);
+async function syncCustomPathCopies(
+  home,
+  fireworksKey,
+  harnesses,
+  notes,
+  unconfirmed,
+  handled,
+  deepseekSync,
+  state,
+  desktopSync,
+) {
+  const ids = new Set([...Object.keys(harnesses), ...Object.keys(BACKED_UP_CONFIGS), HARNESS.PI, HARNESS.DEEPSEEK]);
   for (const id of ids) {
+    if (id === HARNESS.PI && state.piTrustRevoked) continue;
+    let recordedCustomPaths = harnesses[id]?.customPaths ?? [];
+    if (id === HARNESS.PI && state.piTrustFailed) {
+      const freshConfig = await readGlobalConfig(home).catch(() => null);
+      recordedCustomPaths = freshConfig?.harnesses?.[HARNESS.PI]?.customPaths ?? [];
+    }
+    const managedAzureSettings = id === HARNESS.PI
+      ? new Set(
+        (await managedAzurePiSettingsPaths(home).catch(() => []))
+          .map((entry) => (typeof entry?.settingsPath === "string" ? path.resolve(entry.settingsPath) : ""))
+          .filter(Boolean),
+      )
+      : new Set();
     // Not skipped when the harness's default config is on Azure: a recorded
     // copy elsewhere can still hold the Fireworks key.
     const seen = new Set();
-    const copies = [...(harnesses[id]?.customPaths ?? []), ...await backedUpCustomConfigs(home, id)]
+    const known = id === HARNESS.DEEPSEEK ? deepseekRestoreOverrides(home).slice(1) : [];
+    const copies = [...recordedCustomPaths, ...known, ...await backedUpCustomConfigs(home, id)]
       .filter((overrides) => {
         const key = JSON.stringify(Object.entries(overrides).sort());
         return !seen.has(key) && seen.add(key);
       });
     for (const overrides of copies) {
-      const target = keySyncTargets(home, fireworksKey, overrides).find((candidate) => candidate.id === id);
+      if (id === HARNESS.PI && state.piTrustRevoked) break;
+      const target = (await keySyncTargets(home, fireworksKey, overrides, deepseekSync, id === HARNESS.DEEPSEEK, desktopSync)).find((candidate) => candidate.id === id);
       const label = target?.label ?? HARNESS_COMMANDS.find((entry) => entry.command === id)?.name ?? id;
-      const hint = printable(`${target?.hint ?? `nexus ${id} on`} ${pathOverrideFlags(overrides)}`);
+      const hint = id === HARNESS.DEEPSEEK && process.platform === "win32"
+        ? "nexus deepseek on with the original --config-path and, if used, --data-dir"
+        : printable(`${target?.hint ?? `nexus ${id} on`} ${pathOverrideFlags(overrides)}`);
       const file = printable(Object.values(overrides)[0]);
       if (!target) {
         unconfirmed.push({ label, hint });
         continue;
       }
-      // This run already re-pointed that file: the default pass did (a
-      // `--config-path` can name the default file, and Pi shares one auth
-      // file per directory), or another record names it.
-      const key = target.file ? path.resolve(target.file) : "";
-      if (key && handled.has(key)) continue;
+      try {
+        await target.assertProbePaths?.();
+      } catch {
+        unconfirmed.push({ label, hint });
+        continue;
+      }
+      // Pi keys by (authPath, settingsPath) so alternate settings files sharing
+      // the same auth file still run their own trust checks.
+      const key = target.dedupKey ?? (target.file ? path.resolve(target.file) : "");
+      if (key && handled.has(key)) {
+        if (target.unresolvedLegacyKey && await target.unresolvedLegacyKey().catch(() => true)) {
+          unconfirmed.push({ label, hint });
+        }
+        continue;
+      }
       if (key) handled.add(key);
-      const also = typeof target.also === "function" ? await target.also() : target.also;
-      const files = [target.file, ...(also ?? [])].filter(Boolean);
+      let legacyFiles;
+      let legacyUnconfirmed = false;
+      try {
+        legacyFiles = await target.legacyFiles?.();
+        legacyUnconfirmed = Boolean(await target.unresolvedLegacyKey?.());
+      } catch {
+        legacyUnconfirmed = true;
+      }
+      const files = [target.file, ...(target.also ?? []), ...(legacyFiles ?? [])].filter(Boolean);
       // None of its files exist (the project was deleted, say): no copy of
       // the key is left there. Drop the record, rather than keep every
       // rotation's old key for it, and say so.
       if (files.length > 0 && !await anyExists(files)) {
-        const recorded = (harnesses[id]?.customPaths ?? []).some((item) => sameOverrides(item, overrides));
+        const recorded = recordedCustomPaths.some((item) => sameOverrides(item, overrides));
+        const deepseek = recorded && id === HARNESS.DEEPSEEK && deepseekPathsFor({ home, ...overrides });
+        if (legacyUnconfirmed || (deepseek
+          && await hasInterruptedDeepseekCredentialWrite(deepseek.settingsPath).catch(() => true))) {
+          unconfirmed.push({ label, hint });
+          continue;
+        }
+        if (deepseek && await deepseekNeedsRestore(deepseek).catch(() => true)) continue;
         if (recorded) {
           await recordHarnessCustomPath(home, id, overrides, false).catch(() => {});
           notes.push(`Forgot ${label}'s config at ${file}: the file is gone.`);
@@ -416,22 +691,84 @@ async function syncCustomPathCopies(home, fireworksKey, harnesses, notes, unconf
       }
       // Only regular files (or none, which the refresh reports): a named pipe
       // at a recorded path, or next to it, would block sign-in on its read.
-      if (await anyNonRegularFile(files)) {
+      if (await anyNonRegularFile(files, target.assertProbePaths ? lstat : stat)) {
         unconfirmed.push({ label, hint });
         continue;
       }
+      if (!legacyUnconfirmed && target.hasManagedRoute && !await target.hasManagedRoute().catch(() => true)) {
+        continue;
+      }
       try {
-        if (await target.refresh()) {
+        if (await target.refresh({ legacyUnconfirmed })) {
           notes.push(`Updated ${label}'s Fireworks settings in ${file} with this key — restart ${label} to pick it up.`);
-        } else if (!(target.readsStoredKeyAtPath && await target.readsStoredKey?.().catch(() => false))) {
+          if (legacyUnconfirmed) unconfirmed.push({ label, hint });
+        } else {
+          const recorded = recordedCustomPaths.some((item) => sameOverrides(item, overrides));
+          const authJson = id === HARNESS.PI ? await readJsonIfExists(target.file).catch(() => ({})) : null;
+          const settingsKey = typeof overrides.settingsPath === "string" && overrides.settingsPath
+            ? path.resolve(overrides.settingsPath)
+            : "";
+          const piAzureTrustOnly = id === HARNESS.PI
+            && !recorded
+            && Boolean(settingsKey && managedAzureSettings.has(settingsKey))
+            && authJson?.fireworks?.managedBy !== "fireconnect";
+          if (legacyUnconfirmed || (!piAzureTrustOnly && !(target.readsStoredKeyAtPath && await target.readsStoredKey?.().catch(() => false)))) {
+            unconfirmed.push({ label, hint });
+          }
+        }
+      } catch (error) {
+        if (error?.code === "PI_PROJECT_TRUST_REVOKED") {
+          if (id === HARNESS.PI) state.piTrustRevoked = true;
+          const supersededPrefix = `Updated ${label}'s Fireworks settings `;
+          for (let i = notes.length - 1; i >= 0; i -= 1) {
+            if (notes[i].startsWith(supersededPrefix)) {
+              notes.splice(i, 1);
+            }
+          }
+          notes.push(`${label} routing in ${file} removed: ${error.message}`);
+        } else {
+          if (id === HARNESS.PI && error?.code === "PI_PROJECT_TRUST_FAILED") {
+            state.piTrustFailed = true;
+            const freshConfig = await readGlobalConfig(home).catch(() => null);
+            recordedCustomPaths = freshConfig?.harnesses?.[HARNESS.PI]?.customPaths ?? [];
+          }
+          notes.push(`Couldn't update ${label}'s Fireworks settings in ${file} — re-run ${hint} to use this key there.`);
           unconfirmed.push({ label, hint });
         }
-      } catch {
-        notes.push(`Couldn't update ${label}'s Fireworks settings in ${file} — re-run ${hint} to use this key there.`);
-        unconfirmed.push({ label, hint });
       }
     }
   }
+}
+
+/**
+ * Run removeDroidSavedProviderKeys on the default Droid settings and every
+ * custom path `on` recorded or a backup names, each with the data dir that
+ * holds its backup so the backup's checksum stays in step. A file that isn't
+ * a regular file is skipped by the remover's own check (it throws), and one
+ * failure doesn't stop the rest; any failure is rethrown after the others ran.
+ */
+async function removeDroidProviderKeysEverywhere(home, harnesses, headerNames) {
+  const customPaths = harnesses?.[HARNESS.FACTORY]?.customPaths ?? [];
+  const dataDirFor = new Map(customPaths
+    .filter((entry) => typeof entry?.configPath === "string" && entry.configPath)
+    .map((entry) => [path.resolve(droidSettingsPath(home, entry.configPath)), droidDataDir(home, entry.dataDir || "")]));
+  let removed = false;
+  let failure = null;
+  for (const file of await connectedConfigFiles(home, HARNESS.FACTORY, customPaths)) {
+    try {
+      removed = await removeDroidSavedProviderKeys({
+        settingsPath: file,
+        dataDir: dataDirFor.get(file) ?? droidDataDir(home),
+        headerNames,
+      }) || removed;
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  if (failure) {
+    throw failure;
+  }
+  return removed;
 }
 
 /**
@@ -489,7 +826,34 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
     {
       id: HARNESS.DEEPSEEK,
       label: "DeepSeek Harness",
-      remove: () => removeDeepseekSavedProviderKeys({ settingsPath: deepseekSettingsPath(home), headerNames }),
+      remove: async () => {
+        let changed = false;
+        let failure;
+        for (const group of await deepseekRecoveryInventory(home, harnesses.deepseek?.customPaths)) {
+          const scopedTarget = group.backups[0] ?? group.fallbacks.values().next().value;
+          try {
+            if (scopedTarget) changed = await removeScopedDeepseekProviderKeys(scopedTarget.paths.settingsPath, headerNames, home) || changed;
+          } catch (error) {
+            failure ??= error;
+          }
+          let targets;
+          try {
+            targets = deepseekRecoveryTargets(group);
+          } catch (error) {
+            failure ??= error;
+            continue;
+          }
+          for (const { paths } of targets) {
+            try {
+              changed = await removeDeepseekSavedProviderKeys({ ...paths, headerNames, scoped: false }) || changed;
+            } catch (error) {
+              if (!failure || error instanceof UnverifiedDeepseekProviderKeysError) failure = error;
+            }
+          }
+        }
+        if (failure) throw failure;
+        return changed;
+      },
     },
     {
       id: HARNESS.HERMES,
@@ -500,6 +864,13 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
         headerNames,
       }),
     },
+    {
+      id: HARNESS.FACTORY,
+      label: "Factory Droid",
+      // Every settings file Droid is connected at, not only the default:
+      // a custom `--config-path` copy holds the same provider keys.
+      remove: () => removeDroidProviderKeysEverywhere(home, harnesses, headerNames),
+    },
   ];
   const updated = [];
   const failed = [];
@@ -507,9 +878,9 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
   for (const { id, label, remove, pending, running } of targets) {
     // Unset scrubs any harness Nexus knows about, enabled or not: a baked
     // key copy in a disabled harness's file is still a live credential on
-    // disk. Never-installed harnesses (no entry) stay untouched.
+    // disk. DeepSeek migration can establish ownership without a config entry.
     const known = includeDisabled && harnesses && Object.hasOwn(harnesses, id);
-    if (!shouldSyncFireworksHarness(harnesses, id) && !known) {
+    if (!shouldSyncFireworksHarness(harnesses, id) && !known && !(includeDisabled && id === HARNESS.DEEPSEEK)) {
       continue;
     }
     try {
@@ -522,8 +893,8 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
       if (await remove()) {
         updated.push(label);
       }
-    } catch {
-      failed.push({ id, label });
+    } catch (error) {
+      failed.push({ id, label, ...(error instanceof UnverifiedDeepseekProviderKeysError ? { recovery: error.message } : {}) });
     }
   }
   return { updated, failed, skipped };

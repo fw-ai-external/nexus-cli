@@ -191,14 +191,14 @@ export function codexKeyExportProblem(keyExport, {
  * ChatGPT app's bundled one, and any other desktop app) must be new enough: an older one would not send
  * the key at all. An unreadable version counts as too old, and with no Codex
  * found the key stays in the config, as before.
- * @param {{ cli?: string, cliInstalled?: boolean, app?: string, appInstalled?: boolean, otherApps?: string[], env?: NodeJS.ProcessEnv }} versions
+ * @param {{ cli?: string, cliInstalled?: boolean, cliVersions?: string[], app?: string, appInstalled?: boolean, otherApps?: string[], env?: NodeJS.ProcessEnv }} versions
  *   `cliInstalled` defaults to whether `cli` has a version; `otherApps` lists
  *   the other installed desktop apps' versions ("" when unreadable).
  * @returns {"" | "disabled" | "unknown" | "old"}
  */
-export function codexKeyExportBlocker({ cli = "", cliInstalled = Boolean(cli), app = "", appInstalled = false, otherApps = [], env = process.env } = {}) {
+export function codexKeyExportBlocker({ cli = "", cliInstalled = Boolean(cli), cliVersions = cliInstalled ? [cli] : [], app = "", appInstalled = false, otherApps = [], env = process.env } = {}) {
   if (env[CODEX_KEY_EXPORT_ENV] === "0") return "disabled";
-  const found = [...(cliInstalled ? [cli] : []), ...(appInstalled ? [app] : []), ...otherApps];
+  const found = [...cliVersions, ...(appInstalled ? [app] : []), ...otherApps];
   if (!found.length) return "unknown";
   // A known old one wins over an unreadable one, so a downgrade is never masked.
   if (found.some((version) => version && compareVersions(version, CODEX_KEY_EXPORT_MIN_VERSION) < 0)) return "old";

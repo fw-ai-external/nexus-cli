@@ -7,7 +7,7 @@
  * disagree.
  */
 
-import { providerListPricing } from "../../../demo/incumbent-detect.mjs";
+import { providerListPricing } from "../../../demo/list-pricing.mjs";
 import { fireworksModelSlug } from "../../../fireworks/model-id.mjs";
 import { sanitize } from "../../../ui/sanitize.mjs";
 import { computeClaudeUsageCost } from "./pricing.mjs";

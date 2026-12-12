@@ -154,10 +154,9 @@ async function fetchGatewayPage(path, apiKey, signal, gatewayUrl = "") {
   // an explicit `gatewayUrl` so untrusted env overrides are ignored.
   const resolvedGatewayUrl = resolveServerlessGatewayUrl(gatewayUrl);
   // The serverless listing is read-only and occasionally returns a transient
-  // 5xx ("Error listing serverless models" from the Fireworks API). Retry once
-  // so a single blip doesn't force every harness `on` into offline mode.
-  // Only HTTP 5xx responses are retried: client errors are final, and network
-  // errors propagate exactly as before this change — every caller degrades to
+  // 5xx. Retry once so a single blip doesn't force every harness `on` into
+  // offline mode. Only HTTP 5xx responses are retried: client errors are
+  // final, and network errors propagate, because every caller degrades to
   // cache (loadServerlessCatalog serves the stale snapshot; Codex warns and
   // continues without catalog metadata), so retrying a 30s timeout here would
   // only double the offline wait before those fallbacks run.
@@ -373,10 +372,10 @@ function normalizeRouterEntry({ usageId, baseModel }) {
   };
 }
 
-// Alias router rows now come straight from the API: each serverless entry may
-// carry `aliases` — full router resource names (`accounts/fireworks/routers/…`)
-// pointing at this entry as its target. No static mapping or fallback logic;
-// an alias the API doesn't report simply isn't offered. Runs once per model,
+// Alias router rows come from the API: each serverless entry may carry
+// `aliases`, full router resource names (`accounts/fireworks/routers/…`)
+// pointing at this entry as its target. There is no static mapping, so an
+// alias the API doesn't report isn't offered. Runs once per model,
 // after all mode rows are processed, so an alias can borrow the tier-appropriate
 // row's rates: a fast-latest alias takes the fast router's pricing, a plain
 // -latest alias takes the base model's standard rates.
@@ -844,9 +843,12 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     fetchServerlessCatalogRaw(apiKey, { signal, gatewayUrl }),
     planNeeded
       ? fetchNexusPlan(apiKey, { timeoutMs: bounded ? cachedCatalogFetchTimeoutMs() : 0, gatewayUrl })
-      : Promise.resolve({ catalogTier: "", tier: "", state: "" }),
+      : Promise.resolve({ catalogTier: "", tier: "", state: "", allowModelChoice: false }),
   ]);
-  const autoOnly = planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null);
+  const autoOnly = planTierLimitsCatalogToAuto(
+    plan ? plan.catalogTier : null,
+    { allowModelChoice: Boolean(plan?.allowModelChoice) },
+  );
   const hasUseCaseTags = models.some((model) => modelUseCases(model) !== null);
   const pickerModels = hasUseCaseTags
     ? models.filter((model) => hasCodingUseCase(model) || Boolean(autoIdOfRouterRow(model)))

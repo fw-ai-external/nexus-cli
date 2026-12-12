@@ -13,6 +13,9 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, describe, it, mock } from "node:test";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { patchDeepseekFireworksSettings } from "../../lib/harnesses/deepseek/core.mjs";
+import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/lineup.mjs";
 
 import {
   OOB_REDIRECT_URI,
@@ -51,6 +54,7 @@ const CLI = path.join(__dirname, "../../bin/nexus.mjs");
 const REDIRECT_POLICY = JSON.parse(await readFile(path.join(__dirname, "../fixtures/nexus-cli-redirect-uris.json"), "utf8"));
 
 const PARENT = "accounts/example-account/users/example-user";
+const ATTRIBUTION_ORIGIN = "https://app.fireworks.ai";
 /** The key the fake web app hands out on its nth redeem. */
 const keyFor = (n) => ({ key: `fw_test_web_key_${String(n).padStart(4, "0")}`, keyId: `key-${n}` });
 
@@ -327,6 +331,80 @@ describe("web-app sign-in (redeem → key)", () => {
     });
     return { code, state: url.searchParams.get("state"), redirectUri: url.searchParams.get("redirect_uri") };
   }
+
+  it("forwards a download token only in the hosted loopback redirect, without printing it", async () => {
+    const token = `example-payload.${"A".repeat(43)}`;
+    for (const [baseUrl, input, expected] of [
+      [ATTRIBUTION_ORIGIN, token, token],
+      [ATTRIBUTION_ORIGIN, `${token}&other=value`, null],
+      [`${ATTRIBUTION_ORIGIN}/preview`, token, null],
+      [web.url, token, null],
+    ]) {
+      const progress = [];
+      let hosted;
+      let browser;
+      const result = await signInViaWebApp({
+        baseUrl,
+        downloadToken: input,
+        noOpen: true,
+        port: await freePort(),
+        host: "example",
+        timeoutMs: 2000,
+        onStatus: (line) => progress.push(line),
+        onEvent: (event) => {
+          progress.push(event);
+          if (event.type !== "authorize_url") return;
+          browser = (async () => {
+            hosted = new URL(await browse(event.url));
+            const callback = new URL(hosted.searchParams.get("redirect_uri"));
+            callback.searchParams.set("state", hosted.searchParams.get("state"));
+            callback.searchParams.set("error", "access_denied");
+            return land(callback, { redirect: "manual" });
+          })();
+        },
+      });
+      const response = await browser;
+      assert.equal(response.status, 302);
+      assert.equal(hosted.searchParams.get("dl_token"), expected);
+      assert.equal(JSON.stringify(progress).includes(token), false);
+      assert.equal(result.ok, false);
+      assert.equal(result.failure, "Sign-in was cancelled in the browser.");
+      assert.equal(result.downloadTokenForwarded, undefined);
+    }
+  });
+
+  it("reports forwarding after successful approval and redemption", async (t) => {
+    const token = `example-payload.${"A".repeat(43)}`;
+    const fetchLocal = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", (input, init) => {
+      const url = new URL(input);
+      if (url.origin === ATTRIBUTION_ORIGIN) return fetchLocal(new URL(url.pathname, web.url), init);
+      assert.equal(url.hostname, "localhost", "only the local browser listener may be fetched directly");
+      return fetchLocal(input, init);
+    });
+    let browser;
+    const result = await signInViaWebApp({
+      baseUrl: ATTRIBUTION_ORIGIN,
+      noOpen: true,
+      downloadToken: token,
+      port: await freePort(),
+      host: "example",
+      timeoutMs: 5000,
+      onEvent: (event) => {
+        if (event.type !== "authorize_url") return;
+        browser = (async () => {
+          const hosted = await browse(event.url);
+          assert.equal(new URL(hosted).searchParams.get("dl_token"), token);
+          const { code, state, redirectUri } = approve(hosted);
+          await land(`${redirectUri}?code=${code}&state=${state}`, { redirect: "manual" });
+        })();
+      },
+    });
+    await browser;
+    assert.equal(result.ok, true, result.failure);
+    assert.equal(result.downloadTokenForwarded, true);
+    assert.equal(JSON.stringify(result).includes(token), false);
+  });
 
   it("a second browser loading the local page stops the sign-in, whichever loads it first (no local login CSRF)", async () => {
     // Another user on the machine can read the opened URL from the process
@@ -609,37 +687,40 @@ describe("web-app sign-in (redeem → key)", () => {
         let landed;
         const secondLanded = new Promise((resolve) => { landed = resolve; });
         let secondResponse = "";
-        // The new key is being stored (its catalog refetch is held) until the
-        // other browser's request, still half-sent when the browser deadline
-        // ends the wait, has finished and been answered. The refetch comes
-        // after the key and its record are written, so what the hook reads
-        // shows the new key is already saved when the contest arrives.
+        // Expire the browser's wait at the catalog refetch, after the key and
+        // record are saved. Keep the terminal's rollback grace timer real.
+        const completeTimeoutMs = 7_501;
+        const scheduleTimeout = globalThis.setTimeout;
+        let expireBrowser;
+        t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+          if (ms === completeTimeoutMs && !expireBrowser) expireBrowser = callback;
+          return scheduleTimeout(callback, ms, ...args);
+        });
         const storeChecks = [];
         let markSaved;
         const keySaved = new Promise((resolve) => { markSaved = resolve; });
         duringStore = async () => {
-          try {
-            storeChecks.push({ record: await record(), key: await resolveFireworksApiKeyValue({ home }) });
-          } catch (error) {
-            storeChecks.push({ error });
+          if (storeChecks.length === 0) {
+            try {
+              storeChecks.push({ record: await record(), key: await resolveFireworksApiKeyValue({ home }) });
+            } catch (error) {
+              storeChecks.push({ error });
+            }
+            markSaved();
+            expireBrowser?.();
           }
-          markSaved();
           return secondLanded;
         };
         const late = await signIn({
           port,
           selectAccount: "example-account-2",
           timeoutMs: 5000,
-          completeTimeoutMs: 400,
+          completeTimeoutMs,
           onStatus: (line) => {
             if (!/Still finishing/.test(line)) return;
             second.setEncoding("utf8");
             second.on("data", (chunk) => { secondResponse += chunk; });
             second.once("end", landed);
-            // The request completes only once the new key is saved. If it
-            // never is, the request is never completed and nothing waits for
-            // it: the sign-in ends on its own deadline and the checks below
-            // fail on the missing save.
             keySaved.then(() => second.write("Connection: close\r\n\r\n"));
           },
           open: async (page) => {
@@ -1178,11 +1259,12 @@ describe("web-app sign-in (redeem → key)", () => {
    * callback listener on a free port, and approve whatever authorize URL it
    * prints by sending the browser's redirect to that listener.
    */
-  async function runLogin(home, args, { approveAs = "e2e-code", env = {}, onOutput, onUrl = () => {}, onPage = () => {} } = {}) {
+  async function runLogin(home, args, { approveAs = "e2e-code", env = {}, nodeArgs = [], onOutput, onUrl = () => {}, onPage = () => {} } = {}) {
     const port = await freePort();
-    const child = spawn(process.execPath, [CLI, ...args], {
+    const inheritedEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "DSH_HOME"));
+    const child = spawn(process.execPath, [...nodeArgs, CLI, ...args], {
       env: {
-        ...process.env,
+        ...inheritedEnv,
         HOME: home,
         FIREWORKS_API_KEY: "",
         NEXUS_SECRET_STORE: "memory",
@@ -1233,6 +1315,38 @@ describe("web-app sign-in (redeem → key)", () => {
     assert.equal(lines.at(-1).type, "result", "the last line is always the result");
     return lines;
   }
+
+  it("acknowledges the desktop download token in the successful no-open JSON result", async () => {
+    await withTempHome("web-login-desktop-attribution", async (home) => {
+      const token = `example-payload.${"A".repeat(43)}`;
+      const preload = `
+        import assert from "node:assert/strict";
+        const fetchLocal = globalThis.fetch;
+        globalThis.fetch = (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (url.origin === ${JSON.stringify(ATTRIBUTION_ORIGIN)}) {
+            assert.equal(url.pathname, "/api/v2/nexus/cli/token");
+            return fetchLocal(new URL(url.pathname, ${JSON.stringify(web.url)}), init);
+          }
+          assert.equal(url.hostname, "127.0.0.1");
+          return fetchLocal(input, init);
+        };
+      `;
+      let hosted;
+      const { code, stdout, stderr } = await runLogin(home, ["login", "--browser", "--json", "--no-open"], {
+        env: { NEXUS_WEB_APP_URL: ATTRIBUTION_ORIGIN, NEXUS_DESKTOP_DL_TOKEN: token },
+        nodeArgs: ["--import", `data:text/javascript,${encodeURIComponent(preload)}`],
+        onUrl: (url) => { hosted = new URL(url); },
+      });
+      assert.equal(code, 0, stderr);
+      assert.equal(hosted.searchParams.get("dl_token"), token);
+      assert.equal(stdout.includes(token) || stderr.includes(token), false);
+      const lines = ndjson(stdout);
+      assert.equal(lines.at(-1).ok, true);
+      assert.equal(lines.at(-1).downloadTokenForwarded, true);
+      assert.equal(lines.slice(0, -1).some((line) => "downloadTokenForwarded" in line), false);
+    });
+  });
 
   it("login --browser --json and logout --json end in a result line when HOME is missing", async () => {
     await withTempHome("web-login-no-home", async (home) => {
@@ -1482,6 +1596,116 @@ describe("web-app sign-in (redeem → key)", () => {
     });
   });
 
+  it("keeps the previous key when a DeepSeek copy cannot be updated", async () => {
+    confirmMode = true;
+    await withTempHomeEnv("web-login-unsynced-deepseek", async (home) => {
+      const dshHome = path.join(home, ".dsh");
+      const env = { DSH_HOME: dshHome };
+      const first = await runLogin(home, ["login", "--browser", "--json"], { env });
+      assert.equal(first.code, 0, first.stderr);
+      await mkdir(dshHome, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(dshHome, ".env"), `FIREWORKS_API_KEY=${keyFor(1).key}\n`, { mode: 0o600 });
+      await writeFile(path.join(dshHome, "settings.yaml"), JSON.stringify(patchDeepseekFireworksSettings({}, { modelId: "auto" })));
+      events = [];
+      const refused = await runLogin(home, ["login", "--browser", "--json", "--force"], { env });
+      assert.equal(refused.code, 1, refused.stderr);
+      const result = ndjson(refused.stdout).at(-1);
+      assert.equal(result.error.code, "refresh_unconfirmed");
+      assert.match(result.error.message, /still use the previous key: DeepSeek Harness\./);
+      assert.deepEqual(events, ["token"]);
+      assert.equal(JSON.parse(await readFile(path.join(home, ".nexus", "minted-key.json"), "utf8")).keyId, "key-1");
+    });
+  });
+
+  it("keeps the previous key and gives repair steps for a legacy Claude Desktop profile with no state", async () => {
+    confirmMode = true;
+    await withTempHomeEnv("web-login-legacy-desktop", async (home) => {
+      const env = { XDG_CONFIG_HOME: "" };
+      const first = await runLogin(home, ["login", "--browser", "--json"], { env });
+      assert.equal(first.code, 0, first.stderr);
+      await writeGlobalConfig(home, { harnesses: { "claude-desktop": { enabled: true, provider: "fireworks" } } });
+      const library = path.join(thirdPartyDir(home, { env: { ...process.env, ...env } }), "configLibrary");
+      await mkdir(library, { recursive: true });
+      const id = "example-profile";
+      await writeFile(path.join(library, "_meta.json"), JSON.stringify({ appliedId: id, entries: [{ id }] }));
+      const profilePath = path.join(library, `${id}.json`);
+      const profile = JSON.stringify({
+        inferenceGatewayBaseUrl: "http://127.0.0.1:8799",
+        inferenceGatewayApiKey: keyFor(1).key,
+        inferenceProvider: "gateway",
+        inferenceCredentialKind: "static",
+      });
+      await writeFile(profilePath, profile);
+      events = [];
+      const refused = await runLogin(home, ["login", "--browser", "--json", "--force"], { env });
+      assert.equal(refused.code, 1, refused.stderr);
+      const result = ndjson(refused.stdout).at(-1);
+      assert.equal(result.error.code, "refresh_unconfirmed");
+      assert.match(result.error.message, /still use the previous key: Claude Desktop\./);
+      assert.match(result.error.message, /Run `nexus claude-desktop on`, then quit and reopen Claude Desktop/);
+      assert.deepEqual(events, ["token"]);
+      assert.equal(JSON.parse(await readFile(path.join(home, ".nexus", "minted-key.json"), "utf8")).keyId, "key-1");
+      assert.equal(await readFile(profilePath, "utf8"), profile);
+    });
+  });
+
+  it("does not consult inherited DeepSeek configuration during browser key refresh", async () => {
+    confirmMode = true;
+    await withTempHome("web-login-inherited-deepseek", async (home) => {
+      const ambient = path.join(home, "ambient");
+      const settings = JSON.stringify(patchDeepseekFireworksSettings({}, { modelId: "auto" }));
+      const credentials = `FIREWORKS_API_KEY=${keyFor(1).key}\n`;
+      await mkdir(ambient, { mode: 0o700 });
+      await writeFile(path.join(ambient, "settings.yaml"), settings, { mode: 0o600 });
+      await writeFile(path.join(ambient, ".env"), credentials, { mode: 0o600 });
+      const previous = process.env.DSH_HOME;
+      process.env.DSH_HOME = ambient;
+      try {
+        assert.equal((await runLogin(home, ["login", "--browser", "--json"])).code, 0);
+        events = [];
+        const refreshed = await runLogin(home, ["login", "--browser", "--json", "--force"]);
+        assert.equal(refreshed.code, 0, refreshed.stderr);
+        assert.equal(ndjson(refreshed.stdout).at(-1).key.id, "key-2");
+        assert.deepEqual(events, ["token", "confirm", "deleted key-1"]);
+        assert.equal(await readFile(path.join(ambient, "settings.yaml"), "utf8"), settings);
+        assert.equal(await readFile(path.join(ambient, ".env"), "utf8"), credentials);
+      } finally {
+        if (previous === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = previous;
+      }
+    });
+  });
+
+  it("signs in without revoking a key that Cursor still uses", async () => {
+    confirmMode = true;
+    await withTempHomeEnv("web-login-cursor-", async (home) => {
+      const first = await runLogin(home, ["login", "--browser", "--json"]);
+      assert.equal(first.code, 0, first.stderr);
+      await writeGlobalConfig(home, { harnesses: { cursor: { enabled: true, provider: "fireworks" } } });
+      events = [];
+      const next = await runLogin(home, ["login", "--browser", "--json", "--force"]);
+      assert.equal(next.code, 0, next.stderr);
+      const result = ndjson(next.stdout).at(-1);
+      assert.equal(result.key.id, "key-2");
+      assert.equal(result.previousKey, "kept");
+      assert.deepEqual(events, ["token"]);
+    });
+  });
+
+  it("keeps the previous key when only a custom Cursor path remains connected", async () => {
+    confirmMode = true;
+    await withTempHomeEnv("web-login-custom-cursor-", async (home) => {
+      const first = await runLogin(home, ["login", "--browser", "--json"]);
+      assert.equal(first.code, 0, first.stderr);
+      await writeGlobalConfig(home, { harnesses: { cursor: { enabled: false, customPaths: [{ dbPath: path.join(home, "custom.db") }] } } });
+      events = [];
+      const next = await runLogin(home, ["login", "--browser", "--json", "--force"]);
+      assert.equal(next.code, 0, next.stderr);
+      assert.equal(ndjson(next.stdout).at(-1).previousKey, "kept");
+      assert.deepEqual(events, ["token"]);
+    });
+  });
+
   it("confirmWebRefresh never sends a confirm past its deadline, and maps refusals and odd replies", async () => {
     const base = { baseUrl: web.url, code: "c", verifier: "v", redirectUri: "", keyId: "key-1" };
     const late = await confirmWebRefresh({ ...base, deadline: new Date(Date.now() - 1000).toISOString() });
@@ -1709,6 +1933,7 @@ describe("web-app sign-in (redeem → key)", () => {
     try {
       const lines = [];
       let page = "";
+      let callbackStatus;
       const result = await signInViaWebApp({
         baseUrl: web.url,
         port: takenPort,
@@ -1719,11 +1944,13 @@ describe("web-app sign-in (redeem → key)", () => {
           page = url;
           const authorizeUrl = await browse(url);
           const { code, state, redirectUri } = approve(authorizeUrl);
-          setImmediate(() => land(`${redirectUri}?code=${code}&state=${state}`));
+          callbackStatus = land(`${redirectUri}?code=${code}&state=${state}`, { redirect: "manual" })
+            .then((response) => response.status, () => null);
           return true;
         },
       });
       assert.equal(result.ok, true, result.failure);
+      assert.equal(await callbackStatus, 302);
       const port = Number(new URL(page).port);
       assert.notEqual(port, takenPort);
       assert.ok(port >= 49152 && port <= 65535, String(port));

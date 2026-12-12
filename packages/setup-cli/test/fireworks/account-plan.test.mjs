@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { fetchNexusPlan, planLimitsCatalogToAuto } from "../../lib/fireworks/account-plan.mjs";
+import { fetchNexusPlan, planTierLimitsCatalogToAuto } from "../../lib/fireworks/account-plan.mjs";
 
 /** Run `fn` with the real lookup (NEXUS_TEST off) against a stubbed gateway. */
 async function withGateway({ plans, plansStatus = 200, verifyStatus = 200, onRequest }, fn) {
@@ -28,9 +28,15 @@ async function withGateway({ plans, plansStatus = 200, verifyStatus = 200, onReq
   }
 }
 
-describe("planLimitsCatalogToAuto", () => {
+describe("fetchNexusPlan and planTierLimitsCatalogToAuto", () => {
   const cases = [
     ["an active Pro plan", [{ tier: "PRO", state: "ACTIVE" }], true],
+    ["an active Pro plan with model choice enabled", [{ tier: "PRO", state: "ACTIVE", allowModelChoice: true }], false],
+    ["a canceling Pro plan with model choice enabled", [{ tier: "PRO", state: "CANCELING", allowModelChoice: true }], false],
+    ["an active Pro plan with string false model choice", [{ tier: "PRO", state: "ACTIVE", allowModelChoice: "false" }], true],
+    ["a Teams plan with model choice enabled", [{ tier: "TEAMS", state: "ACTIVE", allowModelChoice: true }], false],
+    ["a Pro plan waiting for payment even with model choice set", [{ tier: "PRO", state: "PENDING_PAYMENT", allowModelChoice: true }], true],
+    ["an ended Pro plan even with model choice set", [{ tier: "PRO", state: "ENDED", allowModelChoice: true }], true],
     ["a Teams plan waiting for payment", [{ tier: "TEAMS", state: "PENDING_PAYMENT" }], true],
     ["an ended Pro plan with nothing newer", [{ tier: "PRO", state: "ENDED" }], true],
     ["an Enterprise plan", [{ tier: "ENTERPRISE", state: "ACTIVE" }], false],
@@ -41,7 +47,11 @@ describe("planLimitsCatalogToAuto", () => {
   for (const [name, plans, limited] of cases) {
     test(`${limited ? "limits" : "does not limit"} ${name}`, async () => {
       await withGateway({ plans }, async (requests) => {
-        assert.equal(await planLimitsCatalogToAuto("fw_test_key"), limited);
+        const plan = await fetchNexusPlan("fw_test_key");
+        assert.equal(
+          planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null, { allowModelChoice: Boolean(plan?.allowModelChoice) }),
+          limited,
+        );
         assert.equal(requests.at(-1).url, "https://gateway.example/v1/accounts/example-account/nexusPlans");
         assert.equal(requests.at(-1).authorization, "Bearer fw_test_key");
       });
@@ -50,10 +60,12 @@ describe("planLimitsCatalogToAuto", () => {
 
   test("does not limit when the gateway rejects the key or the plan request", async () => {
     await withGateway({ plans: [{ tier: "PRO", state: "ACTIVE" }], verifyStatus: 401 }, async () => {
-      assert.equal(await planLimitsCatalogToAuto("fw_test_key"), false);
+      const plan = await fetchNexusPlan("fw_test_key");
+      assert.equal(planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null), false);
     });
     await withGateway({ plans: [{ tier: "PRO", state: "ACTIVE" }], plansStatus: 403 }, async () => {
-      assert.equal(await planLimitsCatalogToAuto("fw_test_key"), false);
+      const plan = await fetchNexusPlan("fw_test_key");
+      assert.equal(planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null), false);
     });
   });
 
@@ -66,7 +78,8 @@ describe("planLimitsCatalogToAuto", () => {
       { plansStatus: 429 },
     ]) {
       await withGateway({ plans: [{ tier: "PRO", state: "ACTIVE" }], ...statuses }, async () => {
-        assert.equal(await planLimitsCatalogToAuto("fw_test_key"), null, JSON.stringify(statuses));
+        const plan = await fetchNexusPlan("fw_test_key");
+        assert.equal(planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null), null, JSON.stringify(statuses));
       });
     }
   });
@@ -90,7 +103,8 @@ describe("planLimitsCatalogToAuto", () => {
           }
         },
       }, async () => {
-        assert.equal(await planLimitsCatalogToAuto("fw_test_key", { timeoutMs: 100 }), true);
+        const plan = await fetchNexusPlan("fw_test_key", { timeoutMs: 100 });
+        assert.equal(planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null), true);
         assert.deepEqual(timeouts, [100, 60]);
       });
     } finally {
@@ -101,38 +115,39 @@ describe("planLimitsCatalogToAuto", () => {
 
   test("fetchNexusPlan answers the catalog's plan tier and the plan in force", async () => {
     for (const [plans, plan] of [
-      [[{ tier: "PRO", state: "ACTIVE" }], { catalogTier: "PRO", tier: "PRO", state: "ACTIVE" }],
-      [[{ tier: "TEAMS", state: "PENDING_PAYMENT" }], { catalogTier: "TEAMS", tier: "TEAMS", state: "PENDING_PAYMENT" }],
-      [[{ tier: "PRO", state: "ENDED" }], { catalogTier: "PRO", tier: "PRO", state: "ENDED" }],
-      [[{ tier: "PRO", state: "ENDED" }, { tier: "ENTERPRISE", state: "ACTIVE" }], { catalogTier: "ENTERPRISE", tier: "ENTERPRISE", state: "ACTIVE" }],
+      [[{ tier: "PRO", state: "ACTIVE" }], { catalogTier: "PRO", tier: "PRO", state: "ACTIVE", allowModelChoice: false }],
+      [[{ tier: "PRO", state: "ACTIVE", allowModelChoice: true }], { catalogTier: "PRO", tier: "PRO", state: "ACTIVE", allowModelChoice: true }],
+      [[{ tier: "TEAMS", state: "PENDING_PAYMENT" }], { catalogTier: "TEAMS", tier: "TEAMS", state: "PENDING_PAYMENT", allowModelChoice: false }],
+      [[{ tier: "PRO", state: "ENDED" }], { catalogTier: "PRO", tier: "PRO", state: "ENDED", allowModelChoice: false }],
+      [[{ tier: "PRO", state: "ENDED" }, { tier: "ENTERPRISE", state: "ACTIVE" }], { catalogTier: "ENTERPRISE", tier: "ENTERPRISE", state: "ACTIVE", allowModelChoice: false }],
       // A newer replacement waiting for payment: the catalog follows it, as
       // the gateway does; billing follows the active plan.
-      [[{ tier: "TEAMS", state: "PENDING_PAYMENT" }, { tier: "PRO", state: "ACTIVE" }], { catalogTier: "TEAMS", tier: "PRO", state: "ACTIVE" }],
-      [[{ tier: "PRO", state: "PENDING_PAYMENT" }, { tier: "ENTERPRISE", state: "ACTIVE" }], { catalogTier: "PRO", tier: "ENTERPRISE", state: "ACTIVE" }],
-      [[], { catalogTier: "", tier: "", state: "" }],
+      [[{ tier: "TEAMS", state: "PENDING_PAYMENT" }, { tier: "PRO", state: "ACTIVE" }], { catalogTier: "TEAMS", tier: "PRO", state: "ACTIVE", allowModelChoice: false }],
+      [[{ tier: "TEAMS", state: "PENDING_PAYMENT" }, { tier: "PRO", state: "ACTIVE", allowModelChoice: true }], { catalogTier: "TEAMS", tier: "PRO", state: "ACTIVE", allowModelChoice: false }],
+      [[{ tier: "PRO", state: "PENDING_PAYMENT" }, { tier: "ENTERPRISE", state: "ACTIVE" }], { catalogTier: "PRO", tier: "ENTERPRISE", state: "ACTIVE", allowModelChoice: false }],
+      [[], { catalogTier: "", tier: "", state: "", allowModelChoice: false }],
     ]) {
       await withGateway({ plans }, async () => {
         assert.deepEqual(await fetchNexusPlan("fw_test_key"), plan, JSON.stringify(plans));
       });
     }
     await withGateway({ plans: [{ tier: "PRO", state: "PENDING_PAYMENT" }, { tier: "ENTERPRISE", state: "ACTIVE" }] }, async () => {
-      assert.equal(await planLimitsCatalogToAuto("fw_test_key"), true, "the catalog still follows the newest plan");
+      const plan = await fetchNexusPlan("fw_test_key");
+      assert.equal(planTierLimitsCatalogToAuto(plan ? plan.catalogTier : null), true, "the catalog still follows the newest plan");
     });
     await withGateway({ plans: [{ tier: "PRO", state: "ACTIVE" }], plansStatus: 403 }, async () => {
-      assert.deepEqual(await fetchNexusPlan("fw_test_key"), { catalogTier: "", tier: "", state: "" });
+      assert.deepEqual(await fetchNexusPlan("fw_test_key"), { catalogTier: "", tier: "", state: "", allowModelChoice: false });
     });
     await withGateway({ plans: [{ tier: "PRO", state: "ACTIVE" }], plansStatus: 503 }, async () => {
       assert.equal(await fetchNexusPlan("fw_test_key"), null);
     });
   });
 
-  test("NEXUS_PLAN_CATALOG_FILTER=0 turns the check off", async () => {
+  test("NEXUS_PLAN_CATALOG_FILTER=0 turns the check off", () => {
     process.env.NEXUS_PLAN_CATALOG_FILTER = "0";
     try {
-      await withGateway({ plans: [{ tier: "PRO", state: "ACTIVE" }] }, async (requests) => {
-        assert.equal(await planLimitsCatalogToAuto("fw_test_key"), false);
-        assert.equal(requests.length, 0);
-      });
+      assert.equal(planTierLimitsCatalogToAuto("PRO"), false);
+      assert.equal(planTierLimitsCatalogToAuto(null), false);
     } finally {
       delete process.env.NEXUS_PLAN_CATALOG_FILTER;
     }

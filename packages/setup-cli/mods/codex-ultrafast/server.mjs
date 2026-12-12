@@ -28,11 +28,11 @@ import { codexNexusKeyExport } from "../../lib/harnesses/codex/key-export.mjs";
 export const URI = "ui://fireworks-nexus/ultrafast";
 export const TOOL = "ultrafast_status";
 /** How often the boost is checked; against the loopback mock, much more often. */
-export const CHECK_MS = 2 * 60_000;
+const CHECK_MS = 2 * 60_000;
 export const MOCK_CHECK_MS = 5_000;
 /** How often the pet manifest is reconsidered (the fill level moves with time). */
-export const PET_MS = 30_000;
-export const WIDTH_MS = 2_000;
+const PET_MS = 30_000;
+const WIDTH_MS = 2_000;
 /** How often the config file's modification time is checked for a new key (a login). */
 export const KEY_WATCH_MS = 3_000;
 /** A cached boost older than this is ignored at startup. */
@@ -89,7 +89,7 @@ export function fireworksKeyFromCodexConfig(raw, parseToml) {
  * @param {(raw: string) => { tables: Record<string, any> }} parseToml
  * @returns {{ command: string, args: string[] } | null}
  */
-export function keyExportFromCodexConfig(raw, parseToml) {
+function keyExportFromCodexConfig(raw, parseToml) {
   try {
     return codexNexusKeyExport(parseToml(raw).tables[CODEX_PROVIDER_TABLE]);
   } catch {
@@ -100,7 +100,7 @@ export function keyExportFromCodexConfig(raw, parseToml) {
 // How long an exported key is reused before it is read again. Shorter than the
 // two-minute check, so each check reads the stored key: a re-login replaces it
 // without touching the config, and the footer must not check the old account.
-export const KEY_EXPORT_REUSE_MS = 60_000;
+const KEY_EXPORT_REUSE_MS = 60_000;
 
 /**
  * @typedef {{

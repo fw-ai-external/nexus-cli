@@ -33,8 +33,14 @@ describe("Nexus never writes a harness's install signals", () => {
           XDG_CONFIG_HOME: path.join(home, ".config"),
           XDG_DATA_HOME: path.join(home, ".local", "share"),
         };
+        // Pi's project-trust gate requires a verified Pi >= 0.79.0 on PATH to
+        // reach its config-write path; pass the test-suite Pi fixture to `on`
+        // while keeping `env.PATH` empty for the install-signal check.
+        const runEnv = harness === "pi" && process.env.PATH
+          ? { ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` }
+          : env;
         await seedKeychainConfig(home, "fw_test_key_12345");
-        const result = await runCli([harness, "on", "--skip-install-check"], { home, env, installGate: true });
+        const result = await runCli([harness, "on", "--skip-install-check"], { home, env: runEnv, installGate: true });
         if (MUST_SUCCEED.has(harness)) {
           assert.equal(result.code, 0, result.stderr);
         }

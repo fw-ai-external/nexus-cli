@@ -1,7 +1,7 @@
 import { ensurePrivateParent } from "../../io/private-files.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
+import { readRawSnapshotIfExists, writeRawSnapshot } from "../../io/raw-snapshot.mjs";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
 import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -13,6 +13,7 @@ import {
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
 import { isFirerouterModelPattern } from "../../fireworks/model-specs.mjs";
+import { isModelInCatalog } from "../../fireworks/model-access.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
 import {
   isFireworksShapedKey,
@@ -33,7 +34,11 @@ import {
   codexModelExclusionReason,
   codexModelRef,
   codexModelSlug,
+  isCodexFireworksPickerRow,
+  isCodexOpenaiModelSlug,
+  isCodexSignInGptCandidate,
   isCodexStaleFirerouterRow,
+  isUnverifiedCodexSignInRow,
   refreshCodexCatalogRows,
   withCodexAutoRows,
   withCodexConstantFields,
@@ -486,14 +491,13 @@ async function unlinkCatalogIfExists(catalogPath, configPath = "") {
 }
 
 /**
- * @param {{ snapshot: { existed: boolean, raw: string } }} backup
+ * @param {{ snapshot: import("../../io/raw-snapshot.mjs").RawSnapshot, catalogSnapshot?: import("../../io/raw-snapshot.mjs").RawSnapshot, catalogPath?: string }} backup
  * @param {string} configPath
  * @param {string} backupPath
  */
 async function restoreConfigFromBackup(backup, configPath, backupPath, catalogPath = "") {
   if (backup.snapshot.existed) {
-    await mkdir(path.dirname(configPath), { recursive: true });
-    await writeFileAtomic(configPath, backup.snapshot.raw);
+    await writeRawSnapshot(configPath, backup.snapshot);
   } else {
     try {
       await unlink(configPath);
@@ -510,7 +514,7 @@ async function restoreConfigFromBackup(backup, configPath, backupPath, catalogPa
       );
     }
     if (backup.catalogSnapshot.existed) {
-      await writeFileAtomic(catalogPath, backup.catalogSnapshot.raw);
+      await writeRawSnapshot(catalogPath, backup.catalogSnapshot);
     } else {
       await unlink(catalogPath).catch((error) => {
         if (error.code !== "ENOENT") throw error;
@@ -539,18 +543,18 @@ async function writeCodexCatalogFile(catalogPath, catalog) {
 
 /**
  * @param {string} catalogPath
- * @returns {Promise<{ models: unknown[] } | null>}
+ * @returns {Promise<{ exists: boolean, catalog: { models: unknown[] } | null }>}
  */
-async function readCodexCatalogIfValid(catalogPath) {
+async function readManagedCodexCatalog(catalogPath) {
+  const { existed, raw } = await readRawIfExists(catalogPath);
+  let catalog = null;
   try {
-    const catalog = await readJsonIfExists(catalogPath);
-    return catalog?.models ? catalog : null;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.models)) catalog = parsed;
   } catch (error) {
-    if (error instanceof Error && error.message.endsWith(" is not valid JSON")) {
-      return null;
-    }
-    throw error;
+    if (!(error instanceof SyntaxError)) throw error;
   }
+  return { exists: existed, catalog, unreadable: false };
 }
 
 function codexCatalogFetchWarning(error) {
@@ -598,6 +602,56 @@ export function codexGatewayBaseUrl() {
   return fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, activeAccountResidency("codex"));
 }
 
+async function readCodexSelection({ configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget }) {
+  const original = await readRawSnapshotIfExists(configPath);
+  const { raw: currentRaw, doc } = readCodexConfigDoc(configPath, original.raw);
+  const snapshot = { ...original, raw: currentRaw };
+  const referencesManagedCatalog = catalogPath && snapshotReferencesFireworksCatalog(snapshot.raw);
+  const { exists: hasManagedCatalogFile, catalog: managedCatalog, unreadable: managedCatalogUnreadable } = referencesManagedCatalog
+    ? await readManagedCodexCatalog(catalogPath).catch((error) => {
+      if (fireconnectManaged(doc) && ["EACCES", "EPERM", "EISDIR", "ENOTDIR"].includes(error.code)) {
+        if (modelId && codexModelRef(modelId) === CODEX_DEFAULT_MODEL) {
+          return { exists: false, catalog: null, unreadable: true };
+        }
+        throw new Error("Nexus couldn't read the managed Codex picker. Restore access to the picker, or to switch to Auto, run "
+          + recoveryTarget + ".", { cause: error });
+      }
+      throw error;
+    })
+    : { exists: false, catalog: null, unreadable: false };
+  const managedModels = managedCatalog?.models ?? [];
+
+  // Only reuse the current model when the gateway provider is already active —
+  // switching from Foundry must not carry over a Foundry deployment name and
+  // mangle it into accounts/fireworks/models/<deployment>.
+  const currentGatewayModel = fireconnectManagedVariant(doc) === "fireworks"
+    ? codexCurrentModelId(doc)
+    : "";
+  // A plain re-`on` (no explicit model) drops a carried-over FireRouter
+  // selection to `auto`. A FireRouter `--model` is rejected at admission, so
+  // `modelId` is never a FireRouter route from the CLI.
+  const storedModel = shortFireworksModelRef(
+    modelId || dropRetiredModelId(currentGatewayModel || "") || defaultMainModel(),
+  );
+  const savedFireworksModel = !catalogAvailable && (!modelId || !catalogSnapshot) && managedModels.some((row) =>
+    codexModelRef(row?.slug) === storedModel && isCodexFireworksPickerRow(row));
+  const unverifiedSelection = Boolean(modelId || currentGatewayModel)
+    && isCodexSignInGptCandidate(storedModel)
+    && !isCodexOpenaiModelSlug(storedModel)
+    && !isModelInCatalog(storedModel, catalogSnapshot?.entries)
+    && !savedFireworksModel;
+  if (modelId && unverifiedSelection) {
+    throw new Error(`Nexus couldn't verify current access to "${storedModel}". A saved Codex picker entry doesn't establish access. `
+      + "To switch, run " + recoveryTarget + ".");
+  }
+  const exclusionReason = codexModelExclusionReason(storedModel);
+  if (exclusionReason) {
+    throw new Error(exclusionReason);
+  }
+  return { doc, snapshot, originalRaw: original.raw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels,
+    managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection };
+}
+
 function isPathWithin(base, target) {
   if (!base || !target) return false;
   const resolvedBase = path.resolve(base);
@@ -622,6 +676,9 @@ export async function enableCodexFireworks({
   anthropicKey = "",
   ultrafast = null,
   keyExport = null,
+  recoveryTarget = "`nexus codex on --model auto`",
+  beforeWrite,
+  resolveConfigOptions,
   rateHook = false,
 }) {
   const resolvedEffective = effectiveApiKey
@@ -630,25 +687,15 @@ export async function enableCodexFireworks({
     throw new Error(MISSING_FIREWORKS_API_KEY_MESSAGE);
   }
 
-  const original = await readRawIfExists(configPath);
-  const { raw: currentRaw, doc } = readCodexConfigDoc(configPath, original.raw);
-  const snapshot = { existed: original.existed, raw: currentRaw };
-
-  // Only reuse the current model when the gateway provider is already active —
-  // switching from Foundry must not carry over a Foundry deployment name and
-  // mangle it into accounts/fireworks/models/<deployment>.
-  const currentGatewayModel = fireconnectManagedVariant(doc) === "fireworks"
-    ? codexCurrentModelId(doc)
-    : "";
-  // A plain re-`on` (no explicit model) drops a carried-over FireRouter
-  // selection to `auto`. A FireRouter `--model` is rejected at admission, so
-  // `modelId` is never a FireRouter route from the CLI.
-  const storedModel = shortFireworksModelRef(
-    modelId || dropRetiredModelId(currentGatewayModel || "") || defaultMainModel(),
-  );
-  const exclusionReason = codexModelExclusionReason(storedModel);
-  if (exclusionReason) {
-    throw new Error(exclusionReason);
+  // Explicit selections can be rejected before waiting for Codex to quit.
+  // Do not reuse that preflight state: Codex can save settings as it exits.
+  const selectionOptions = { configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget };
+  if (beforeWrite && modelId) await readCodexSelection(selectionOptions);
+  await beforeWrite?.();
+  const { doc, snapshot, originalRaw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels,
+    managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection } = await readCodexSelection(selectionOptions);
+  if (resolveConfigOptions) {
+    ({ anthropicKey, ultrafast, keyExport } = await resolveConfigOptions(doc, snapshot.raw));
   }
 
   const providerTable = doc.tables[CODEX_PROVIDER_TABLE] ?? {};
@@ -697,7 +744,6 @@ export async function enableCodexFireworks({
     configPath,
     patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: CODEX_CATALOG_TOML_REF }),
   );
-
   const backupPath = codexBackupPath(dataDir, configPath);
   const hasBackup = (await readJsonIfExists(backupPath)).snapshot !== undefined;
   // Only snapshot pre-Fireconnect config. If routing is already active but the
@@ -707,7 +753,7 @@ export async function enableCodexFireworks({
 
   if (shouldSnapshot) {
     const catalogSnapshot = catalogPath
-      ? await readRawIfExists(catalogPath)
+      ? await readRawSnapshotIfExists(catalogPath)
       : { existed: false, raw: "" };
     ensurePrivateParent(backupPath);
     await writeJson(backupPath, {
@@ -721,8 +767,9 @@ export async function enableCodexFireworks({
   // FireRouter rows only survive when the selection itself is a FireRouter
   // route (an explicit `--model firerouter...`); every other `on` drops them,
   // stale labelled rows included.
-  const withoutStaleFirerouterRows = (rows = []) => rows.filter(
+  const keptManagedModels = managedModels.filter(
     (row) => !isCodexStaleFirerouterRow(row)
+      && !isUnverifiedCodexSignInRow(row)
       && !isAutoInstantModelId(row?.slug ?? "")
       && (isFirerouterModelPattern(storedModel) || !isFirerouterModelPattern(row?.slug ?? "")),
   );
@@ -730,68 +777,78 @@ export async function enableCodexFireworks({
   let effectiveCatalogPath = "";
   let catalogWritten = false;
   let catalogModelsWritten = [];
-  if (catalog && catalogPath) {
-    const existingCatalog = await readCodexCatalogIfValid(catalogPath);
-    const managedCatalog = snapshotReferencesFireworksCatalog(snapshot.raw)
-      ? existingCatalog
-      : null;
+  let catalogToWrite = null;
+  if (catalog && catalogPath && !managedCatalogUnreadable) {
     // Earlier releases' bare `auto` row becomes `nexus/auto` before the
     // refresh, so it isn't kept beside the fresh `nexus/auto` row.
-    const managedModels = withCodexAutoRows(withoutStaleFirerouterRows(managedCatalog?.models));
     // Shared list policy: a managed catalog tracks the account's catalog on
     // every `on`, `--model` or not; a fresh install seeds the whole fetched
     // catalog (the file drives the ChatGPT app model dropdown, so a
     // single-row file leaves no menu to pick from). The selected model is
     // appended when the fetched set doesn't have it.
     const models = managedCatalog
-      ? refreshCodexCatalogRows(managedModels, catalogSnapshot, catalog.models ?? [], {
+      ? refreshCodexCatalogRows(withCodexAutoRows(keptManagedModels), catalogSnapshot, catalog.models ?? [], {
         catalogAvailable,
         selected: storedModel,
       })
       : (catalog.models ?? []);
-    const catalogToWrite = {
+    const nextCatalog = {
       ...(managedCatalog ?? catalog),
       models: withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(
         addCodexSelectedModel(models, catalog, storedModel),
+        keptManagedModels,
       ))),
     };
-    if ((managedCatalog || catalogToWrite.models.length > 0)
+    if ((managedCatalog || nextCatalog.models.length > 0)
       && (!managedCatalog
-        || JSON.stringify(catalogToWrite.models) !== JSON.stringify(managedCatalog.models))) {
-      await writeCodexCatalogFile(catalogPath, catalogToWrite);
+        || JSON.stringify(nextCatalog.models) !== JSON.stringify(managedModels))) {
+      catalogToWrite = nextCatalog;
     }
-    if (codexCatalogContainsModel(catalogToWrite, storedModel)) {
+    if (codexCatalogContainsModel(nextCatalog, storedModel)) {
       effectiveCatalogPath = CODEX_CATALOG_TOML_REF;
       catalogWritten = true;
     }
-    catalogModelsWritten = (catalogToWrite.models ?? []).map((entry) => entry.slug).filter(Boolean).map(codexModelRef);
-  } else if (
-    catalogPath
-    && existsSync(catalogPath)
-    && snapshotReferencesFireworksCatalog(snapshot.raw)
-  ) {
-    const existingCatalog = await readCodexCatalogIfValid(catalogPath);
-    const models = existingCatalog?.models ?? [];
-    const keptModels = withoutStaleFirerouterRows(models);
+    catalogModelsWritten = nextCatalog.models.map((entry) => entry.slug).filter(Boolean).map(codexModelRef);
+  } else if (hasManagedCatalogFile || (unverifiedSelection && referencesManagedCatalog)) {
     const nextModels = withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(modelId
-      ? addCodexSelectedModel(keptModels, null, storedModel)
-      : keptModels)));
-    const catalogToWrite = {
-      ...(existingCatalog ?? {}),
+      ? addCodexSelectedModel(keptManagedModels, null, storedModel)
+      : keptManagedModels)));
+    const nextCatalog = {
+      ...managedCatalog,
       models: nextModels,
     };
-    if (JSON.stringify(nextModels) !== JSON.stringify(models)) {
-      await writeCodexCatalogFile(catalogPath, catalogToWrite);
+    if (!managedCatalog || JSON.stringify(nextModels) !== JSON.stringify(managedModels)) {
+      catalogToWrite = nextCatalog;
     }
-    if (catalogToWrite && codexCatalogContainsModel(catalogToWrite, storedModel)) {
+    if (codexCatalogContainsModel(nextCatalog, storedModel)) {
       effectiveCatalogPath = CODEX_CATALOG_TOML_REF;
     }
   }
 
-  const nextRaw = patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: effectiveCatalogPath });
+  const nextCatalogPath = unverifiedSelection && referencesManagedCatalog ? CODEX_CATALOG_TOML_REF : effectiveCatalogPath;
+  const nextRaw = patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: nextCatalogPath });
+  const switchingFromPrunedRow = catalogToWrite && currentGatewayModel && currentGatewayModel !== storedModel
+    && managedModels.some((row) => codexModelRef(row?.slug) === currentGatewayModel && isUnverifiedCodexSignInRow(row))
+    && !codexCatalogContainsModel(catalogToWrite, currentGatewayModel);
+  if (switchingFromPrunedRow) {
+    // Keep the old pick until its replacement is pinned, and make the new pick
+    // available before changing the pin.
+    if (effectiveCatalogPath && !codexCatalogContainsModel(managedCatalog, storedModel)) {
+      const replacement = catalogToWrite.models.find((row) => codexModelRef(row?.slug) === storedModel);
+      await writeCodexCatalogFile(catalogPath, { ...managedCatalog, models: [...managedModels, replacement] });
+    }
+  } else if (catalogToWrite) {
+    await writeCodexCatalogFile(catalogPath, catalogToWrite);
+  }
   await mkdir(path.dirname(configPath), { recursive: true });
-  if (nextRaw !== original.raw) {
+  if (nextRaw !== originalRaw) {
     await writeCodexConfig(configPath, nextRaw, { mode: 0o600 });
+  }
+  if (switchingFromPrunedRow) {
+    await writeCodexCatalogFile(catalogPath, catalogToWrite);
+  }
+  if (!modelId && fireconnectManaged(doc) && doc.root.model_catalog_json && !nextCatalogPath) {
+    console.log("Warning: Nexus removed model_catalog_json because it could not use that picker for the current Codex model.");
   }
   const ultrafastWritten = Boolean(routing.ultrafast) && hasCodexUltrafast(nextRaw);
   // The Fireworks terminal pet, after the config write so its folder only
@@ -899,6 +956,7 @@ export async function enableCodexFireworks({
     apiKeyMode: keyExport ? "keychain" : "literal",
     catalogWritten,
     removedProviderKeys,
+    unverifiedSelection,
     rateHook: Boolean(rateHook),
     rateHookStatus,
     rateHookInstalled,

@@ -388,6 +388,9 @@ function parseFlagsAndPositionals(argv) {
     // Fireworks credentials enter via `nexus login`; the Foundry endpoint key
     // enters via `nexus configure --provider azure`.
     const harnessId = resolveHarnessAlias(positional[0]);
+    if (harnessId === "deepseek" && positional[1] === "launch") {
+      throw new Error("--api-key isn't a deepseek launch option. Run `nexus login` and `nexus deepseek on` to configure the Nexus profile before launching.");
+    }
     const impliedOn = positional.length === 1 || positional[1] === "on";
     // Effective provider decides which entry point the error names: flags
     // first, then the configured provider — `on` consults both (a plain `on`
@@ -418,6 +421,9 @@ function parseFlagsAndPositionals(argv) {
  * @param {string[]} tokens
  */
 function parseHarnessRoute(harnessId, tokens) {
+  if (harnessId === "deepseek" && tokens.length === 1 && tokens[0] === "launch") {
+    return { harnessId, verb: "launch", noun: "" };
+  }
   if (tokens.length === 0) {
     return { harnessId, verb: "on", noun: "" };
   }

@@ -1724,9 +1724,10 @@ const ROTATION_OLD_RECORD = { keyId: "old-key-id", userName: "accounts/test/user
  */
 async function rotateMachineKey(t, { rotate: rotating = true, before = "minted", verifyNew = 200, deleteStatus = 0, seed = async () => {}, sso = "", remembered = "" } = {}) {
   return withTempHome("login-rotation-", async (home) => {
-    const envKeys = ["HOME", "FIREWORKS_API_KEY", "SSH_CONNECTION", "NEXUS_SECRET_STORE", "NEXUS_TEST"];
+    const envKeys = ["HOME", "DSH_HOME", "FIREWORKS_API_KEY", "SSH_CONNECTION", "NEXUS_SECRET_STORE", "NEXUS_TEST"];
     const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
     Object.assign(process.env, { HOME: home, FIREWORKS_API_KEY: "", SSH_CONNECTION: "test", NEXUS_SECRET_STORE: "memory", NEXUS_TEST: "1" });
+    delete process.env.DSH_HOME;
     resetSecretStoreForTests();
     const realFetch = globalThis.fetch;
     const deletes = [];
@@ -1818,6 +1819,27 @@ async function rotateMachineKey(t, { rotate: rotating = true, before = "minted",
 }
 
 describe("login --force on a Platform or SSO sign-in", () => {
+  it("isolates browser rotation fixtures from an inherited DeepSeek home", async (t) => {
+    await withTempHome("login-ambient-deepseek-", async (home) => {
+      const credentials = path.join(home, ".credentials.yaml");
+      const raw = `FIREWORKS_API_KEY: ${ROTATION_OLD_KEY}\n`;
+      await writeFile(credentials, raw);
+      await writeFile(path.join(home, "settings.yaml"), "llm-pi-ai:\n  providers:\n    fireworks:\n      apiKeyEnv: FIREWORKS_API_KEY\n");
+      const original = process.env.DSH_HOME;
+      process.env.DSH_HOME = home;
+      try {
+        const result = await rotateMachineKey(t);
+        assert.equal(result.signedIn, true);
+        assert.equal(result.deletes.length, 1);
+        assert.equal(process.env.DSH_HOME, home);
+        assert.equal(await readFile(credentials, "utf8"), raw);
+      } finally {
+        if (original === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = original;
+      }
+    });
+  });
+
   it("deletes this machine's previous key with the sign-in token once the new key works", async (t) => {
     const result = await rotateMachineKey(t);
     assert.equal(result.signedIn, true);

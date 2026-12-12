@@ -45,7 +45,6 @@ export function curatedDemoModels() {
  */
 export function createFormState({ defaults }) {
   const matchupIndex = Math.max(0, MATCHUP_OPTION_IDS.indexOf(defaults.matchupPresetId ?? "subscription-vs-fireworks"));
-  const preset = demoMatchupPreset(MATCHUP_OPTION_IDS[matchupIndex]);
   return {
     step: "matchup",
     defaults,
@@ -59,15 +58,14 @@ export function createFormState({ defaults }) {
     error: "",
     done: false,
     quit: false,
-    presetApplied: Boolean(preset && MATCHUP_OPTION_IDS[matchupIndex] !== CUSTOM_MATCHUP_ID),
   };
 }
 
-function modelField(key, label, current) {
+function modelField(key, current) {
   const ids = curatedDemoModels().map((m) => m.id);
   return ids.includes(current)
-    ? { type: "choice", key, label, options: ids, index: Math.max(0, ids.indexOf(current)), compact: true }
-    : { type: "readonly", key, label, display: current };
+    ? { type: "choice", key, options: ids, index: Math.max(0, ids.indexOf(current)) }
+    : { type: "readonly", display: current };
 }
 
 function customMatchupIndex() {
@@ -77,7 +75,7 @@ function customMatchupIndex() {
 function markCustomIfModelsDrift(state, leftModel, rightModel) {
   const preset = demoMatchupPreset(MATCHUP_OPTION_IDS[state.matchupIndex]);
   if (!preset || preset.leftModel !== leftModel || preset.rightModel !== rightModel) {
-    return { ...state, leftModel, rightModel, matchupIndex: customMatchupIndex(), presetApplied: false, error: "" };
+    return { ...state, leftModel, rightModel, matchupIndex: customMatchupIndex(), error: "" };
   }
   return { ...state, leftModel, rightModel, error: "" };
 }
@@ -98,7 +96,7 @@ function sameModelError(state) {
 function applyMatchupPreset(state, index) {
   const id = MATCHUP_OPTION_IDS[index];
   if (id === CUSTOM_MATCHUP_ID) {
-    return { ...state, matchupIndex: index, presetApplied: false, error: "" };
+    return { ...state, matchupIndex: index, error: "" };
   }
   const preset = demoMatchupPreset(id);
   if (!preset) {
@@ -109,7 +107,6 @@ function applyMatchupPreset(state, index) {
     matchupIndex: index,
     leftModel: preset.leftModel,
     rightModel: preset.rightModel,
-    presetApplied: true,
     error: "",
   };
 }
@@ -141,8 +138,8 @@ function tryFinish(state) {
 
 function focusedModelField(state) {
   return state.modelFocus === 0
-    ? modelField("leftModel", "Model A", state.leftModel)
-    : modelField("rightModel", "Model B", state.rightModel);
+    ? modelField("leftModel", state.leftModel)
+    : modelField("rightModel", state.rightModel);
 }
 
 export function applyKey(state, key) {
@@ -278,7 +275,7 @@ export function estimateRaceCost(leftModel, rightModel, slotMapping = null) {
   return { low, high, total };
 }
 
-export function formResult(state, ref) {
+export function formResult(state) {
   const promptId = PROMPT_OPTION_IDS[state.promptIndex];
   let prompt;
   let promptSource;
@@ -291,17 +288,13 @@ export function formResult(state, ref) {
     promptSource = "preset";
   }
   const matchupId = MATCHUP_OPTION_IDS[state.matchupIndex];
-  const out = ref.defaults.out?.trim() || "./nexus-demo";
   return {
     prompt,
     promptSource,
     leftModel: state.leftModel,
     rightModel: state.rightModel,
-    challenger: state.rightModel,
-    incumbentModel: state.leftModel,
     matchupPresetId: matchupId,
     promptPresetId: promptId === CUSTOM_DEMO_PROMPT_ID ? "" : promptId,
-    out,
   };
 }
 
@@ -359,7 +352,7 @@ function renderMatchupStep(state, labelWidth) {
     const key = i === 0 ? "leftModel" : "rightModel";
     const label = i === 0 ? "Model A" : "Model B";
     const active = state.focus === "models" && state.modelFocus === i;
-    const field = modelField(key, label, i === 0 ? state.leftModel : state.rightModel);
+    const field = modelField(key, state[key]);
     const marker = active ? `${ACCENT}❯${RESET} ` : "  ";
     lines.push(`  ${marker}${DIM}${padRight(`${label}:`, labelWidth)}${RESET}${renderModelValue(field, state.defaults?.slotMapping)}`);
   }
@@ -420,7 +413,7 @@ function renderConfirmStep(state, labelWidth) {
   return lines;
 }
 
-export function renderFormLines(state, meta) {
+export function renderFormLines(state) {
   const labelWidth = 18;
   const lines = [
     "",
@@ -453,7 +446,7 @@ export async function runSetupForm({ defaults, stdin = process.stdin, stdout = p
   let firstDraw = true;
 
   const redraw = () => {
-    const lines = renderFormLines(state, { cols: stdout.columns || 80 });
+    const lines = renderFormLines(state);
     const n = Math.max(prevLineCount, lines.length);
     let out = firstDraw ? `${CLEAR_SCREEN}${HOME_CURSOR}` : HOME_CURSOR;
     firstDraw = false;
@@ -497,7 +490,7 @@ export async function runSetupForm({ defaults, stdin = process.stdin, stdout = p
       }
       if (state.done) {
         cleanup();
-        resolve(formResult(state, { defaults }));
+        resolve(formResult(state));
         return;
       }
       redraw();

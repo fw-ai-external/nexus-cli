@@ -13,7 +13,9 @@
  * Claude Code's apiKeyHelper runs in any project folder, whose settings can
  * set session variables, so it uses NODE_FINDER_STRICT_SCRIPT instead: it
  * clears NODE_CODE_LOADING_ENV and falls back only to Nodes under the
- * export's own `--home` and the fixed system places.
+ * export's own `--home` and the fixed system places. Factory Droid refuses
+ * an apiKeyHelper with a line break, so it gets the same script on one line
+ * (NODE_FINDER_STRICT_ONE_LINE_SCRIPT).
  *
  * Pure leaf: Node built-ins only.
  */
@@ -26,6 +28,12 @@ export const NODE_FINDER_MIN_MAJOR = 22;
 
 /** First line of the script; what marks a `sh -c` command as Nexus's. */
 export const NODE_FINDER_MARKER = "# nexus: run with this Node";
+
+/**
+ * The marker of the one-line script: a `:` no-op instead of a comment, which
+ * would swallow the rest of the line.
+ */
+export const NODE_FINDER_ONE_LINE_MARKER = ": nexus: run with this Node";
 
 export const NODE_FINDER_SHELL = "/bin/sh";
 
@@ -77,6 +85,12 @@ export const NODE_CODE_LOADING_ENV = Object.freeze([
   "DYLD_FRAMEWORK_PATH",
   "BASH_ENV",
   "ENV",
+  // OpenSSL reads these before Node's own code runs: a config can load a
+  // provider or engine library into it (bin/nexus-key-export.mjs loads
+  // node:crypto through the file store).
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
+  "OPENSSL_ENGINES",
 ]);
 
 /**
@@ -96,8 +110,7 @@ const HOME_FALLBACKS = [
 ];
 const SYSTEM_FALLBACKS = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
 
-export const NODE_FINDER_STRICT_SCRIPT = [
-  `${NODE_FINDER_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone.`,
+const STRICT_SCRIPT_LINES = [
   // A project's settings can set these for the session; either would load
   // code into the Node that reads the key store.
   `unset ${NODE_CODE_LOADING_ENV.join(" ")}`,
@@ -109,19 +122,51 @@ export const NODE_FINDER_STRICT_SCRIPT = [
   `for n in ${SYSTEM_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
   `echo "nexus: no Node.js ${NODE_FINDER_MIN_MAJOR}+ found; install Node, then rerun the nexus on command" >&2`,
   "exit 127",
+];
+
+export const NODE_FINDER_STRICT_SCRIPT = [
+  `${NODE_FINDER_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone.`,
+  ...STRICT_SCRIPT_LINES,
 ].join("\n");
+
+/** NODE_FINDER_STRICT_SCRIPT with no line break, for Factory Droid's apiKeyHelper. */
+export const NODE_FINDER_STRICT_ONE_LINE_SCRIPT = [
+  `${NODE_FINDER_ONE_LINE_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone`,
+  ...STRICT_SCRIPT_LINES,
+].join("; ");
+
+/**
+ * On Windows, where Claude Code runs an apiKeyHelper through cmd.exe and
+ * there is no /bin/sh: the start of the command, which clears Node's
+ * code-loading variables before the Node that follows starts (cmd.exe's
+ * `set "NAME="` removes NAME). Verified with Claude Code 2.1.337 on Windows:
+ * without it, NODE_OPTIONS from settings reaches that Node.
+ */
+export const WINDOWS_NODE_ENV_CLEAR = 'set "NODE_OPTIONS=" & set "NODE_PATH=" & set "OPENSSL_CONF=" & set "OPENSSL_MODULES=" & set "OPENSSL_ENGINES=" & ';
+
+/**
+ * The rest of `text` after WINDOWS_NODE_ENV_CLEAR, or null when it doesn't
+ * start with it or the rest holds `%` or `!`: cmd.exe expands those even
+ * inside double quotes (`%USERNAME%`), and Nexus never writes them there.
+ * @param {string} text
+ */
+export function withoutWindowsNodeEnvClear(text) {
+  if (!text.startsWith(WINDOWS_NODE_ENV_CLEAR)) return null;
+  const rest = text.slice(WINDOWS_NODE_ENV_CLEAR.length);
+  return /[%!]/u.test(rest) ? null : rest;
+}
 
 /**
  * `{ command, args }` that runs `node args…` through the finder (the strict
- * one with `strict`); on Windows, where there is no `/bin/sh` and Node
- * installs keep a fixed path, `node` itself.
+ * one with `strict`, on one line with `oneLine` as well); on Windows, where
+ * there is no `/bin/sh` and Node installs keep a fixed path, `node` itself.
  * @param {string} node absolute Node binary
  * @param {string[]} args
- * @param {{ platform?: NodeJS.Platform, strict?: boolean }} [options]
+ * @param {{ platform?: NodeJS.Platform, strict?: boolean, oneLine?: boolean }} [options]
  */
-export function nodeFinderArgv(node, args, { platform = process.platform, strict = false } = {}) {
+export function nodeFinderArgv(node, args, { platform = process.platform, strict = false, oneLine = false } = {}) {
   if (platform === "win32") return { command: node, args: [...args] };
-  const script = strict ? NODE_FINDER_STRICT_SCRIPT : NODE_FINDER_SCRIPT;
+  const script = !strict ? NODE_FINDER_SCRIPT : oneLine ? NODE_FINDER_STRICT_ONE_LINE_SCRIPT : NODE_FINDER_STRICT_SCRIPT;
   return { command: NODE_FINDER_SHELL, args: ["-c", script, node, ...args] };
 }
 
@@ -137,7 +182,8 @@ const baseName = (file) => String(file).split(/[\\/]/).pop() ?? "";
  */
 export function parseNodeFinderArgv(command, args) {
   if (baseName(command) !== "sh" || !Array.isArray(args) || args.length < 3) return null;
-  if (args[0] !== "-c" || typeof args[1] !== "string" || !args[1].startsWith(NODE_FINDER_MARKER)) return null;
+  if (args[0] !== "-c" || typeof args[1] !== "string") return null;
+  if (!args[1].startsWith(NODE_FINDER_MARKER) && !args[1].startsWith(NODE_FINDER_ONE_LINE_MARKER)) return null;
   if (typeof args[2] !== "string" || !args[2]) return null;
   return { node: args[2], args: args.slice(3) };
 }

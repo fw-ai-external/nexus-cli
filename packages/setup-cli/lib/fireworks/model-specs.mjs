@@ -307,7 +307,7 @@ export function specShortIdFromModelRef(modelRef) {
 }
 
 /** @param {string} modelRef */
-export function routerCatalogIdCandidates(modelRef) {
+function routerCatalogIdCandidates(modelRef) {
   const stripped = String(modelRef ?? "").replace(/\[1m\]$/i, "");
   const shortId = specShortIdFromModelRef(modelRef);
   /** @type {string[]} */
@@ -342,7 +342,7 @@ function appendTierLabel(label, tier) {
 export const SERVING_TIER_LABELS = Object.freeze({ fast: "Fast", ultrafast: "Ultra-fast" });
 
 /** True for Ultra-fast mode router slugs (`*-ultrafast`). */
-export function isUltrafastShortId(shortId) {
+function isUltrafastShortId(shortId) {
   return Boolean(shortId?.endsWith?.("-ultrafast"));
 }
 
@@ -382,7 +382,7 @@ export function isModeRouterOf(routerRef, servedRef) {
 }
 
 /** True when the ref is a stable `-latest` router alias (incl. `-fast-latest`). */
-export function isLatestRouterAlias(modelRef) {
+function isLatestRouterAlias(modelRef) {
   return specShortIdFromModelRef(modelRef).endsWith("-latest");
 }
 
@@ -591,7 +591,7 @@ export function requiresFastTierPricing(modelRef) {
 }
 
 /** True for Spot routers (`*-spot`), which bill their own discounted rates. */
-export function requiresSpotTierPricing(modelRef) {
+function requiresSpotTierPricing(modelRef) {
   return specShortIdFromModelRef(modelRef).endsWith("-spot");
 }
 
@@ -693,7 +693,7 @@ export function fireworksInputModalities(limits) {
 }
 
 /** Harness-neutral context and modality limits for a Fireworks model or router. */
-function resolveFireworksCatalogLimits(modelRef, {
+function resolveFireworksCatalogLimits({
   cachedContextLength,
   cachedModalities,
   specCapabilities,
@@ -760,7 +760,7 @@ export function resolveFireworksCatalog(modelRef) {
   const cachedContextLength = firstCachedContextLength(modelRef);
   const cachedModalities = firstCachedInputModalities(modelRef);
   const cachedSupportsTools = firstCachedSupportsTools(modelRef);
-  const limits = resolveFireworksCatalogLimits(modelRef, {
+  const limits = resolveFireworksCatalogLimits({
     cachedContextLength,
     cachedModalities,
     specCapabilities: spec?.capabilities,

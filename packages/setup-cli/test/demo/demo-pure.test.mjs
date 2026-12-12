@@ -359,7 +359,6 @@ test("parseCli: claude demo flags parsed", () => {
     "--out", "./x", "--yes", "--json",
   ]);
   assert.equal(parsed.ctx.rightModel, "glm-5p2");
-  assert.equal(parsed.ctx.challenger, "glm-5p2");
   assert.equal(parsed.ctx.noOpen, true);
   assert.equal(parsed.ctx.out, "./x");
   assert.equal(parsed.ctx.yes, true);
@@ -374,13 +373,21 @@ test("parseCli: claude demo --left-model and --right-model", () => {
 
 test("parseCli: claude demo --anthropic-model sets ctx.leftModel (legacy alias)", () => {
   assert.equal(parseCli(["claude", "demo", "--anthropic-model", "opus"]).ctx.leftModel, "opus");
-  assert.equal(parseCli(["claude", "demo", "--anthropic-model", "opus"]).ctx.anthropicModel, "opus");
 });
 
 test("parseCli: claude demo --challenger sets ctx.rightModel (legacy alias)", () => {
   const parsed = parseCli(["claude", "demo", "--challenger", "glm-5p2"]);
-  assert.equal(parsed.ctx.challenger, "glm-5p2");
   assert.equal(parsed.ctx.rightModel, "glm-5p2");
+});
+
+test("parseCli: the last model flag wins across canonical and alias spellings", () => {
+  const parsed = parseCli([
+    "claude", "demo",
+    "--anthropic-model", "example-first", "--left-model", "example-left",
+    "--right-model", "example-second", "--challenger", "example-right",
+  ]);
+  assert.equal(parsed.ctx.leftModel, "example-left");
+  assert.equal(parsed.ctx.rightModel, "example-right");
 });
 
 test("parseCli: claude demo rejects removed --mode", () => {

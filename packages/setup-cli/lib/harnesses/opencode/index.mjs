@@ -13,12 +13,12 @@ import {
   enableOpencodeAzure,
   enableOpencodeFireworks,
   hasNexusOpencodeProvider,
-  opencodeBackupPath,
   opencodeCurrentModelId,
   opencodeConfiguredFireworksProviderId,
   opencodeAuthKeyMode,
   opencodeProviderStatus,
   opencodeWritableFireworksProviderId,
+  readOpencodeBackupIfExists,
 } from "./core.mjs";
 import { byokEnvFromHeaders } from "../../firerouter/core.mjs";
 import {
@@ -112,6 +112,7 @@ export default defineHarnessProfile({
     enable: ({ ctx, paths, apiKey, apiKeyFromFlag, baseUrl }) => enableOpencodeAzure({
       configPath: paths.configPath,
       dataDir: paths.dataDir,
+      home: ctx.home,
       apiKey,
       apiKeyFromFlag,
       baseUrl,
@@ -124,6 +125,7 @@ export default defineHarnessProfile({
     return opencodeStoredNexusApiKeyRef(config);
   },
   enable: async ({
+    ctx,
     paths,
     apiKeyRef,
     effectiveKey,
@@ -140,6 +142,7 @@ export default defineHarnessProfile({
     return enableOpencodeFireworks({
       configPath: paths.configPath,
       dataDir: paths.dataDir,
+      home: ctx.home,
       apiKey: apiKeyRef,
       effectiveApiKey: effectiveKey,
       modelId,
@@ -152,9 +155,10 @@ export default defineHarnessProfile({
   envHookOn: (ctx) => finishEnvHarnessOn(ctx.home, { harnessId: "opencode" }),
   restartHint: () => printOpenCodeRestartHint(),
 
-  disable: ({ paths, wasEnabled }) => disableOpencodeFireworks({
+  disable: ({ ctx, paths, wasEnabled }) => disableOpencodeFireworks({
     configPath: paths.configPath,
     dataDir: paths.dataDir,
+    home: ctx.home,
     wasEnabled,
   }),
   async providerStatus(ctx) {
@@ -168,7 +172,7 @@ export default defineHarnessProfile({
     const { configPath, dataDir } = opencodePathsFor(ctx);
     let backup;
     try {
-      backup = await readJsonIfExists(opencodeBackupPath(dataDir, configPath));
+      backup = readOpencodeBackupIfExists(dataDir, configPath, { home: ctx.home });
     } catch {
       // Only Nexus writes the backup file, so an unreadable one still marks the routing as Nexus's.
       return true;

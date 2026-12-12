@@ -23,7 +23,7 @@ import { warnInsecureUrlOverride } from "../../../system/url-override-warning.mj
  */
 export const SESSION_CALLS_BASE_URL = "https://api.fireworks.ai/inference/v1/nexus/sessions";
 /** Shared by every page of one session's lookup. */
-export const SESSION_CALLS_TIMEOUT_MS = 1500;
+const SESSION_CALLS_TIMEOUT_MS = 1500;
 const PAGE_LIMIT = 500;
 const MAX_PAGES = 4;
 /**

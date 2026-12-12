@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
@@ -40,7 +40,7 @@ it("skips Windows shell shims and keeps searching for native executables", async
   });
 });
 
-it("never resolves a Windows command from a relative PATH entry or APPDATA", async () => {
+it("never resolves a command from a relative PATH entry or Windows APPDATA", async () => {
   await withTempHome("resolve-windows-relative-", async (home) => {
     // A planted program in a directory named relatively to the current
     // directory must not be picked, since callers run it. The test runs from
@@ -56,14 +56,9 @@ it("never resolves a Windows command from a relative PATH entry or APPDATA", asy
     try {
       const env = { PATH: "planted", PATHEXT: ".EXE", APPDATA: "planted", NEXUS_TEST: "1" };
       assert.equal(resolveHarnessCommand("example-harness", home, { env, platform: "win32", root: home }), "");
-      // Other platforms keep their usual PATH search.
       await writeFile(path.join(planted, "example-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      assert.equal(
-        resolveHarnessCommand("example-harness", home, { env, platform: "linux", root: home }),
-        // The match resolves against the current directory, which macOS reports
-        // through its /private alias.
-        path.join(await realpath(planted), "example-harness"),
-      );
+      assert.equal(resolveHarnessCommand("example-harness", home, { env, platform: "linux", root: home }), "");
+      assert.ok(harnessCommandEnv(path.join(home, "example-harness"), env, "linux").PATH.startsWith(`${home}:`));
     } finally {
       process.chdir(cwd);
     }
@@ -100,20 +95,42 @@ it("uses the login-shell PATH only after local lookup fails", { skip: process.pl
   });
 });
 
-it("refreshes stock Codex rows using the fallback binary", { skip: process.platform === "win32" }, async () => {
+it("refreshes bundled Codex rows without using project shims, symlinks, or credentials", { skip: process.platform === "win32" }, async () => {
   await withTempHome("resolve-stock-", async (home) => {
     const bin = path.join(home, ".npm-global", "bin", "codex");
-    await mkdir(path.dirname(bin), { recursive: true });
-    await writeFile(bin, '#!/bin/sh\nprintf \'%s\\n\' \'{"models":[{"slug":"gpt-example-new"}]}\'\n');
-    await chmod(bin, 0o755);
+    const shimDir = path.join(home, "project", "node_modules", ".bin");
+    const shim = path.join(shimDir, "codex");
+    const original = path.join(home, ".codex");
+    await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+    await mkdir(shimDir, { recursive: true });
+    await mkdir(original);
+    await writeFile(path.join(original, "auth.json"), "example-auth-fixture");
+    await writeFile(shim, '#!/bin/sh\nprintf \'%s\\n\' \'{"models":[{"slug":"gpt-example-shadow"}]}\'\n', { mode: 0o755 });
+    await symlink(shim, bin);
     const moduleUrl = new URL("../../lib/harnesses/codex/stock-models.mjs", import.meta.url).href;
-    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    const probe = (expected) => spawnSync(process.execPath, ["--input-type=module", "-e", `
       import assert from 'node:assert/strict';
       import { refreshCodexStockModels, cachedCodexStockModels } from ${JSON.stringify(moduleUrl)};
-      assert.equal(await refreshCodexStockModels({ codexHome: ${JSON.stringify(path.join(home, "external", "config"))}, home: ${JSON.stringify(home)}, resolverOptions: { root: ${JSON.stringify(home)} } }), true);
-      assert.equal(cachedCodexStockModels()[0].slug, 'gpt-example-new');
-    `], { env: { ...process.env, HOME: home, PATH: "", NEXUS_TEST: "", NEXUS_DETECT_LOGIN_SHELL: "0", NEXUS_CACHE_DIR: path.join(home, "cache") }, encoding: "utf8", timeout: 15_000 });
+      const refreshed = await refreshCodexStockModels({ home: ${JSON.stringify(home)}, resolverOptions: { root: ${JSON.stringify(home)} } });
+      assert.equal(refreshed, process.argv[1] === 'true');
+      assert.equal(cachedCodexStockModels()?.[0].slug, refreshed ? 'gpt-example-new' : undefined);
+    `, String(expected)], {
+      env: { ...process.env, HOME: home, PATH: shimDir, CODEX_HOME: original, OPENAI_API_KEY: "example-env-fixture", NEXUS_TEST: "", NEXUS_CACHE_DIR: path.join(home, "cache") },
+      encoding: "utf8", timeout: 15_000,
+    });
+    let child = probe(false);
     assert.equal(child.status, 0, child.stderr);
+    await unlink(bin);
+    await writeFile(bin, [
+      "#!/bin/sh",
+      '[ "$1 $2 $3" = "debug models --bundled" ] || exit 2',
+      '[ "$HOME" = "$CODEX_HOME" ] && [ ! -e "$CODEX_HOME/auth.json" ] && [ -z "$OPENAI_API_KEY" ] || exit 3',
+      'printf \'%s\\n\' \'{"models":[{"slug":"gpt-example-new"}]}\'',
+      "",
+    ].join("\n"), { mode: 0o755 });
+    child = probe(true);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(await readFile(path.join(original, "auth.json"), "utf8"), "example-auth-fixture");
   });
 });
 
@@ -131,7 +148,7 @@ for (const { name, app, cli, wins } of STOCK_PROBE_CASES) {
   it(name, { skip: process.platform === "win32" }, async () => {
     await withTempHome("resolve-stock-app-", async (home) => {
       const fakeCodex = async (bin, version, slugs) => {
-        await mkdir(path.dirname(bin), { recursive: true });
+        await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
         await writeFile(bin, [
           "#!/bin/sh",
           `[ "$1" = "--version" ] && { echo 'codex-cli ${version}'; exit 0; }`,
@@ -141,7 +158,7 @@ for (const { name, app, cli, wins } of STOCK_PROBE_CASES) {
         ].join("\n"));
         await chmod(bin, 0o755);
       };
-      // A newer Codex is sent a longer list.
+      // The newer install has more bundled rows.
       const appSlugs = ["gpt-example-sol", "gpt-example-newest"];
       const cliSlugs = ["gpt-example-cli"];
       await fakeCodex(path.join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex"), app, appSlugs);
@@ -153,7 +170,7 @@ for (const { name, app, cli, wins } of STOCK_PROBE_CASES) {
       const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
         import assert from 'node:assert/strict';
         import { refreshCodexStockModels, cachedCodexStockModels } from ${JSON.stringify(moduleUrl)};
-        assert.equal(await refreshCodexStockModels({ codexHome: ${JSON.stringify(path.join(home, ".codex"))}, home: ${JSON.stringify(home)}, resolverOptions: { root: ${JSON.stringify(home)}, platform: 'darwin' } }), true);
+        assert.equal(await refreshCodexStockModels({ home: ${JSON.stringify(home)}, resolverOptions: { root: ${JSON.stringify(home)}, platform: 'darwin' } }), true);
         assert.deepEqual(cachedCodexStockModels().map((row) => row.slug), ${JSON.stringify(withCli ? cliSlugs : appSlugs)});
       `], { // PATH is empty so a host codex (e.g. /usr/bin/codex) is never found or run.
       env: { ...process.env, HOME: home, PATH: "", NEXUS_TEST: "", NEXUS_DETECT_LOGIN_SHELL: "0", NEXUS_CACHE_DIR: path.join(home, "cache") }, encoding: "utf8", timeout: 15_000 });

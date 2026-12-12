@@ -330,10 +330,10 @@ const META_USER_TAG_RE =
 export function parseClaudeUsageLog(text) {
   // Claude Code writes one record per content block, repeating the SAME
   // message.id. Usage is attached to the LAST of those records — the earlier
-  // ones carry an all-zero payload. Keeping the first (a plain `seen` set)
-  // priced most calls at zero: a real subagent log with 636k tokens reported
-  // $0.00. Billing is per API call, so keep one row per id in first-seen order
-  // (`slotOf` points an id at the slot it owns) and let the richest usage win.
+  // ones carry an all-zero payload, so keeping the first would price most
+  // calls at zero. Billing is per API call, so keep one row per id in
+  // first-seen order (`slotOf` points an id at the slot it owns) and let the
+  // richest usage win.
   /** @type {{ model: string, usage: object, weight: number, turn: number, firstAt: number | null, lastAt: number | null, firstStreamMs: number | null }[]} */
   const calls = [];
   /** @type {Map<string, number>} */

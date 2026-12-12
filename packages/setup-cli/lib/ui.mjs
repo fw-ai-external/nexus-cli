@@ -6,24 +6,19 @@ export {
   _setColorEnabled,
   accent,
   bold,
-  check,
   dim,
   fail,
-  isStyleEnabled,
   muted,
   ok,
   paint,
   primary,
-  red,
   symbols,
   warn,
-  yellow,
   yesNo,
 } from "./ui/style.mjs";
 
 export { colorsEnabled } from "./ui/color.mjs";
-export { ANSI, METER } from "./ui/palette.mjs";
-export { sanitize } from "./ui/sanitize.mjs";
+export { ANSI } from "./ui/palette.mjs";
 export { withSpinner };
 
 function levenshtein(a, b) {

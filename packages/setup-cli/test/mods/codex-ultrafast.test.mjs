@@ -10,6 +10,7 @@ import { CODEX_PROVIDER_TABLE as CORE_PROVIDER_TABLE } from "../../lib/harnesses
 import { decodePng } from "../../scripts/png.mjs";
 import { parseToml } from "../../lib/harnesses/codex/toml.mjs";
 import { ULTRAFAST_TOOL_NAME } from "../../lib/harnesses/codex/ultrafast-patch.mjs";
+import { probeColumns } from "../../mods/codex-ultrafast/terminal.mjs";
 import {
   CACHE_MAX_AGE_MS,
   CODEX_PROVIDER_TABLE,
@@ -289,6 +290,39 @@ const CONFIG = `[${CODEX_PROVIDER_TABLE}]\nhttp_headers = { "x-fireworks-api-key
 const runningStatus = (end) => (clock) => ({ featureAvailable: true, readTime: new Date(clock).toISOString(), activeWindow: { windowId: "w1", startTime: new Date(clock - HOUR).toISOString(), endTime: new Date(end).toISOString() } });
 
 describe("Codex Ultra-fast server", () => {
+  it("executes terminal probes by absolute system path without inheriting PATH", {
+    skip: !["linux", "darwin"].includes(process.platform),
+  }, async () => {
+    const probes = [];
+    const output = {
+      ps: "12 ttys001 codex\n34 ttys002 codex\n",
+      lsof: "p34\nn/example-workspace\n",
+      stty: "24 80\n",
+    };
+    const columns = await probeColumns("/example-workspace", {
+      fs: {
+        realpathSync(file) { return file; },
+        lstatSync(file) {
+          const utility = file.startsWith("/usr/bin/") && Object.hasOwn(output, path.basename(file));
+          return { uid: 0, mode: 0o755, isFile: () => utility, isDirectory: () => !utility };
+        },
+        accessSync() {},
+      },
+      exec(file, args, options, done) {
+        probes.push({ file, args, options });
+        done(null, output[path.basename(file)]);
+      },
+    });
+    const names = probes.map(({ file }) => path.basename(file));
+    assert.deepEqual(names, ["ps", "lsof", "stty"]);
+    assert.equal(columns, 80);
+    for (const { file, options } of probes) {
+      assert.match(file, /^\/(?:usr\/)?s?bin\/(?:ps|lsof|stty)$/);
+      assert.deepEqual(options.env, { LC_ALL: "C" });
+    }
+    assert.equal(probes.at(-1).args[1], "/dev/ttys002");
+  });
+
   it("advertises one statusline entrypoint", () => {
     const { server, sent } = harness({ env: { NEXUS_TEST: "1" } });
     server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" });

@@ -156,7 +156,7 @@ export function isCodexSessionRunning() {
   return listCodexProcesses().sessions.length > 0;
 }
 
-export const CODEX_SESSION_RUNNING_MESSAGE =
+const CODEX_SESSION_RUNNING_MESSAGE =
   "Codex is running. Every Codex session shares one background process that loads "
   + "config.toml and the model catalog when it starts, so the change would not take "
   + "effect until all of them exit. Close every Codex session (/quit, or Ctrl-C twice), "

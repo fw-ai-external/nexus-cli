@@ -88,6 +88,9 @@ export function buildActionChoices(adapter, enabled) {
   if (typeof adapter.usage === "function") {
     actions.splice(3, 0, action("usage", "estimate session usage cost", "usage"));
   }
+  if (adapter.id === "deepseek") {
+    actions.push(action("launch", "open the Nexus profile", "launch"));
+  }
   return actions;
 }
 
@@ -104,7 +107,6 @@ const KEY_CHOICES = [
  * @returns {Promise<string>} direct CLI equivalent for teachFastPath
  */
 async function dispatchKeyAction(subcommand, ctx) {
-  const home = ctx.home || process.env.HOME || "";
   switch (subcommand) {
     case "status": {
       const { runStatusCommand } = await import("./status.mjs");

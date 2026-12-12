@@ -3,7 +3,8 @@
 import { signInViaDeviceFlow, signInViaLocalhostCallback } from "../browser-auth.mjs";
 import { KEY_ACTIONS_VERSION, signInViaWebApp, usePasteCode, webAuthorizeVersion } from "../web-authorize.mjs";
 import { resolveSignInOptions } from "./sign-in-token.mjs";
-import { readGlobalConfig, writeGlobalConfig } from "../../config/global-config.mjs";
+import { isEnabledFireworksHarness, readGlobalConfig, writeGlobalConfig } from "../../config/global-config.mjs";
+import { HARNESS } from "../../harness/id.mjs";
 import {
   keysUrlFor,
   resolveFireworksApiKeyValue,
@@ -48,6 +49,7 @@ const ACCOUNT_KIND_TIMEOUT_MS = 5_000;
  * never holds the key or any token.
  * @typedef {Object} SignInReport
  * @property {{ code: string, message: string } | null} [error]
+ * @property {boolean} [downloadTokenForwarded]
  * @property {{ email: string, accountId: string, userName: string, keyId: string, keyName: string, keyReused: boolean, keyExpiresAt?: string, previousKey?: PreviousKeyOutcome } | null} [signedIn]
  *   `previousKey`: set when this sign-in replaced this machine's previous key.
  */
@@ -64,6 +66,7 @@ const ACCOUNT_KIND_TIMEOUT_MS = 5_000;
  * @property {boolean} [signup]
  * @property {string} [selectAccount]
  * @property {string} [pasteCode]  "on" with --paste-code (opt-in); otherwise the loopback, over SSH too.
+ * @property {string} [downloadToken]
  */
 
 /**
@@ -224,6 +227,17 @@ async function completeMintedSignIn(home, {
     return true;
   }
   if (mint.confirmRefresh) {
+    if (stored.unconfirmed?.length) {
+      const desktopHint = stored.unconfirmed.find(({ label }) => label === "Claude Desktop")?.hint;
+      const recovery = desktopHint ? `. Run \`${desktopHint}\`, then quit and reopen Claude Desktop` : "";
+      return refreshNotConfirmed(home, {
+        confirmed: { failure: `These harnesses still use the previous key: ${[...new Set(stored.unconfirmed.map(({ label }) => label))].join(", ")}. Disconnect or repair the affected Fireworks configuration before retrying${recovery}` },
+        rollback,
+        keyName: shownName,
+        accountType,
+        report,
+      });
+    }
     let confirmed = await withSpinner("Confirming the new key…", () => mint.confirmRefresh())
       .catch((error) => ({ ok: false, targetRevoked: false, failure: error?.message ?? "unknown error", error: "internal", indeterminate: true }));
     let inferred = false;
@@ -470,7 +484,7 @@ async function runWebAppFlow(home, { nextHint, say, rotate = false, report, web 
   // Asking for another account (or a new one) is a plain sign-in: a refresh
   // stays on the key's account, and keeping the key would ignore the ask.
   const otherAccount = !webAppKey || Boolean(web.signup || (web.selectAccount && web.selectAccount !== previousAccount));
-  const plan = otherAccount
+  let plan = otherAccount
     ? { action: /** @type {const} */ ("signin"), rejected: false, expiring: false }
     : await planCliKeyAction({
       previous,
@@ -500,6 +514,11 @@ async function runWebAppFlow(home, { nextHint, say, rotate = false, report, web 
       report,
       verified: plan.check ?? null,
     });
+  }
+  if (plan.action === "refresh" && (isEnabledFireworksHarness(config.harnesses ?? {}, HARNESS.CURSOR)
+    || config.harnesses?.[HARNESS.CURSOR]?.customPaths?.length)) {
+    plan = { ...plan, action: "signin" };
+    say("Cursor uses the previous key. Signing in with a new key without revoking the old one; run nexus cursor on to update Cursor.");
   }
   // A web app older than version 3 only signs in: the old key stays (said so).
   const refresh = plan.action === "refresh" && version >= KEY_ACTIONS_VERSION;
@@ -574,6 +593,7 @@ async function runWebAppFlow(home, { nextHint, say, rotate = false, report, web 
   if (storeError) {
     throw storeError;
   }
+  if (report?.signedIn && result.downloadTokenForwarded) report.downloadTokenForwarded = true;
   return handled;
 }
 

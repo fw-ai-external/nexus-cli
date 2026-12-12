@@ -117,10 +117,55 @@ function helperWords(text) {
 }
 
 /**
+ * How a Windows helper starts (WINDOWS_NODE_ENV_CLEAR in
+ * lib/system/node-finder.mjs; a parity test keeps the two equal).
+ */
+export const WINDOWS_NODE_ENV_CLEAR = 'set "NODE_OPTIONS=" & set "NODE_PATH=" & set "OPENSSL_CONF=" & set "OPENSSL_MODULES=" & set "OPENSSL_ENGINES=" & ';
+
+/** A bare word cmd.exe passes through untouched (WINDOWS_BARE_WORD in lib/system/shell-words.mjs). */
+export const WINDOWS_BARE = /^[A-Za-z0-9_.:-]+$/u;
+
+/**
+ * The words of a Windows helper as cmd.exe reads them, or null unless every
+ * word is one Nexus writes: a bare safe word or a "…" string with no quote,
+ * % or ! and no doubled or trailing backslash. cmd.exe treats ' and \ as
+ * ordinary and ^ as an escape, so a word holding one unquoted isn't Nexus's.
+ * @param {string} text
+ * @returns {string[] | null}
+ */
+function windowsWords(text) {
+  const words = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === " " || c === "\t") { i += 1; continue; }
+    if (c === '"') {
+      const close = text.indexOf('"', i + 1);
+      if (close === -1) return null;
+      const inside = text.slice(i + 1, close);
+      if (/[%!\r\n]/u.test(inside) || inside.includes("\\\\") || inside.endsWith("\\")) return null;
+      words.push(inside);
+      i = close + 1;
+      // cmd.exe and the C runtime join a quoted part with what follows.
+      if (i < text.length && text[i] !== " " && text[i] !== "\t") return null;
+      continue;
+    }
+    let end = i;
+    while (end < text.length && text[end] !== " " && text[end] !== "\t") end += 1;
+    const word = text.slice(i, end);
+    if (!WINDOWS_BARE.test(word)) return null;
+    words.push(word);
+    i = end;
+  }
+  return words;
+}
+
+/**
  * The argv this mod runs for the key, or null: only an apiKeyHelper of the
  * exact shape `nexus claude on` writes (see lib/harnesses/claude/key-helper.mjs),
  * `<node> <…/nexus-key-export.mjs> [--home <dir>] key export --stored-only`,
- * directly or through the node finder, with every path absolute. The mod
+ * directly, through the node finder, or after WINDOWS_NODE_ENV_CLEAR, with
+ * every path absolute. The mod
  * runs the recorded Node itself, with no shell and no finder: nothing is
  * looked up on the session's PATH (a project's settings can set it), and a
  * Node that is gone gives no key rather than a search for another. A subset
@@ -132,13 +177,20 @@ function helperWords(text) {
 export function nexusKeyHelperArgv(settings) {
   const helper = settings && typeof settings === "object" ? settings.apiKeyHelper : undefined;
   if (typeof helper !== "string" || !helper) return null;
-  const words = helperWords(helper.trim());
+  const text = helper.trim();
+  // The Windows form: WINDOWS_NODE_ENV_CLEAR, then Node directly. The mod
+  // runs that Node itself with those variables blank, so it drops the prefix.
+  const windows = text.startsWith(WINDOWS_NODE_ENV_CLEAR);
+  // cmd.exe expands % and ! even inside quotes; Nexus never writes them.
+  const words = windows ? windowsWords(text.slice(WINDOWS_NODE_ENV_CLEAR.length)) : helperWords(text);
   if (!words?.length) return null;
-  const finder = baseName(words[0]) === "sh" && words[1] === "-c" && String(words[2] ?? "").startsWith(NODE_FINDER_MARKER);
+  const finder = !windows && baseName(words[0]) === "sh" && words[1] === "-c" && String(words[2] ?? "").startsWith(NODE_FINDER_MARKER);
   if (finder && words[0] !== "/bin/sh") return null;
   const [node, script, ...rest] = finder ? words.slice(3) : words;
   if (!node || !isAbsolutePath(node) || (!finder && !/^node(?:\.exe)?$/iu.test(baseName(node)))) return null;
   if (!script || !isAbsolutePath(script) || baseName(script) !== "nexus-key-export.mjs") return null;
+  // The Windows form: both are drive paths, as the CLI requires.
+  if (windows && !(/^[A-Za-z]:\\/u.test(node) && /^[A-Za-z]:\\/u.test(script))) return null;
   const tail = rest[0] === "--home" ? rest.slice(2) : rest;
   if (rest[0] === "--home" && !(rest[1] && isAbsolutePath(rest[1]))) return null;
   if (tail.join(" ") !== "key export --stored-only") return null;
@@ -207,6 +259,9 @@ export const HELPER_BLANK_ENV = Object.freeze(Object.fromEntries([
   "DYLD_FRAMEWORK_PATH",
   "BASH_ENV",
   "ENV",
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
+  "OPENSSL_ENGINES",
 ].map((name) => [name, ""])));
 
 /** Most Nodes one check tries for the helper (each can take HELPER_TIMEOUT_MS). */

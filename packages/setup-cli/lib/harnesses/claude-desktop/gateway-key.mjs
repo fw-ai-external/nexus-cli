@@ -44,9 +44,9 @@ export async function readServiceGatewayKey(home, { run = runExec, timeoutMs = 5
   } catch { return ""; }
 }
 
-export function selectDesktopCredential({ home, dataDir, key, rotate = false, writeProfile, readServiceKey = readServiceGatewayKey, warn = () => {} }) {
+export function selectDesktopCredential({ home, dataDir, key, rotate = false, writeProfile, readServiceKey = readServiceGatewayKey, warn = () => {}, allowLiteral = true }) {
   const active = credentialUpdates.get(dataDir);
-  if (!writeProfile && !active?.writeProfile && active?.key === key && active.rotate === rotate) return active.promise;
+  if (!writeProfile && !active?.writeProfile && active?.key === key && active.rotate === rotate && active.allowLiteral === allowLiteral) return active.promise;
   const promise = (async () => {
     await active?.promise.catch(() => {});
     const available = await readServiceKey(home).catch(() => "");
@@ -82,13 +82,14 @@ export function selectDesktopCredential({ home, dataDir, key, rotate = false, wr
       }
       return token;
     }
+    if (!allowLiteral) return null;
     warn("Claude Desktop is using the real key because the background shim can't unlock key storage.");
     await writeProfile?.(key);
     return key;
   })().finally(() => {
     if (credentialUpdates.get(dataDir)?.promise === promise) credentialUpdates.delete(dataDir);
   });
-  credentialUpdates.set(dataDir, { key, rotate, writeProfile, promise });
+  credentialUpdates.set(dataDir, { key, rotate, writeProfile, promise, allowLiteral });
   return promise;
 }
 

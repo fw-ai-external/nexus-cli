@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import {
   NODE_FINDER_SCRIPT,
   NODE_FINDER_SHELL,
+  NODE_FINDER_STRICT_ONE_LINE_SCRIPT,
   NODE_FINDER_STRICT_SCRIPT,
   nodeFinderArgv,
   nodeFinderStrictHasNode,
@@ -100,6 +101,33 @@ describe("strict node finder (Claude Code's key helper)", () => {
     }
     const noShims = await run(NODE_FINDER_SHELL, ["-c", isolated, removed, ...probe(path.join(dir, "only-shims"))], { HOME: empty, PATH: emptyBin });
     assert.equal(noShims.code, 127, "Volta, asdf and mise shims aren't used");
+  });
+
+  it("has a one-line form for Factory Droid that runs the same way", { skip: process.platform === "win32" }, async () => {
+    assert.doesNotMatch(NODE_FINDER_STRICT_ONE_LINE_SCRIPT, /[\r\n]/);
+    const oneLine = nodeFinderArgv("/usr/bin/node", ["/x/nexus-key-export.mjs"], { platform: "linux", strict: true, oneLine: true });
+    assert.equal(oneLine.args[1], NODE_FINDER_STRICT_ONE_LINE_SCRIPT);
+    assert.deepEqual(parseNodeFinderArgv(oneLine.command, oneLine.args), { node: "/usr/bin/node", args: ["/x/nexus-key-export.mjs"] });
+    // Without oneLine, the strict script Claude Code's helpers already name.
+    assert.equal(nodeFinderArgv("/usr/bin/node", [], { platform: "linux", strict: true }).args[1], NODE_FINDER_STRICT_SCRIPT);
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), "fc-node-finder-one-line-"));
+    const probeFile = path.join(dir, "probe.mjs");
+    await writeFile(probeFile, "process.stdout.write('ran:' + (process.env.NODE_OPTIONS ?? '-') + ':' + process.argv.slice(2).join(','));\n");
+    const home = path.join(dir, "home");
+    await mkdir(home);
+    const args = [probeFile, "--home", home, "a b"];
+    const env = { HOME: dir, PATH: "/usr/bin:/bin", NODE_OPTIONS: "--no-warnings" };
+    const fast = await run(NODE_FINDER_SHELL, ["-c", NODE_FINDER_STRICT_ONE_LINE_SCRIPT, process.execPath, ...args], env);
+    assert.equal(fast.code, 0, fast.stderr);
+    assert.equal(fast.stdout, `ran:-:--home,${home},a b`, "NODE_OPTIONS is cleared, arguments pass through");
+
+    const nvmBin = path.join(home, ".nvm/versions/node/v24.0.0/bin");
+    await mkdir(nvmBin, { recursive: true });
+    await writeFile(path.join(nvmBin, "node"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+    const viaNvm = await run(NODE_FINDER_SHELL, ["-c", NODE_FINDER_STRICT_ONE_LINE_SCRIPT, path.join(dir, "gone/node"), ...args], { HOME: dir, PATH: dir });
+    assert.equal(viaNvm.code, 0, viaNvm.stderr);
+    assert.equal(viaNvm.stdout, `ran:-:--home,${home},a b`);
   });
 
   it("nodeFinderStrictHasNode checks the recorded Node, nvm and fnm under --home, and the fixed locations by file only", () => {

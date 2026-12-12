@@ -412,13 +412,9 @@ export class SplitPaneRenderer {
     // s.buffer/chars is what makes a failed side read "0 tok / failed ✗"
     // instead of "58 tok" off the error string length.
     const failed = s.ok === false && s.error;
-    // Before the first delta, the stream body is empty — which reads as "nothing
-    // is happening," and (worse) as if this side hasn't started while the other
-    // is already streaming. Instead of a static placeholder, show a live warm-up
-    // panel: a spinner, the current phase (Claude Code init → thinking → running
-    // tools, fed by setStatus), and this side's OWN elapsed clock. The ticking
-    // clock proves it started at the same t=0 as the other side; the phase proves
-    // it's actively working, not stalled.
+    // Before the first delta the stream body is empty, which reads as stalled
+    // or not yet started. Show a live warm-up panel instead: a spinner, the
+    // current phase (fed by setStatus), and this side's own elapsed clock.
     const waiting = !s.done && !s.buffer && !s.thinkingBuffer;
     if (waiting) {
       const spin = SPINNER[Math.floor(now / 80) % SPINNER.length];
@@ -444,11 +440,8 @@ export class SplitPaneRenderer {
     // progress / done
     lines.push(this.barLine(s, width));
     // meter (2 lines). Two clocks: "total" is wall-clock since the shared t=0;
-    // "gen" is the active generation time — first token to done. The gap between
-    // them is time-to-first-token (warm-up), during which the total ticks but
-    // nothing is being produced. A lone total clock therefore reads as "still
-    // working" even while the model is only spinning up; showing gen separately
-    // makes the honest "actually generating" time legible.
+    // "gen" is generation time, first token to done. The gap between them is
+    // time-to-first-token, when the total ticks but nothing is produced.
     const activeMs = s.firstDeltaMs == null ? 0 : Math.max(0, elapsedMs - s.firstDeltaMs);
     lines.push(
       ` ⏱ ${formatSeconds(elapsedSec)} ${DIM}total${RESET}`

@@ -8,7 +8,7 @@ import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { opencodeBackupPath, opencodeConfigPath, opencodeDataDir } from "../../lib/harnesses/opencode/core.mjs";
 import { piAuthPath, piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
-import { codexBackupPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF, enableCodexFireworks } from "../../lib/harnesses/codex/core.mjs";
+import { codexBackupPath, codexCatalogPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF, enableCodexFireworks } from "../../lib/harnesses/codex/core.mjs";
 import { codexHooksBackupPath, codexHooksPathFor, hasNexusCodexRateHook } from "../../lib/harnesses/codex/rate-hook.mjs";
 import { resetSecretStoreForTests } from "../../lib/keys/secret-store.mjs";
 import { patchCodexCatalogRefRaw } from "../../lib/harnesses/codex/toml-patch.mjs";
@@ -57,6 +57,26 @@ async function withIsolatedUninstallEnv(home, fn) {
 }
 
 describe("uninstall", () => {
+  it("keeps Nexus data when both harness routing and the fallback flag are unreadable", async () => {
+    await withTempHome("uninstall-unverified-routing-", async (home) => {
+      const settings = userSettingsPath(home);
+      const config = globalConfigPath(home);
+      const backup = path.join(path.dirname(config), "claude", "settings-backup.json");
+      for (const file of [settings, backup]) await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(settings, "{invalid");
+      await writeFile(config, "{invalid");
+      await writeFile(backup, "saved recovery data");
+
+      const result = await runFireconnect(["uninstall", "--force"], { HOME: home });
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stdout, /Claude Code could not be restored:\s+Could not verify routing/);
+      assert.match(result.stdout, /Nexus CLI is still installed and your backups are intact/);
+      assert.equal(await readFile(backup, "utf8"), "saved recovery data");
+      assert.equal(await readFile(config, "utf8"), "{invalid");
+      assert.equal(await readFile(settings, "utf8"), "{invalid");
+    });
+  });
+
   it("does not discover VS Code profiles under the parent process's app data roots", async () => {
     await withTempHome("uninstall-parent-profile-", async (parentHome) => {
       const env = isolatedProfileEnv(parentHome);
@@ -1077,6 +1097,188 @@ describe("uninstall after an interrupted on", () => {
     assert.equal(await readFile(settingsPath, "utf8"), settings);
   });
 
+  it("restores a Droid --config-path config byte for byte and leaves an edited OpenCode one as it is", async () => {
+    await withTempHome("uninstall-custom-config-paths-", async (home) => {
+      const droidPath = path.join(home, "profiles", "droid", "settings.json");
+      const opencodePath = path.join(home, "profiles", "opencode", "opencode.json");
+      const droidOriginal = '{\n  // mine\n  "autonomyLevel": "medium"\n}\n';
+      const opencodeOriginal = JSON.stringify({ model: "openai/example-model" }, null, 2) + "\n";
+      await mkdir(path.dirname(droidPath), { recursive: true });
+      await mkdir(path.dirname(opencodePath), { recursive: true });
+      await writeFile(droidPath, droidOriginal);
+      await writeFile(opencodePath, opencodeOriginal);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", "fw_test_key_12345"], env)).code, 0);
+      const droidOn = await runFireconnect(["factory", "on", "--skip-install-check", "--config-path", droidPath], env);
+      assert.equal(droidOn.code, 0, droidOn.stderr);
+      const opencodeOn = await runFireconnect(["opencode", "on", "--config-path", opencodePath], env);
+      assert.equal(opencodeOn.code, 0, opencodeOn.stderr);
+      assert.notEqual(await readFile(droidPath, "utf8"), droidOriginal);
+      assert.notEqual(await readFile(opencodePath, "utf8"), opencodeOriginal);
+      // An edit made while connected: OpenCode's `off` would restore the
+      // snapshot over it, so uninstall leaves the file and says so.
+      const edited = JSON.parse(await readFile(opencodePath, "utf8"));
+      edited.theme = "my-theme";
+      const editedRaw = JSON.stringify(edited, null, 2) + "\n";
+      await writeFile(opencodePath, editedRaw);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(droidPath, "utf8"), droidOriginal);
+      assert.equal(await readFile(opencodePath, "utf8"), editedRaw);
+      assert.match(uninstall.stdout, /OpenCode at .*opencode\.json still points at Fireworks/);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("restores a custom Droid config deleted while connected", async () => {
+    await withTempHome("uninstall-custom-droid-deleted-", async (home) => {
+      const droidPath = path.join(home, "profiles", "droid", "settings.json");
+      const original = '{\n  // mine\n  "autonomyLevel": "medium"\n}\n';
+      await mkdir(path.dirname(droidPath), { recursive: true });
+      await writeFile(droidPath, original);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", "fw_test_key_12345"], env)).code, 0);
+      const on = await runFireconnect(["factory", "on", "--skip-install-check", "--config-path", droidPath], env);
+      assert.equal(on.code, 0, on.stderr);
+      await rm(droidPath);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(droidPath, "utf8"), original);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("leaves a deleted custom Droid config deleted when it has no backup", async () => {
+    await withTempHome("uninstall-custom-droid-gone-", async (home) => {
+      const droidPath = path.join(home, "profiles", "droid", "settings.json");
+      await recordHarnessCustomPath(home, HARNESS.FACTORY, { configPath: path.resolve(droidPath) }, true);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], { HOME: home });
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await pathExists(droidPath), false);
+    });
+  });
+
+  it("leaves a hand-written custom Pi settings file and its model choice while Nexus routes another Pi config", async () => {
+    await withTempHome("uninstall-custom-pi-own-", async (home) => {
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", "fw_test_key_12345"], env)).code, 0);
+
+      // The user's own file, selecting Pi's built-in Fireworks provider, and
+      // recorded first so uninstall reaches it while Pi's profile still says
+      // a `fireworks` default is Nexus's.
+      const ownPath = path.join(home, "profiles", "pi-own", "settings.json");
+      const own = '{\n  "defaultProvider": "fireworks",\n  "defaultModel": "example-own-model"\n}\n';
+      await mkdir(path.dirname(ownPath), { recursive: true });
+      await writeFile(ownPath, own);
+      await recordHarnessCustomPath(home, HARNESS.PI, { settingsPath: path.resolve(ownPath) }, true);
+
+      const nexusPath = path.join(home, "profiles", "pi-nexus", "settings.json");
+      await mkdir(path.dirname(nexusPath), { recursive: true });
+      await writeFile(nexusPath, '{\n  "defaultProvider": "anthropic",\n  "defaultModel": "example-model"\n}\n');
+      const on = await runFireconnect(["pi", "on", "--settings-path", nexusPath], env);
+      assert.equal(on.code, 0, on.stderr);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(ownPath, "utf8"), own);
+    });
+  });
+
+  it("leaves a custom Claude settings file alone and names it, even when it points at Fireworks", async () => {
+    await withTempHome("uninstall-custom-claude-left-", async (home) => {
+      const settingsPath = path.join(home, "profiles", "claude", "settings.json");
+      const own = JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference" } }, null, 2) + "\n";
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, own);
+      // A record from an earlier `claude on --settings-path`; the file now
+      // holds the user's own Fireworks setup.
+      await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: path.resolve(settingsPath) }, true);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], { HOME: home });
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), own);
+      assert.match(uninstall.stdout, /Claude Code at .*settings\.json still points at Fireworks/);
+    });
+  });
+
+  it("prints a custom path with control characters shown as ?", { skip: IS_WINDOWS }, async () => {
+    await withTempHome("uninstall-custom-path-escapes-", async (home) => {
+      const settingsPath = path.join(home, "evil\u001b[2Jdir", "settings.json");
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.fireworks.ai/inference" } }));
+      await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: path.resolve(settingsPath) }, true);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], { HOME: home });
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.ok(!uninstall.stdout.includes("\u001b"), "no raw escape in uninstall output");
+      assert.match(uninstall.stdout, /evil\?\[2Jdir/);
+    });
+  });
+
+  it("stops before cleanup when a --config-path config can't be restored, keeping its backup", async () => {
+    await withTempHome("uninstall-custom-config-broken-", async (home) => {
+      const droidPath = path.join(home, "profiles", "droid", "settings.json");
+      await mkdir(path.dirname(droidPath), { recursive: true });
+      await writeFile(droidPath, '{ "autonomyLevel": "medium" }\n');
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", "fw_test_key_12345"], env)).code, 0);
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--config-path", droidPath], env)).code, 0);
+      await writeFile(droidPath, "{ not json");
+      // A default-path `off` clears the harness-wide enabled flag; the
+      // unreadable custom config must still count as routed.
+      assert.equal((await runFireconnect(["factory", "off"], env)).code, 0);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.notEqual(uninstall.code, 0);
+      assert.match(uninstall.stderr + uninstall.stdout, /settings\.json/);
+      assert.equal(await pathExists(path.join(home, ".nexus", "factory")), true);
+    });
+  });
+
+  it("leaves an edited custom Codex config as it is and keeps the catalog it references", async () => {
+    await withTempHome("uninstall-codex-custom-catalog-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const customConfigPath = path.join(home, "work-codex", "config.toml");
+        const catalogPath = codexCatalogPath(home);
+        const original = `model = "gpt-5"\nmodel_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n`;
+        await mkdir(path.dirname(customConfigPath), { recursive: true });
+        await mkdir(path.dirname(catalogPath), { recursive: true });
+        await writeFile(customConfigPath, original);
+        await writeFile(catalogPath, '{"models":[]}\n');
+
+        await enableCodexFireworks({
+          configPath: customConfigPath,
+          dataDir: codexDataDir(home),
+          catalogPath,
+          apiKey: "fw_test_codex_key_12345",
+          modelId: "auto",
+        });
+        await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customConfigPath }, true);
+        const editedRaw = `${await readFile(customConfigPath, "utf8")}\n# my note\n`;
+        await writeFile(customConfigPath, editedRaw);
+
+        const logged = [];
+        const log = console.log;
+        console.log = (...args) => { logged.push(args.join(" ")); };
+        try {
+          await runUninstallCommand({ home, force: true }, { checkProcesses: async () => {} });
+        } finally {
+          console.log = log;
+        }
+
+        assert.equal(await readFile(customConfigPath, "utf8"), editedRaw, "the edit made while connected survives");
+        assert.ok(logged.some((line) => /Codex at .*config\.toml still points at Fireworks/.test(line)), logged.join("\n"));
+        assert.equal(await pathExists(catalogPath), true, "catalog the custom config names is kept");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  });
+
   it("removes Codex /rate hooks installed beside custom --config-path locations during uninstall", async () => {
     await withTempHome("uninstall-codex-custom-hooks-", async (home) => {
       await withIsolatedUninstallEnv(home, async () => {
@@ -1090,6 +1292,8 @@ describe("uninstall after an interrupted on", () => {
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir,
+          // As `codex on` passes it: the catalog sits in ~/.codex.
+          catalogPath: codexCatalogPath(home),
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
           rateHook: true,
@@ -1125,6 +1329,8 @@ describe("uninstall after an interrupted on", () => {
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir: customDataDir,
+          // As `codex on` passes it: the catalog sits in ~/.codex.
+          catalogPath: codexCatalogPath(home),
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
           rateHook: true,
@@ -1184,6 +1390,8 @@ describe("uninstall after an interrupted on", () => {
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir,
+          // As `codex on` passes it: the catalog sits in ~/.codex.
+          catalogPath: codexCatalogPath(home),
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
           rateHook: true,

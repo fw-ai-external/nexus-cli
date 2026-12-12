@@ -25,11 +25,11 @@ async function existingFileMode(filePath) {
  *
  * @param {string} filePath
  * @param {string} data
- * @param {{ mode?: number }} [options]
+ * @param {{ mode?: number, dirMode?: number, gid?: number }} [options]
  */
-export async function writeFileAtomic(filePath, data, { mode } = {}) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const targetMode = mode ?? await existingFileMode(filePath) ?? (0o666 & ~process.umask());
+export async function writeFileAtomic(filePath, data, { mode, dirMode, gid } = {}) {
+  await mkdir(path.dirname(filePath), { recursive: true, mode: dirMode });
+  let targetMode = mode ?? await existingFileMode(filePath) ?? (0o666 & ~process.umask());
   const tempPath = path.join(
     path.dirname(filePath),
     `.${path.basename(filePath)}.${randomBytes(6).toString("hex")}.tmp`,
@@ -41,6 +41,16 @@ export async function writeFileAtomic(filePath, data, { mode } = {}) {
       | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600);
     created = true;
     await handle.writeFile(data);
+    if (gid !== undefined && process.platform !== "win32") {
+      const info = await handle.stat();
+      if (info.gid !== gid) {
+        try {
+          await handle.chown(info.uid, gid);
+        } catch {
+          targetMode &= 0o700;
+        }
+      }
+    }
     if (targetMode !== undefined) await handle.chmod(targetMode);
     await handle.close();
     handle = null;

@@ -29,7 +29,7 @@ export let GHOST = "";
 export let GREEN = "";
 export let RED = "";
 /** Per-model colour cycle, indexed by first-seen order. */
-export let PALETTE = METER.modelPalette;
+export const PALETTE = METER.modelPalette;
 
 /**
  * Enable or disable every colour this module hands out.
@@ -47,7 +47,6 @@ export function applyMeterStyle(enabled) {
   GHOST = COLOR ? METER.ghost : "";
   GREEN = COLOR ? METER.green : "";
   RED = COLOR ? METER.red : "";
-  PALETTE = METER.modelPalette;
 }
 
 /** Braille spinner frames, indexed by poll tick. */

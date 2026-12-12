@@ -11,6 +11,7 @@ import {
   chatLanguageModelsPath,
   findFireconnectProvider,
   isVscodeRunning,
+  backfillVscodeReasoningEffort,
   backfillVscodeThinking,
   isVscodeFireworksRow,
   readChatLanguageModels,
@@ -100,16 +101,9 @@ export async function migrateVscodeFirerouterOnUpgrade(home, {
  * while VS Code is connected (Fireworks or Microsoft Foundry: the provider
  * recorded for the harness says nothing about each file, and each file is
  * checked row by row), and every `--vscode-path` a past `on` recorded.
- * @param {string} home
- * @returns {Promise<string[]>}
- */
-export async function vscodeUpgradeModelPaths(home) {
-  return (await vscodeUpgradeProfiles(home)).map((profile) => profile.path);
-}
-
-/**
- * {@link vscodeUpgradeModelPaths} with what `nexus vscode` needs to rewrite
- * each one: no flags for the detected default profile, `--vscode-path` for
+ *
+ * Each profile includes the flags `nexus vscode` needs to rewrite it:
+ * no flags for the detected default profile, `--vscode-path` for
  * the other standard profile, and the recorded override set (`--data-dir`
  * included) for a custom path.
  * @param {string} home
@@ -214,9 +208,52 @@ async function readProfileForUpgrade(jsonPath) {
  * Mark the Fireworks gateway rows Nexus wrote `thinking: true` on upgrade,
  * so VS Code Copilot sends each earlier turn's reasoning back (see
  * {@link withVscodeThinking}) without waiting for the next `nexus vscode`.
- * Visits every path {@link vscodeUpgradeModelPaths} lists and applies
- * {@link planThinkingBackfill} to each; an explicit `thinking` value and rows
- * pointing elsewhere stay as written.
+ * Applies {@link planThinkingBackfill} to every profile
+ * {@link migrateVscodeProfilesOnUpgrade} visits; an explicit `thinking` value
+ * and rows pointing elsewhere stay as written.
+ * @param {string} home
+ * @param {{ isRunning?: () => boolean }} [options]
+ * @returns {Promise<false | VscodeThinkingResult>} `false` when there is
+ *   nothing to do or report
+ */
+export function migrateVscodeThinkingOnUpgrade(home, options = {}) {
+  return migrateVscodeProfilesOnUpgrade(home, planThinkingBackfill, options);
+}
+
+/**
+ * The effort-tier backfill for one file: on the Nexus provider, Fireworks
+ * gateway rows with no `supportsReasoningEffort` key gain the model's tiers
+ * and starting tier (see {@link backfillVscodeReasoningEffort}). A row that
+ * already lists tiers and rows pointing elsewhere stay as written.
+ * @param {unknown[]} arr
+ * @returns {{ next: unknown[] | null, stillResponses: boolean }}
+ *   `next` is `null` when nothing changes
+ */
+export function planReasoningEffortBackfill(arr) {
+  const provider = findFireconnectProvider(arr);
+  const rows = Array.isArray(provider?.models) ? provider.models : [];
+  const models = rows.map(backfillVscodeReasoningEffort);
+  if (!models.some((model, index) => model !== rows[index])) {
+    return { next: null, stillResponses: false };
+  }
+  return { next: arr.map((p) => (p === provider ? { ...p, models } : p)), stillResponses: false };
+}
+
+/**
+ * Give the Fireworks gateway rows Nexus wrote their effort tiers on upgrade,
+ * so VS Code Chat shows an Effort Level picker for them without waiting for
+ * the next `nexus vscode`. Same profiles and guarantees as
+ * {@link migrateVscodeThinkingOnUpgrade}.
+ * @param {string} home
+ * @param {{ isRunning?: () => boolean }} [options]
+ * @returns {Promise<false | VscodeThinkingResult>}
+ */
+export function migrateVscodeReasoningEffortOnUpgrade(home, options = {}) {
+  return migrateVscodeProfilesOnUpgrade(home, planReasoningEffortBackfill, options);
+}
+
+/**
+ * Apply `plan` to every path {@link vscodeUpgradeProfiles} lists.
  *
  * Each profile stands alone: one that can't be read or written is reported
  * in `failed`, one whose provider must stay on Responses in
@@ -226,11 +263,12 @@ async function readProfileForUpgrade(jsonPath) {
  * note still names them. Re-running is a no-op for every profile already
  * done, so a crash between two writes heals on the next run.
  * @param {string} home
+ * @param {(arr: unknown[]) => { next: unknown[] | null, stillResponses: boolean }} plan
  * @param {{ isRunning?: () => boolean }} [options]
  * @returns {Promise<false | VscodeThinkingResult>} `false` when there is
  *   nothing to do or report
  */
-export async function migrateVscodeThinkingOnUpgrade(home, {
+async function migrateVscodeProfilesOnUpgrade(home, plan, {
   isRunning = isVscodeRunning,
 } = {}) {
   if (!home) {
@@ -256,11 +294,11 @@ export async function migrateVscodeThinkingOnUpgrade(home, {
         continue;
       }
       seen.add(profile.target);
-      const plan = planThinkingBackfill(profile.arr);
-      if (plan.stillResponses) {
+      const planned = plan(profile.arr);
+      if (planned.stillResponses) {
         stillResponses.push(jsonPath);
       }
-      if (plan.next) {
+      if (planned.next) {
         pending.push(jsonPath);
       }
     } catch {
@@ -283,13 +321,13 @@ export async function migrateVscodeThinkingOnUpgrade(home, {
     dropResponses(jsonPath);
     try {
       const profile = await readProfileForUpgrade(jsonPath);
-      const plan = profile ? planThinkingBackfill(profile.arr) : { next: null, stillResponses: false };
-      if (plan.next) {
-        await writeChatLanguageModels(profile.target, plan.next);
+      const planned = profile ? plan(profile.arr) : { next: null, stillResponses: false };
+      if (planned.next) {
+        await writeChatLanguageModels(profile.target, planned.next);
       }
-      if (plan.stillResponses) {
+      if (planned.stillResponses) {
         stillResponses.push(jsonPath);
-      } else if (plan.next) {
+      } else if (planned.next) {
         updated += 1;
       }
     } catch {
@@ -333,14 +371,20 @@ function hintFor(commands, profilePath) {
   return commands?.[profilePath] ?? rerunHint({ vscodePath: profilePath });
 }
 
+/** What a profile the thinking migration couldn't update is still missing. */
+const THINKING_MISSING = "still drops earlier reasoning";
+/** What a profile the effort migration couldn't update is still missing. */
+const EFFORT_MISSING = "has no Effort Level picker for the Fireworks models";
+
 /**
  * The per-profile lines for {@link VscodeThinkingResult}'s two lists.
  * @param {Pick<VscodeThinkingResult, "failed" | "stillResponses" | "commands">} result
+ * @param {string} [missing] what VS Code Chat lacks in a profile that failed
  * @returns {string[]}
  */
-function profileProblemNotes({ failed = [], stillResponses = [], commands = {} }) {
+function profileProblemNotes({ failed = [], stillResponses = [], commands = {} }, missing = THINKING_MISSING) {
   return [
-    ...failed.map((profilePath) => `Couldn't update ${printablePath(profilePath)}, so VS Code Chat there still drops earlier reasoning — fix or remove that file, then ${hintFor(commands, profilePath)}.`),
+    ...failed.map((profilePath) => `Couldn't update ${printablePath(profilePath)}, so VS Code Chat there ${missing} — fix or remove that file, then ${hintFor(commands, profilePath)}.`),
     ...stillResponses.map((profilePath) => `${printablePath(profilePath)} still uses the Responses API, where VS Code Chat doesn't send earlier reasoning back — ${hintFor(commands, profilePath)} to move it to Chat Completions.`),
   ];
 }
@@ -369,13 +413,36 @@ export function vscodeThinkingMigrationNote(result) {
  * @param {unknown} error the {@link MigrationSkippedError} the migration threw
  * @returns {string}
  */
-export function vscodeThinkingSkippedNote(error) {
+export function vscodeThinkingSkippedNote(error, missing = THINKING_MISSING) {
   const { pending = [], commands = {} } = /** @type {any} */ (error) ?? {};
   const rerun = pending.length
     ? `quit VS Code, then ${[...new Set(pending.map((profilePath) => hintFor(commands, profilePath)))].join("; ")} to apply it.`
     : "quit VS Code, then run `nexus vscode` to apply it.";
   return [
     `Didn't update VS Code's Fireworks models while VS Code is open — the update continues; ${rerun}`,
-    ...profileProblemNotes(/** @type {any} */ (error) ?? {}),
+    ...profileProblemNotes(/** @type {any} */ (error) ?? {}, missing),
   ].join(" ");
+}
+
+/**
+ * The upgrade note for {@link migrateVscodeReasoningEffortOnUpgrade}'s result.
+ * @param {VscodeThinkingResult} result
+ * @returns {string}
+ */
+export function vscodeReasoningEffortMigrationNote(result) {
+  return [
+    ...(result.updated
+      ? ["VS Code Chat now has an Effort Level picker for the Fireworks models Nexus added. Restart VS Code to pick it up."]
+      : []),
+    ...profileProblemNotes(result, EFFORT_MISSING),
+  ].join(" ");
+}
+
+/**
+ * The skip note for {@link migrateVscodeReasoningEffortOnUpgrade}.
+ * @param {unknown} error the {@link MigrationSkippedError} the migration threw
+ * @returns {string}
+ */
+export function vscodeReasoningEffortSkippedNote(error) {
+  return vscodeThinkingSkippedNote(error, EFFORT_MISSING);
 }

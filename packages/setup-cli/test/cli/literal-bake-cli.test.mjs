@@ -14,6 +14,8 @@ import { opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
 import { piAuthPath } from "../../lib/harnesses/pi/core.mjs";
 import { runCli, runFireconnect, seedKeychainConfig, withTempHome } from "../helpers.mjs";
 
+delete process.env.DSH_HOME;
+
 const KEY = "fw_cli_literal_bake_key_000000000000";
 
 function startMockGateway() {

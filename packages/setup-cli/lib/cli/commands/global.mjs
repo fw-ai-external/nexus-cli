@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { readFile, rename, rm } from "node:fs/promises";
+import { readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
@@ -24,7 +24,10 @@ import { removeCodexRateHookWithBestBackup, removeCustomCodexRateHooks } from ".
 import {
   DEEPSEEK_DATA_RELATIVE_DIR,
 } from "../../harnesses/deepseek/constants.mjs";
+import { disableDeepseekFireworks, hasDeepseekSettingsBackups, unverifiedLegacyDeepseekReason } from "../../harnesses/deepseek/core.mjs";
+import { deepseekCanonicalPathOverride, deepseekEnvironmentPathOverride, deepseekPathsFor, deepseekRecoveryInventory, deepseekRecoveryTargets, deepseekRestoreOverrides } from "../../harness/context.mjs";
 import { HERMES_DATA_RELATIVE_DIR } from "../../harnesses/hermes/constants.mjs";
+import { DROID_DATA_RELATIVE_DIR } from "../../harnesses/droid/constants.mjs";
 import {
   PI_DATA_RELATIVE_DIR,
 } from "../../harnesses/pi/core.mjs";
@@ -42,8 +45,10 @@ import {
 } from "../../harnesses/claude-desktop/core.mjs";
 import { COPILOT_DATA_RELATIVE_DIR as COPILOT_APP_DATA_RELATIVE_DIR } from "../../harnesses/copilot-app/core.mjs";
 import { COPILOT_CLI_DATA_RELATIVE_DIR } from "../../harnesses/copilot-cli/config.mjs";
-import { globalConfigPath } from "../../config/global-config.mjs";
-import { getHarness, listHarnessIdsToRestore } from "../../harness/registry.mjs";
+import { globalConfigPath, readGlobalConfig } from "../../config/global-config.mjs";
+import { getHarness, listHarnessIdsToRestore, listHarnesses } from "../../harness/registry.mjs";
+import { isHarnessRouted } from "../../harness/engine.mjs";
+import { harnessCustomConfigs, printable } from "../../keys/sync.mjs";
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
 import { runConfigureCommand } from "./configure.mjs";
 import { runAutoCommand } from "./auto.mjs";
@@ -85,6 +90,7 @@ const HARNESS_DATA_DIR = {
   [HARNESS.PI]: PI_DATA_RELATIVE_DIR,
   [HARNESS.DEEPSEEK]: DEEPSEEK_DATA_RELATIVE_DIR,
   [HARNESS.HERMES]: HERMES_DATA_RELATIVE_DIR,
+  [HARNESS.FACTORY]: DROID_DATA_RELATIVE_DIR,
   [HARNESS.CURSOR]: CURSOR_DATA_RELATIVE_DIR,
   [HARNESS.VSCODE]: VSCODE_DATA_RELATIVE_DIR,
   [HARNESS.COPILOT_APP]: COPILOT_APP_DATA_RELATIVE_DIR,
@@ -201,7 +207,7 @@ function configHarnessHelp(id, label, {
 } = {}) {
   const onOpts = standardOnOpts({
     azure: Boolean(getHarness(id).azure),
-    modelNote: id === "deepseek" ? "default: auto" : id === "hermes" ? "default: Nexus Auto" : id === "codex" ? "default: auto; a re-on keeps the current model" : "",
+    modelNote: id === "deepseek" ? "default: auto" : id === "hermes" ? "default: Nexus Auto" : id === "factory" ? "default: Nexus Auto; a re-on keeps the current model" : id === "codex" ? "default: auto; a re-on keeps the current model" : "",
   });
   onOpts.push(...extraOnOpts);
   if (force) {
@@ -384,10 +390,10 @@ export function printHelp(topic = "") {
       "id is rejected. Switch with `copilot --model fireworks/<id>` or `/model`.",
       "For the desktop app, use `nexus copilot-app`.",
     ),
-    deepseek: configHarnessHelp("deepseek", "DeepSeek Harness (dsh)", {
+    deepseek: helpLines(configHarnessHelp("deepseek", "DeepSeek Harness (dsh)", {
       configPath: "--config-path <path>",
-      configPathNote: "Explicit ~/.dsh/settings.yaml path.",
-    }),
+      configPathNote: "Use the Nexus profile in the directory containing this settings.yaml path.",
+    }), "", "Run nexus deepseek launch to open the Nexus profile."),
     hermes: helpLines(
       configHarnessHelp("hermes", "Hermes Agent", {
         configPath: "--config-path <path>",
@@ -397,6 +403,17 @@ export function printHelp(topic = "") {
       "Selects Hermes's Fireworks provider with Nexus Auto as the default model, writes the plugin",
       "that lists it, and saves your key as FIREWORKS_API_KEY in the .env next to config.yaml.",
       "Switch models in Hermes with `/model`.",
+    ),
+    factory: helpLines(
+      configHarnessHelp("factory", "Factory Droid", {
+        configPath: "--config-path <path>",
+        configPathNote: "Explicit Factory settings.json path (default: ~/.factory/settings.json).",
+      }),
+      "",
+      "Adds one custom model per Fireworks model your account can call to Factory's settings.json",
+      "(ids `custom:nexus/<model>`, shown under Custom Models) and makes Nexus Auto the default.",
+      "Your key is saved on those rows. The Droid CLI and the Factory desktop app share the file.",
+      "Switch models in Droid with `/model`, or `droid exec --model custom:nexus/<model>`.",
     ),
     "claude-desktop": helpLines(
       `Usage: ${CLI_NAME} claude-desktop <on|off|status|restart> | mcp <list|add|remove|sync>`,
@@ -539,6 +556,8 @@ export function printHelp(topic = "") {
     ),
   };
   harnessHelp.upgrade = harnessHelp.update;
+  // Factory's CLI is `droid`, so `nexus droid help` shows Factory's help.
+  harnessHelp.droid = harnessHelp.factory;
 
   if (topic && harnessHelp[topic]) {
     console.log(colorizeHelp(harnessHelp[topic]));
@@ -1164,28 +1183,201 @@ async function removePath(pathToRemove) {
  *   error?: { harnessId: string, label: string, message: string },
  * }>}
  */
-async function restoreHarness(ctx, home, harnessId, force, { quiet = false } = {}) {
+async function restoreHarness(ctx, home, harnessId, force, { quiet = false, overrides = {} } = {}) {
   const adapter = getHarness(harnessId);
   const offCtx = {
-    ...ctx,
-    home,
-    settingsPath: "",
-    configPath: "",
-    dataDir: "",
+    ...customConfigCtx(ctx, home, overrides),
     force,
     quiet,
     restoreAllVscodeProfiles: harnessId === HARNESS.VSCODE,
     removeCustomCodexRateHooks: harnessId === HARNESS.CODEX,
   };
   try {
-    const outcome = await adapter.off(offCtx);
+    let copies = [overrides];
+    const restoreFailures = [];
+    if (harnessId === HARNESS.DEEPSEEK) {
+      let recorded;
+      try {
+        recorded = (await readGlobalConfig(home)).harnesses.deepseek?.customPaths;
+      } catch (error) {
+        restoreFailures.push(error.message);
+        if (deepseekEnvironmentPathOverride(offCtx)) {
+          const { settingsPath, credentialsPath } = deepseekPathsFor(offCtx);
+          const reason = await unverifiedLegacyDeepseekReason(settingsPath, credentialsPath);
+          if (reason) restoreFailures.push(`The ambient DeepSeek home has ${reason}.`);
+        }
+        for (const overrides of deepseekRestoreOverrides(home, [], { includeAmbient: false })) {
+          try {
+            const paths = deepseekPathsFor({ ...offCtx, ...overrides });
+            if (!deepseekCanonicalPathOverride(paths.settingsPath, overrides).configPath) {
+              await disableDeepseekFireworks({ ...paths, installationHome: home });
+            }
+          } catch (restoreError) {
+            restoreFailures.push(restoreError.message);
+          }
+        }
+        throw new Error(restoreFailures.join("\n"));
+      }
+      copies = [];
+      const claimNotes = new Set();
+      const inventory = await deepseekRecoveryInventory(home, recorded, {
+        onClaimSkip: (error) => claimNotes.add(error.message),
+      });
+      for (const note of claimNotes) console.warn(`Note: ${note}`);
+      for (const group of inventory) {
+        try {
+          copies.push(...deepseekRecoveryTargets(group).map(({ overrides }) => overrides));
+        } catch (error) {
+          restoreFailures.push(error.message);
+        }
+      }
+    }
+    let outcome;
+    for (const copy of copies) {
+      try {
+        const restored = await adapter.off({ ...offCtx, ...copy });
+        if (outcome === undefined || restored === "restored" || restored === "stripped") outcome = restored;
+      } catch (error) {
+        if (harnessId !== HARNESS.DEEPSEEK) throw error;
+        restoreFailures.push(error.message);
+      }
+    }
+    if (restoreFailures.length) throw new Error(restoreFailures.join("\n"));
+    if (harnessId === HARNESS.DEEPSEEK) {
+      const { dataDir } = deepseekPathsFor(offCtx);
+      if (await hasDeepseekSettingsBackups(dataDir)) {
+        throw new Error(`Unrestored DeepSeek backups remain in ${JSON.stringify(dataDir)}. Run nexus deepseek off with the original --config-path and, if used, --data-dir (or the original DSH_HOME), then retry uninstall. If you cannot find the original backup, review the old shared files for stale keys and rotate them.`);
+      }
+    }
     return { ok: true, outcome };
   } catch (error) {
+    // A custom path comes from a flag or a backup file, and the error often
+    // repeats it: shown with control characters (terminal escapes) as "?".
+    const where = Object.values(overrides)[0];
     return {
       ok: false,
-      error: { harnessId, label: adapter.label, message: error.message },
+      error: { harnessId, label: adapter.label, message: where ? printable(`${where}: ${error.message}`) : error.message },
     };
   }
+}
+
+/** `ctx` pointed at one config of a harness: its default one, or the one `overrides` names. */
+function customConfigCtx(ctx, home, overrides = {}) {
+  return { ...ctx, home, settingsPath: "", configPath: "", dataDir: "", ...overrides };
+}
+
+/**
+ * Harnesses whose backup is keyed to the config it was taken from (it records
+ * that config's path), and whose `off` checks that, keeps edits made since
+ * `on`, and removes only what Nexus wrote. Uninstall restores their
+ * custom-path configs. It leaves every other custom-path config as it is and
+ * names it in a note:
+ * - Claude, Copilot CLI and the rest keep one backup per data dir, so `off`
+ *   at a custom path could restore another config's snapshot over it, and
+ *   their routed check can't tell a Nexus setup from the user's own.
+ * - OpenCode and Codex restore the snapshot taken at `on` without checking
+ *   for later edits, which `nexus uninstall` must not discard unasked
+ *   (`<harness> off --config-path` still restores it on request).
+ * - Pi decides whether a `fireworks` settings file is Nexus's from one
+ *   profile per HOME, so a hand-written custom file selecting Pi's own
+ *   Fireworks provider would look routed while the default config is on,
+ *   and `off` would overwrite its model choice with the default's.
+ */
+const CUSTOM_PATH_RESTORE_HARNESSES = new Set([
+  HARNESS.HERMES,
+  HARNESS.FACTORY,
+]);
+
+/**
+ * The non-default configs uninstall finds still routed: each one `on`
+ * recorded or a backup names (lib/keys/sync.mjs, the same list key sync
+ * re-points). `restore` holds the ones it restores; `leave` the ones it
+ * reports instead (see CUSTOM_PATH_RESTORE_HARNESSES). Listed before anything
+ * is restored, since a backup in a harness's default data dir can belong to
+ * one of them.
+ * `all` is every custom config found, routed or not.
+ * @returns {Promise<{
+ *   all: { harnessId: string, overrides: Record<string, string> }[],
+ *   restore: { harnessId: string, overrides: Record<string, string> }[],
+ *   leave: { harnessId: string, overrides: Record<string, string> }[],
+ * }>}
+ */
+async function customConfigsToRestore(ctx, home) {
+  const harnesses = await readGlobalConfig(home).then((config) => config.harnesses ?? {}, () => ({}));
+  const known = new Set(listHarnesses().map((adapter) => adapter.id));
+  const all = await harnessCustomConfigs(home, harnesses);
+  const restore = [];
+  const leave = [];
+  for (const entry of all) {
+    if (!known.has(entry.harnessId) || entry.harnessId === HARNESS.DEEPSEEK) continue;
+    const restorable = CUSTOM_PATH_RESTORE_HARNESSES.has(entry.harnessId);
+    // A deleted config reads as unrouted, but its backup may hold the only
+    // copy of the original: `off` puts that back, or does nothing when there
+    // is no backup, so a restorable harness's missing config goes to `off`.
+    if ((restorable && await customConfigMissing(entry.overrides))
+      || await customConfigRouted(getHarness(entry.harnessId), customConfigCtx(ctx, home, entry.overrides))) {
+      (restorable ? restore : leave).push(entry);
+    }
+  }
+  return { all, restore, leave };
+}
+
+/** Whether a custom config's file is gone (a dangling link counts as gone). */
+async function customConfigMissing(overrides) {
+  const file = Object.values(overrides)[0];
+  if (typeof file !== "string") return false;
+  return stat(file).then(() => false, (error) => error?.code === "ENOENT");
+}
+
+/**
+ * Whether a custom config may still be routed. Unlike `isHarnessRouted`, a
+ * config that can't be read counts as routed: the harness-wide enabled flag
+ * that check falls back to speaks for the default config only (a default
+ * `off` clears it), and skipping a routed custom config would delete its
+ * only backup. Its `off` then reports the problem and uninstall stops.
+ */
+async function customConfigRouted(adapter, harnessCtx) {
+  if (typeof adapter.providerStatus !== "function") {
+    return isHarnessRouted(adapter, harnessCtx);
+  }
+  try {
+    const provider = await adapter.providerStatus(harnessCtx);
+    if (provider !== "fireworks" && provider !== "azure") {
+      return false;
+    }
+    return typeof adapter.ownsRouting === "function" ? await adapter.ownsRouting(harnessCtx) : true;
+  } catch {
+    return true;
+  }
+}
+
+/** One line per custom config uninstall left alone, so its key isn't forgotten. */
+function printCustomConfigsLeft(leave) {
+  for (const { harnessId, overrides } of leave) {
+    const where = printable(Object.values(overrides)[0]);
+    console.log(
+      `Note: ${getHarness(harnessId).label} at ${where} still points at Fireworks. `
+      + "Nexus left it as it is, so nothing you changed there is lost: remove the Fireworks settings from it yourself.",
+    );
+  }
+}
+
+/**
+ * Restore every config of `harnessId` uninstall found routed: the default
+ * one when `includeDefault`, then each custom one. Stops at the first
+ * failure, so a backup still needed is never reported as done with.
+ */
+async function restoreHarnessConfigs(ctx, home, harnessId, force, { quiet = false, includeDefault = true, customs = [] } = {}) {
+  let touched = false;
+  const jobs = [...(includeDefault ? [{}] : []), ...customs];
+  for (const overrides of jobs) {
+    const result = await restoreHarness(ctx, home, harnessId, force, { quiet, overrides });
+    if (!result.ok) {
+      return result;
+    }
+    touched ||= result.outcome === "restored" || result.outcome === "stripped";
+  }
+  return { ok: true, outcome: touched ? "restored" : "none" };
 }
 
 /**
@@ -1391,7 +1583,7 @@ function printFarewell(restoredLabels) {
 function printUninstallSummary({ offErrors, removalFailures }) {
   const hasErrors = offErrors.length > 0 || removalFailures.length > 0;
   if (!hasErrors) {
-    console.log("Nexus CLI has been uninstalled. Restart any running harnesses (Claude Code, OpenCode, Codex, Pi, Cursor, VS Code, Copilot, DeepSeek Harness, Hermes Agent) to fully apply.");
+    console.log("Nexus CLI has been uninstalled. Restart any running harnesses (Claude Code, OpenCode, Codex, Pi, Cursor, VS Code, Copilot, DeepSeek Harness, Hermes Agent, Factory Droid) to fully apply.");
     return;
   }
   for (const { harnessId, label, message } of offErrors) {
@@ -1438,19 +1630,49 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
 
   await checkProcesses(home);
 
-  const harnessIds = await listHarnessIdsToRestore(ctx, home);
+  const offErrors = [];
+  const defaultIds = await listHarnessIdsToRestore(ctx, home, {
+    onUnverified: ({ id, label }) => offErrors.push({
+      harnessId: id,
+      label,
+      message: "Could not verify routing. Check the harness settings and Nexus configuration before retrying.",
+    }),
+  });
+  // Configs connected with --config-path and the like are restored too, or
+  // their keys would outlive the backups uninstall deletes.
+  const {
+    all: allCustomConfigs,
+    restore: customConfigs,
+    leave: customConfigsLeft,
+  } = await customConfigsToRestore(ctx, home);
+  // Listed now, while ~/.nexus still holds the records: the catalog check
+  // after the restores needs every custom Codex config, routed or not.
+  const codexCustomConfigPaths = allCustomConfigs
+    .filter((entry) => entry.harnessId === HARNESS.CODEX && typeof entry.overrides.configPath === "string")
+    .map((entry) => path.resolve(entry.overrides.configPath));
+  const customsFor = (harnessId) => customConfigs
+    .filter((entry) => entry.harnessId === harnessId)
+    .map((entry) => entry.overrides);
+  const harnessIds = listHarnesses()
+    .map((adapter) => adapter.id)
+    .filter((id) => defaultIds.includes(id) || customsFor(id).length > 0);
+  const restoreAll = (harnessId, force, opts = {}) => restoreHarnessConfigs(ctx, home, harnessId, force, {
+    ...opts,
+    includeDefault: defaultIds.includes(harnessId),
+    customs: customsFor(harnessId),
+  });
   // Interactive only when stdin is a TTY and the user didn't pass --force.
   // This mirrors `ensureIdeStopped`'s own TTY gate, so the two stay consistent:
   // a non-TTY (CI/pipe) keeps the historical force-restore-all behavior.
   const interactive = Boolean(process.stdin.isTTY) && !ctx.force;
+  const routingUnverified = offErrors.length > 0;
 
-  const offErrors = [];
   const removedHarnessDirs = new Set();
 
   const restoredLabels = [];
 
   if (interactive) {
-    if (harnessIds.length === 0) {
+    if (harnessIds.length === 0 && !routingUnverified) {
       // No harness is on, but Nexus itself may still be
       // installed (CLI launcher, ~/.nexus, stored key). Don't bail —
       // fall through to file removal. Only say "not installed" when there
@@ -1478,7 +1700,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
         // rewriting the current line collides with both. `quiet` silences the
         // harness's own restored/restart lines so this checklist is the single
         // source of narration; the prompt, which the user must see, still prints.
-        const result = await restoreHarness(ctx, home, harnessId, false, { quiet: true });
+        const result = await restoreAll(harnessId, false, { quiet: true });
 
         if (result.ok) {
           const touched = result.outcome === "restored" || result.outcome === "stripped";
@@ -1489,7 +1711,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
           // Delete this harness's data dir now that restore is confirmed, so
           // the backup only goes away once `off` has succeeded.
           const dir = HARNESS_DATA_DIR[harnessId];
-          if (dir) {
+          if (dir && !routingUnverified) {
             await removePath(path.join(home, dir));
             removedHarnessDirs.add(dir);
           }
@@ -1505,7 +1727,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
   } else {
     // Non-interactive: force-restore every harness without waiting.
     for (const harnessId of harnessIds) {
-      const result = await restoreHarness(ctx, home, harnessId, true);
+      const result = await restoreAll(harnessId, true);
       if (!result.ok) {
         offErrors.push(result.error);
         console.error(`Warning: failed to restore ${harnessId}: ${result.error.message}`);
@@ -1514,7 +1736,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     }
   }
 
-  if (offErrors.length === 0 && !harnessIds.includes(HARNESS.CODEX)) {
+  if (offErrors.length === 0 && !defaultIds.includes(HARNESS.CODEX)) {
     const defaultConfigPath = codexConfigPath(home);
     const dataDir = codexDataDir(home);
     try {
@@ -1542,20 +1764,31 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     process.exitCode = 1;
     return;
   }
+  printCustomConfigsLeft(customConfigsLeft);
 
-  // Codex catalog: keep it if codex `off` failed, or if the restored config
-  // still references the Fireworks catalog (otherwise `codex off` would 404).
+  // Codex catalog: keep it if codex `off` failed, or if any Codex config left
+  // on disk still references it (otherwise that Codex would 404). Every
+  // config names the same `~/.codex` catalog, so the custom-path configs
+  // uninstall restored (or found) count as well as the default one.
   const codexOffFailed = offErrors.some((error) => error.harnessId === HARNESS.CODEX);
   let removeCatalog = !codexOffFailed;
   if (removeCatalog) {
-    try {
-      const raw = await readFile(codexConfigPath(home), "utf8");
-      if (snapshotReferencesFireworksCatalog(raw)) {
-        removeCatalog = false;
-      }
-    } catch (error) {
-      if (error.code !== "ENOENT") {
-        throw error;
+    const codexConfigs = [codexConfigPath(home), ...codexCustomConfigPaths];
+    for (const configPath of codexConfigs) {
+      try {
+        const raw = await readFile(configPath, "utf8");
+        if (snapshotReferencesFireworksCatalog(raw)) {
+          removeCatalog = false;
+          break;
+        }
+      } catch (error) {
+        // A custom config may be gone or unreadable by now: an unreadable
+        // one might still reference the catalog, so keep it.
+        if (error.code !== "ENOENT") {
+          if (configPath === codexConfigPath(home)) throw error;
+          removeCatalog = false;
+          break;
+        }
       }
     }
   }

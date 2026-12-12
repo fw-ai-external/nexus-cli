@@ -6,7 +6,6 @@ import { reconcileHarnessConfigOnUpgrade } from "../keys/sync.mjs";
 import { reprobeKeyStorage } from "../keys/secret-store.mjs";
 import { resolveFireworksApiKeyValue } from "../keys/api-key.mjs";
 import { loadServerlessCatalog } from "../fireworks/models.mjs";
-import { codexConfigPath } from "../harnesses/codex/core.mjs";
 import { refreshCodexStockModels } from "../harnesses/codex/stock-models.mjs";
 import { reapplyClaudeKeyHelperOnUpgrade } from "../harnesses/claude/upgrade-reon.mjs";
 import { reapplyCodexOnUpgrade } from "../harnesses/codex/upgrade-reon.mjs";
@@ -38,7 +37,7 @@ export async function refreshModelSources(home) {
       : false,
     refreshListPriceCache({ force: true }),
     isEnabledFireworksHarness(harnesses, HARNESS.CODEX)
-      ? refreshCodexStockModels({ codexHome: path.dirname(codexConfigPath(home)), home })
+      ? refreshCodexStockModels()
       : false,
   ]);
   return { serverless, modelsDev, codex };

@@ -199,9 +199,9 @@ describe("the plan saved with the catalog cache", () => {
 
   it("reads the plan from NEXUS_TEST_PLAN_TIER in specs, never the network", async () => {
     await withEnv("NEXUS_TEST", "1", async () => {
-      await withEnv("NEXUS_TEST_PLAN_TIER", "PRO", async () => assert.deepEqual(await fetchNexusPlan("fw_test_key"), { catalogTier: "PRO", tier: "PRO", state: "ACTIVE" }));
+      await withEnv("NEXUS_TEST_PLAN_TIER", "PRO", async () => assert.deepEqual(await fetchNexusPlan("fw_test_key"), { catalogTier: "PRO", tier: "PRO", state: "ACTIVE", allowModelChoice: false }));
       await withEnv("NEXUS_TEST_PLAN_TIER", "UNAVAILABLE", async () => assert.equal(await fetchNexusPlan("fw_test_key"), null));
-      await withEnv("NEXUS_TEST_PLAN_TIER", "", async () => assert.deepEqual(await fetchNexusPlan("fw_test_key"), { catalogTier: "", tier: "", state: "" }));
+      await withEnv("NEXUS_TEST_PLAN_TIER", "", async () => assert.deepEqual(await fetchNexusPlan("fw_test_key"), { catalogTier: "", tier: "", state: "", allowModelChoice: false }));
     });
   });
 });

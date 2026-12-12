@@ -27,7 +27,6 @@ import {
   writeKeyStorageCache,
 } from "./storage-cache.mjs";
 import {
-  KEY_STORAGE_ENV,
   effectiveKeyStorageOverride,
   formatKeyStorageOverrideHint,
   readKeyStorageOverride,

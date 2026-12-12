@@ -1,9 +1,8 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fullFireworksResourceId } from "../../fireworks/model-id.mjs";
-
-const PI_SCOPES = ["@earendil-works", "@mariozechner"];
+import { PI_SCOPES, piPackageDirForBinary } from "./pi-version.mjs";
 
 function readJson(filePath) {
   try {
@@ -14,18 +13,14 @@ function readJson(filePath) {
 }
 
 /** The pi-coding-agent package directory behind `pi` on PATH. */
-function piPackageDir(env) {
+export function piPackageDir(env) {
   const names = process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi"] : ["pi"];
   for (const dir of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
     for (const name of names) {
       const candidate = path.join(dir, name);
       if (!existsSync(candidate)) continue;
-      let current = path.dirname(realpathSync(candidate));
-      for (let depth = 0; depth < 6; depth += 1) {
-        const name = readJson(path.join(current, "package.json"))?.name;
-        if (PI_SCOPES.some((scope) => name === `${scope}/pi-coding-agent`)) return current;
-        current = path.dirname(current);
-      }
+      const pkgDir = piPackageDirForBinary(candidate);
+      if (pkgDir) return pkgDir;
     }
   }
   return null;

@@ -13,12 +13,13 @@ import { MacKeychainAccessError } from "./macos-security.mjs";
 import { getLastKeyStoreUndecryptableError, getLastSecretReadError, getSecret } from "./secret-store.mjs";
 
 /**
- * Same lookup as `tryReadKeychainSecret` in api-key.mjs.
+ * Same lookup as `tryReadKeychainSecret` in api-key.mjs. `allowDepInstall`
+ * false never runs `npm install` to repair a missing keychain module.
  * @param {string} home
- * @param {{ fresh?: boolean }} [options]
+ * @param {{ fresh?: boolean, allowDepInstall?: boolean }} [options]
  */
-export async function readStoredFireworksKey(home, { fresh = false } = {}) {
-  const secret = (await getSecret(home, { fresh }))?.trim() ?? "";
+export async function readStoredFireworksKey(home, { fresh = false, allowDepInstall = true } = {}) {
+  const secret = (await getSecret(home, { fresh, allowDepInstall }))?.trim() ?? "";
   const error = getLastSecretReadError();
   if (!secret && error instanceof MacKeychainAccessError) throw error;
   return isFirePassKey(secret) ? "" : secret;
@@ -26,11 +27,18 @@ export async function readStoredFireworksKey(home, { fresh = false } = {}) {
 
 /**
  * For `nexus key export` and Claude apiKeyHelper / Codex credential export.
+ * `storedOnly` is how a harness fetches the key per session: it never runs
+ * `npm install` to repair a missing keychain module, which could keep that
+ * harness waiting with no bound.
  * @param {string} [home]
- * @param {{ storedOnly?: boolean, fresh?: boolean }} [opts] `fresh` skips this process's read cache.
+ * @param {{ storedOnly?: boolean, fresh?: boolean, readStored?: typeof readStoredFireworksKey }} [opts] `fresh` skips this process's read cache.
  */
-export async function exportFireworksApiKey(home = process.env.HOME ?? "", { storedOnly: _storedOnly = false, fresh = false } = {}) {
-  const fromKeychain = await readStoredFireworksKey(home, { fresh });
+export async function exportFireworksApiKey(home = process.env.HOME ?? "", {
+  storedOnly = false,
+  fresh = false,
+  readStored = readStoredFireworksKey,
+} = {}) {
+  const fromKeychain = await readStored(home, { fresh, allowDepInstall: !storedOnly });
   if (fromKeychain) {
     return fromKeychain;
   }

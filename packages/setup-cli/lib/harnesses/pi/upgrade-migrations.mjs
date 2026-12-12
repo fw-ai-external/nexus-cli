@@ -1,20 +1,126 @@
-import { isHarnessEnabled, readGlobalConfig } from "../../config/global-config.mjs";
+import { readdir, stat } from "node:fs/promises";
+import path from "node:path";
+
+import { readGlobalConfig } from "../../config/global-config.mjs";
 import { piPathsFor } from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
-import { piNexusProviderStatus, refreshPiCatalog } from "./core.mjs";
+import { readJsonIfExists } from "../../io/json.mjs";
+import { piNexusProviderStatus, readPiProfile, refreshPiCatalog } from "./core.mjs";
 import { readConfigFile } from "../opencode/nexus-plugin/ultrafast.mjs";
 import { installPiExtension, isPiExtensionStale, piExtensionDir } from "./nexus-extension.mjs";
 
+export async function backedUpPiSettingsPaths(home) {
+  const dir = piPathsFor({ home }).dataDir;
+  const names = await readdir(dir).catch(() => []);
+  const found = [];
+  for (const name of names) {
+    if (!/^settings-backup\.[0-9a-f]{16}\.json$/.test(name)) continue;
+    const fullPath = path.join(dir, name);
+    const stats = await stat(fullPath).catch(() => null);
+    if (!stats?.isFile()) continue;
+    const backup = await readJsonIfExists(fullPath).catch(() => ({}));
+    if (typeof backup?.filePath === "string" && path.isAbsolute(backup.filePath)) {
+      found.push(piPathsFor({ home, settingsPath: path.resolve(backup.filePath) }));
+    }
+  }
+  return found;
+}
+
+export async function managedAzurePiSettingsPaths(home) {
+  const profile = await readPiProfile(home).catch(() => ({}));
+  const found = [];
+  const coveredModels = new Set();
+  if (Array.isArray(profile?.managedAzureConfigs)) {
+    for (const entry of profile.managedAzureConfigs) {
+      if (typeof entry?.settingsPath === "string" && path.isAbsolute(entry.settingsPath)
+        && typeof entry?.modelsPath === "string" && path.isAbsolute(entry.modelsPath)) {
+        const resolvedModelsPath = path.resolve(entry.modelsPath);
+        const resolvedSettingsPath = path.resolve(entry.settingsPath);
+        coveredModels.add(resolvedModelsPath);
+        found.push({
+          ...piPathsFor({ home, settingsPath: resolvedSettingsPath }),
+          ...(typeof entry.authPath === "string" && path.isAbsolute(entry.authPath) ? { authPath: path.resolve(entry.authPath) } : {}),
+          modelsPath: resolvedModelsPath,
+          ...(typeof entry.dataDir === "string" && path.isAbsolute(entry.dataDir) ? { dataDir: path.resolve(entry.dataDir) } : {}),
+        });
+      }
+    }
+  }
+  if (Array.isArray(profile?.managedAzurePaths)) {
+    for (const modelsPath of profile.managedAzurePaths) {
+      if (typeof modelsPath === "string" && path.isAbsolute(modelsPath)) {
+        const resolvedModelsPath = path.resolve(modelsPath);
+        if (coveredModels.has(resolvedModelsPath)) continue;
+        found.push({
+          ...piPathsFor({ home, settingsPath: path.join(path.dirname(resolvedModelsPath), "settings.json") }),
+          modelsPath: resolvedModelsPath,
+        });
+      }
+    }
+  }
+  return found;
+}
+
 /**
- * Recompute an enabled Pi's Nexus model rows (see refreshPiCatalog).
+ * Recompute an enabled Pi's Nexus model rows (see refreshPiCatalog), checking
+ * the canonical config, recorded custom `--settings-path` configs, any custom
+ * configs with an active Nexus settings snapshot, and tracked managed Azure
+ * models paths.
  * @param {string} home
  * @returns {Promise<boolean>} true when Pi's config was updated
  */
 export async function refreshPiCatalogForHome(home) {
-  if (!home || !await isHarnessEnabled(home, HARNESS.PI)) {
+  if (!home) {
     return false;
   }
-  return refreshPiCatalog({ ...piPathsFor({ home }), home });
+  const defaultPaths = piPathsFor({ home });
+  const defaultDataDir = path.resolve(defaultPaths.dataDir);
+  const bySettings = new Map();
+  const candidates = [
+    defaultPaths,
+    ...await piUpgradePaths(home),
+    ...await managedAzurePiSettingsPaths(home),
+    ...await backedUpPiSettingsPaths(home),
+  ];
+  for (const paths of candidates) {
+    const key = path.resolve(paths.settingsPath);
+    const existing = bySettings.get(key);
+    if (!existing) {
+      bySettings.set(key, { ...paths });
+      continue;
+    }
+    const base = piPathsFor({ home, settingsPath: key });
+    if (paths.authPath && path.resolve(paths.authPath) !== path.resolve(base.authPath)
+      && path.resolve(existing.authPath || base.authPath) === path.resolve(base.authPath)) {
+      existing.authPath = paths.authPath;
+    }
+    if (paths.modelsPath && path.resolve(paths.modelsPath) !== path.resolve(base.modelsPath)
+      && path.resolve(existing.modelsPath || base.modelsPath) === path.resolve(base.modelsPath)) {
+      existing.modelsPath = paths.modelsPath;
+    }
+    if (paths.dataDir && path.resolve(paths.dataDir) !== defaultDataDir
+      && path.resolve(existing.dataDir || defaultDataDir) === defaultDataDir) {
+      existing.dataDir = paths.dataDir;
+    }
+  }
+  const pathsList = [...bySettings.values()];
+  let changed = false;
+  let firstError = null;
+  for (const paths of pathsList) {
+    try {
+      if (await refreshPiCatalog({ ...paths, home })) {
+        changed = true;
+      }
+    } catch (error) {
+      if (!firstError || error?.code === "PI_PROJECT_TRUST_REVOKED") {
+        firstError = error;
+      }
+    }
+  }
+  if (firstError) {
+    throw firstError;
+  }
+  return changed;
 }
 
 /**

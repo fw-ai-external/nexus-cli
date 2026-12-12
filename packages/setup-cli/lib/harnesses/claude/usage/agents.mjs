@@ -1,13 +1,12 @@
 /**
  * Claude Code subagent discovery + labeling for the live usage agent picker.
- * Kept out of usage.mjs so the billing/report module stays under 1k lines.
+ * Kept out of report.mjs so the billing/report module stays focused.
  */
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { sanitize } from "../../../ui/sanitize.mjs";
-import { formatUsageCachePct } from "./format.mjs";
 import {
   findSubagentLogs,
   usageReportFromText,
@@ -80,7 +79,7 @@ export function formatSubagentLabel(id, meta = {}) {
  * @param {string} subagentPath absolute `agent-<id>.jsonl` path
  * @returns {Promise<{ name: string, description: string, parentId: string, depth: number }>}
  */
-export async function readSubagentMeta(subagentPath) {
+async function readSubagentMeta(subagentPath) {
   const empty = { name: "", description: "", parentId: "", depth: 0 };
   const metaPath = subagentPath.replace(/\.jsonl$/, ".meta.json");
   let raw;
@@ -293,5 +292,3 @@ export async function listSessionAgents(sessionPath) {
   }
   return agents;
 }
-
-export { formatUsageCachePct };

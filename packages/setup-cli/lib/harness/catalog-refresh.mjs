@@ -1,26 +1,19 @@
 /**
- * Shared re-`on` refresh policy for Nexus-managed picker catalogs.
- *
- * Every harness stores its catalog in its own format — a JSON catalog file
- * (codex), provider model maps (opencode / copilot CLI), SQLite rows (copilot app),
- * Electron-state arrays (vscode, cursor), a models.json provider block (pi) —
- * but the refresh POLICY is one:
+ * Shared re-`on` refresh policy for Nexus-managed picker catalogs. Each
+ * harness stores its catalog in its own format, but the policy is one:
  *
  *   1. prune ids the provider no longer serves,
  *   2. keep gateway specials (the synthesized `auto` mix, FireRouter paths,
  *      per the caller's keepUnserved predicate),
  *   3. register newly served ids,
  *   4. re-render fresh metadata (price, context window, display name) for kept
- *      rows — the caller does this when applying the plan.
+ *      rows (the caller does this when applying the plan).
  *
- * Harnesses plug in their own parsing (how currentIds are read out of their
- * storage format, normalized into the same id space as freshIds) and their own
- * row building (how added/kept ids become storage rows); this module owns only
- * the id-set plan so all harnesses follow the same interface.
- *
- * {@link planModelList} applies the whole policy (fresh install, refresh,
- * unavailable catalog, the selected model); harnesses should call it rather
- * than branch themselves, and keep only the translation to their storage.
+ * This module owns only the id-set plan: harnesses read currentIds out of
+ * their storage (normalized into the same id space as freshIds) and build
+ * rows from added/kept ids. They should call {@link planModelList}, which
+ * applies the whole policy (fresh install, refresh, unavailable catalog, the
+ * selected model), rather than branch themselves.
  *
  * @param {object} args
  * @param {string[]} args.currentIds ids currently registered (normalized)

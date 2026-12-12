@@ -6,6 +6,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { grpcWebCall, pbDecode, pbField, pbString, pbStringAt } from "../auth/grpc-web.mjs";
 import { readJsonIfExists, writeJson } from "../io/json.mjs";
+import { ensurePrivateParent } from "../io/private-files.mjs";
 
 /**
  * This machine's fw_ key, made through the control plane's gRPC-web surface
@@ -421,14 +422,16 @@ export function mintedKeyStatePath(home) {
  */
 export async function writeMintedKeyState(home, { keyId, userName, displayName, apiKey = "", expiresAt = "" }) {
   const expiresAtIso = parseKeyExpireTime(expiresAt);
-  await writeJson(mintedKeyStatePath(home), {
+  const statePath = mintedKeyStatePath(home);
+  ensurePrivateParent(statePath, { root: path.join(home, ".nexus") });
+  await writeJson(statePath, {
     keyId,
     userName,
     displayName,
     createdAt: new Date().toISOString(),
     ...(expiresAtIso ? { expiresAt: expiresAtIso } : {}),
     ...(apiKey ? { keyFingerprint: apiKeyFingerprint(apiKey) } : {}),
-  });
+  }, { mode: 0o600 });
 }
 
 /**

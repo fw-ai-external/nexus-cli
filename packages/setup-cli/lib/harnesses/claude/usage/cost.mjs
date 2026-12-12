@@ -23,7 +23,7 @@ export function sumCosts(costs) {
 }
 
 /** New zero-valued usage totals. */
-export function emptyUsage() {
+function emptyUsage() {
   return {
     input: 0,
     cacheWrite5m: 0,

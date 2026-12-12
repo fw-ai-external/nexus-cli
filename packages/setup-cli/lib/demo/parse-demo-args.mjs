@@ -114,8 +114,6 @@ export function parseDemoArgs(rest, ctx, { deprecated = false } = {}) {
   ctx.promptFile = "";
   ctx.leftModel = "";
   ctx.rightModel = "";
-  ctx.challenger = "";
-  ctx.anthropicModel = "";
   ctx.noOpen = false;
   ctx.out = "";
   ctx.yes = false;
@@ -145,23 +143,11 @@ export function parseDemoArgs(rest, ctx, { deprecated = false } = {}) {
     if (arg === "--prompt-file") {
       ctx.promptFile = requireValue(arg, next); i += 1; continue;
     }
-    if (arg === "--left-model") {
+    if (arg === "--left-model" || arg === "--anthropic-model") {
       ctx.leftModel = requireValue(arg, next); i += 1; continue;
     }
-    if (arg === "--right-model") {
-      ctx.rightModel = requireValue(arg, next);
-      ctx.challenger = ctx.rightModel;
-      i += 1; continue;
-    }
-    if (arg === "--challenger") {
-      ctx.challenger = requireValue(arg, next);
-      ctx.rightModel = ctx.challenger;
-      i += 1; continue;
-    }
-    if (arg === "--anthropic-model") {
-      ctx.anthropicModel = requireValue(arg, next);
-      ctx.leftModel = ctx.anthropicModel;
-      i += 1; continue;
+    if (arg === "--right-model" || arg === "--challenger") {
+      ctx.rightModel = requireValue(arg, next); i += 1; continue;
     }
     if (arg === "--out") {
       ctx.out = requireValue(arg, next); i += 1; continue;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -136,6 +137,44 @@ describe("Codex Ultra-fast install gate", () => {
     assert.equal(await codexUltrafastInstall({ env: {}, version: async () => "0.170.0" }), null);
     assert.equal(await codexUltrafastInstall({ env: {}, version: async () => { throw new Error("no codex"); } }), null);
     assert.equal(await codexUltrafastInstall({ env: { NEXUS_CODEX_ULTRAFAST: "0" }, version: async () => "0.172.0" }), null);
+  });
+
+  it("gates both install and upgrade on the trusted Codex selected by PATH", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHomeEnv("codex-ultrafast-path-", async (fixture) => {
+      const home = await realpath(fixture);
+      t.mock.method(os, "userInfo", () => ({ homedir: home }));
+      const newer = path.join(home, ".local", "bin");
+      const older = path.join(home, ".npm-global", "bin");
+      for (const [dir, version] of [[newer, "0.172.0"], [older, "0.170.0"]]) {
+        await mkdir(dir, { recursive: true, mode: 0o755 });
+        await writeFile(path.join(dir, "codex"), `#!/bin/sh\necho "codex-cli ${version}"\n`, { mode: 0o755 });
+      }
+      const alias = path.join(home, "alias");
+      await mkdir(alias);
+      await symlink(path.join(newer, "codex"), path.join(alias, "codex"));
+
+      const saved = { PATH: process.env.PATH, NEXUS_TEST: process.env.NEXUS_TEST, NEXUS_DETECT_LOGIN_SHELL: process.env.NEXUS_DETECT_LOGIN_SHELL };
+      delete process.env.NEXUS_TEST;
+      process.env.NEXUS_DETECT_LOGIN_SHELL = "0";
+      try {
+        process.env.PATH = older;
+        assert.equal(await codexUltrafastInstall(), null);
+        assert.equal(await codexUltrafastReonReason('model = "auto"\n'), "");
+        process.env.PATH = alias;
+        assert.equal((await codexUltrafastInstall())?.serverPath, codexUltrafastServerPath());
+        assert.equal(await codexUltrafastReonReason('model = "auto"\n'), CODEX_ULTRAFAST_NOTE);
+        process.env.PATH = home;
+        assert.equal(await codexUltrafastInstall(), null);
+        const moved = patchCodexUltrafastRaw("", OPTIONS);
+        assert.equal(await codexUltrafastReonReason(moved), CODEX_ULTRAFAST_MOVED_NOTE);
+        assert.equal((await codexUltrafastInstall({ existing: true }))?.serverPath, codexUltrafastServerPath());
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
   });
 });
 
@@ -413,21 +452,21 @@ describe("Codex Ultra-fast after an upgrade", () => {
     assert.ok(existsSync(codexUltrafastServerPath()), "the server script ships where Codex is pointed");
     await withVersion("0.171.0", async () => {
       const moved = patchCodexUltrafastRaw("", { ...OPTIONS, serverPath: "/old/install/mods/codex-ultrafast/statusline-server.mjs" });
-      assert.equal(await codexUltrafastReonReason(moved, "/home/example"), CODEX_ULTRAFAST_MOVED_NOTE);
+      assert.equal(await codexUltrafastReonReason(moved), CODEX_ULTRAFAST_MOVED_NOTE);
       const current = patchCodexUltrafastRaw("", { ...OPTIONS, serverPath: codexUltrafastServerPath() });
-      assert.equal(await codexUltrafastReonReason(current, "/home/example"), "");
+      assert.equal(await codexUltrafastReonReason(current), "");
       const uncached = patchCodexUltrafastRaw("", { ...OPTIONS, serverPath: codexUltrafastServerPath(), cacheFile: "" });
-      assert.equal(await codexUltrafastReonReason(uncached, "/home/example"), CODEX_ULTRAFAST_MOVED_NOTE, "an older on's footer moves its cache out of the pet folder");
+      assert.equal(await codexUltrafastReonReason(uncached), CODEX_ULTRAFAST_MOVED_NOTE, "an older on's footer moves its cache out of the pet folder");
     });
   });
 
   it("adds the footer for a supported Codex unless the config rules it out", async () => {
     await withVersion("0.171.0", async () => {
-      assert.equal(await codexUltrafastReonReason('model = "auto"\n', "/home/example"), CODEX_ULTRAFAST_NOTE);
-      assert.equal(await codexUltrafastReonReason('[tui]\nstatus_line_provider = { server = "mine", tool = "x" }\n', "/home/example"), "");
+      assert.equal(await codexUltrafastReonReason('model = "auto"\n'), CODEX_ULTRAFAST_NOTE);
+      assert.equal(await codexUltrafastReonReason('[tui]\nstatus_line_provider = { server = "mine", tool = "x" }\n'), "");
     });
     await withVersion("0.170.0", async () => {
-      assert.equal(await codexUltrafastReonReason('model = "auto"\n', "/home/example"), "");
+      assert.equal(await codexUltrafastReonReason('model = "auto"\n'), "");
     });
   });
 });

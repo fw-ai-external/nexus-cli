@@ -1,4 +1,4 @@
-/** @typedef {"" | "claude" | "claude-desktop" | "opencode" | "codex" | "pi" | "cursor" | "vscode" | "copilot-app" | "copilot-cli" | "deepseek" | "hermes"} HarnessArg */
+/** @typedef {"" | "claude" | "claude-desktop" | "opencode" | "codex" | "pi" | "cursor" | "vscode" | "copilot-app" | "copilot-cli" | "deepseek" | "hermes" | "factory"} HarnessArg */
 
 export const HARNESS = Object.freeze({
   CLAUDE: "claude",
@@ -19,6 +19,8 @@ export const HARNESS = Object.freeze({
   COPILOT_CLI: "copilot-cli",
   DEEPSEEK: "deepseek",
   HERMES: "hermes",
+  // Factory Droid (the `droid` CLI and the Factory desktop app).
+  FACTORY: "factory",
 });
 
 export const HARNESSES = Object.freeze(Object.values(HARNESS));
@@ -34,6 +36,8 @@ export const HARNESSES = Object.freeze(Object.values(HARNESS));
 export const HARNESS_ALIASES = Object.freeze({
   chatgpt: HARNESS.CODEX,
   grok: HARNESS.CURSOR,
+  // Factory's CLI is `droid`, so `nexus droid` works too.
+  droid: HARNESS.FACTORY,
 });
 
 /**
@@ -56,6 +60,7 @@ export const HARNESS_COMMANDS = Object.freeze([
   { command: "copilot-cli", name: "GitHub Copilot CLI" },
   { command: "deepseek", name: "DeepSeek Harness (dsh)" },
   { command: "hermes", name: "Hermes Agent" },
+  { command: "factory", name: "Factory Droid" },
 ].map(Object.freeze));
 
 /**
@@ -68,13 +73,14 @@ export function resolveHarnessAlias(token) {
   return HARNESS_ALIASES[token] ?? token;
 }
 
-/** Codex, OpenCode, Pi, DeepSeek Harness, and Hermes Agent — file-based configs (literal or legacy env ref). */
+/** Codex, OpenCode, Pi, DeepSeek Harness, Hermes Agent, and Factory Droid — file-based configs (literal or legacy env ref). */
 export const FILE_CONFIG_HARNESS_IDS = Object.freeze([
   HARNESS.CODEX,
   HARNESS.OPENCODE,
   HARNESS.PI,
   HARNESS.DEEPSEEK,
   HARNESS.HERMES,
+  HARNESS.FACTORY,
 ]);
 
 export const FILE_CONFIG_HARNESS_SET = new Set(FILE_CONFIG_HARNESS_IDS);

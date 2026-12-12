@@ -120,6 +120,47 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.8 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.8");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.8/);
+    assert.match(formatted, /Also improved:/);
+    assert.deepEqual(release, {
+      version: "0.12.8",
+      highlights: [
+        "New: `nexus factory` (or `nexus droid`) connects Factory Droid (the `droid` CLI and the Factory desktop app) with Nexus Auto as the default. Choose models in Droid with `/model`. On supported installs, Droid reads your key from Nexus's key store.",
+        "VS Code Copilot: Fireworks models now show an Effort Level picker, starting on high. Nexus updates your VS Code setup when it updates. If VS Code was open, quit it and run the command the update showed (`nexus vscode`, with `--vscode-path` for a profile elsewhere).",
+        "Catalog: Pro and Teams plans that allow model choice now see the Fireworks coding models and Auto routers instead of Nexus Auto only.",
+        "Claude Code on Windows: Opt in with `NEXUS_CLAUDE_KEY_HELPER=1` to keep your Fireworks API key out of `settings.json`, matching macOS and Linux.",
+      ],
+      improvements: [
+        "Claude Desktop: `nexus login` updates Claude Desktop's token across key renewals even after Desktop rewrites its settings file. Quit and reopen Claude Desktop to pick up the updated token.",
+        "DeepSeek Harness: Nexus stores its provider settings and key in a dedicated `~/.dsh/nexus/profiles/nexus/` profile so other profiles do not inherit them. Open it with `nexus deepseek launch` (pass `--config-path` if you used one). If you previously set up DeepSeek with an unrecorded `--data-dir`, run `nexus deepseek on` with that `--data-dir` to migrate; if a backup is missing, remove stale keys from the old shared settings and rotate them.",
+        "Pi: Nexus requires Pi's per-project trust protection before keeping or saving your Fireworks key. Existing Pi connections that fail the check are disconnected on update or key refresh; update Pi, enable project trust, and run `nexus pi on` to reconnect.",
+        "OpenCode: consolidated rating into a single `/rate` command (removing `/rate-good` and `/rate-bad`) to match Claude Code and Pi.",
+        "Codex: the picker reads bundled models from a trusted install without signing in, and falls back to the cached or default list if discovery fails.",
+        "Uninstall: `nexus uninstall` restores recorded custom configs for Factory Droid and Hermes and names other recorded custom configs still routed through Fireworks.",
+        "Security and reliability: hardened `~/.nexus` and OpenCode backup restores against symlink attacks, preserved saved POSIX permissions when restoring regular Claude Code, Codex, and OpenCode configs, and clarified that the default shell installer does not require Git.",
+      ],
+    });
+    const heading = formatted.indexOf("\nAlso improved:\n");
+    assert.ok(heading > 0, "rendered notes have an Also improved heading");
+    for (const item of release.highlights) {
+      const at = formatted.indexOf(`\u2022 ${item}`);
+      assert.ok(at > 0 && at < heading, `highlight renders above Also improved: ${item}`);
+    }
+    for (const item of release.improvements) {
+      assert.ok(formatted.indexOf(`\u2022 ${item}`) > heading, `improvement renders below Also improved: ${item}`);
+    }
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.7", "0.12.8").map((entry) => entry.version), ["0.12.8"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.7 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.7");

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { mkdir, readFile, rm } from "node:fs/promises";
 
+import { findCommand } from "../../harness/detect.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 import { installedCodexVersion } from "./stock-models.mjs";
@@ -50,21 +51,27 @@ export function codexUltrafastEnabled(version, env = process.env) {
   return Boolean(version) && compareVersions(version, CODEX_ULTRAFAST_MIN_VERSION) >= 0;
 }
 
+async function pathCodexVersion({ env }) {
+  if (env.NEXUS_TEST === "1") return installedCodexVersion({ env });
+  const command = findCommand("codex", { env });
+  return command ? installedCodexVersion({ env, command }) : "";
+}
+
 /**
  * The `ultrafast` routing option for `on`, or null when this Codex doesn't get
- * the footer. Reads the installed Codex version (a short `codex --version`).
- * @param {{ env?: NodeJS.ProcessEnv, home?: string, version?: (options: object) => Promise<string>, execPath?: string }} [options]
+ * the footer. An unknown version can retain a Nexus footer but not add one.
+ * @param {{ env?: NodeJS.ProcessEnv, version?: (options: object) => Promise<string>, execPath?: string, existing?: boolean }} [options]
  * @returns {Promise<{ nodePath: string, serverPath: string } | null>}
  */
-export async function codexUltrafastInstall({ env = process.env, home, version = installedCodexVersion, execPath = process.execPath } = {}) {
+export async function codexUltrafastInstall({ env = process.env, version = pathCodexVersion, execPath = process.execPath, existing = false } = {}) {
   if (env.NEXUS_CODEX_ULTRAFAST === "0") return null;
   let installed = "";
   try {
-    installed = await version({ env, home });
+    installed = await version({ env });
   } catch {
     installed = "";
   }
-  if (!codexUltrafastEnabled(installed, env)) return null;
+  if (!codexUltrafastEnabled(installed, env) && !(existing && !installed)) return null;
   return { nodePath: execPath, serverPath: codexUltrafastServerPath() };
 }
 

@@ -98,11 +98,11 @@ describe("configure to harness on propagation", () => {
     const onResult = await runFireconnect(["deepseek", "on"], { HOME: home, FIREWORKS_API_KEY: "" });
     assert.equal(onResult.code, 0);
 
-    const settings = await readFile(path.join(home, ".dsh/settings.yaml"), "utf8");
-    assert.match(settings, /apiKeyEnv: FIREWORKS_API_KEY/);
+    const settings = await readFile(path.join(home, ".dsh/nexus/profiles/nexus/cordis.patch.yml"), "utf8");
+    assert.match(settings, /apiKeyEnv: NEXUS_DSH_FIREWORKS_API_KEY/);
     assert.match(settings, /baseURL: https:\/\/api\.fireworks\.ai\/inference\/v1/);
-    const credentials = await readFile(path.join(home, ".dsh/.credentials.yaml"), "utf8");
-    assert.match(credentials, /FIREWORKS_API_KEY: fw_test_key_12345/);
+    const credentials = await readFile(path.join(home, ".dsh/nexus/profiles/nexus/.credentials.yaml"), "utf8");
+    assert.match(credentials, /NEXUS_DSH_FIREWORKS_API_KEY: fw_test_key_12345/);
   });
 
   it("deepseek on fails with guidance when configure stored no key", async () => {

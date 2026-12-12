@@ -24,7 +24,6 @@ const DEFAULTS = {
   leftModel: "opus",
   rightModel: "glm-fast-latest",
   matchupPresetId: "subscription-vs-fireworks",
-  out: "./nexus-demo",
 };
 
 function state(overrides = {}) {
@@ -107,7 +106,7 @@ test("applyKey: s swaps models on confirm", () => {
   assert.equal(s.leftModel, "glm-fast-latest");
   assert.equal(s.rightModel, "opus");
   assert.equal(s.matchupIndex, CUSTOM_MATCHUP_INDEX);
-  assert.equal(formResult(s, { defaults: DEFAULTS }).matchupPresetId, "custom");
+  assert.equal(formResult(s).matchupPresetId, "custom");
 });
 
 test("applyKey: confirm b goes back to game step", () => {
@@ -128,7 +127,7 @@ test("formResult: custom matchup preset id preserved", () => {
   s = applyKey(s, "enter");
   s = applyKey(s, "enter");
   s = applyKey(s, "enter");
-  const r = formResult(s, { defaults: DEFAULTS });
+  const r = formResult(s);
   assert.equal(r.matchupPresetId, "custom");
 });
 
@@ -136,7 +135,7 @@ test("applyKey: confirm enter finishes", () => {
   let s = advanceToConfirm(state());
   s = applyKey(s, "enter");
   assert.equal(s.done, true);
-  const r = formResult(s, { defaults: DEFAULTS });
+  const r = formResult(s);
   assert.equal(r.prompt, "tetris");
   assert.equal(r.leftModel, "opus");
   assert.equal(r.matchupPresetId, "subscription-vs-fireworks");
@@ -156,18 +155,18 @@ test("formResult: custom prompt preserved", () => {
   }
   s = applyKey(s, "enter");
   s = applyKey(s, "enter");
-  const r = formResult(s, { defaults: DEFAULTS });
+  const r = formResult(s);
   assert.equal(r.prompt, "build timer");
   assert.equal(r.promptSource, "literal");
 });
 
 test("renderFormLines: uses consistent 3-step numbering", () => {
-  const matchup = renderFormLines(state(), { cols: 100 }).join("\n");
+  const matchup = renderFormLines(state()).join("\n");
   assert.match(matchup, /1\/3 · Pick models/);
   assert.match(matchup, /Model A:/);
-  const game = renderFormLines(advanceToGame(state()), { cols: 100 }).join("\n");
+  const game = renderFormLines(advanceToGame(state())).join("\n");
   assert.match(game, /2\/3 · Pick a challenge/);
-  const confirm = renderFormLines(advanceToConfirm(state()), { cols: 100 }).join("\n");
+  const confirm = renderFormLines(advanceToConfirm(state())).join("\n");
   assert.match(confirm, /3\/3 · Confirm/);
   assert.match(confirm, /Nexus CLI Claude setup/);
 });

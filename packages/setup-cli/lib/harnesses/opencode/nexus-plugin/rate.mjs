@@ -24,8 +24,8 @@ import {
   remapRetiredFireworksProviderId,
 } from "./ultrafast.mjs";
 
-const OPENCODE_RETRY_COMMAND = "/rate-good or /rate-bad";
-const OPENCODE_REASON_RETRY_COMMAND = "/rate-good <reason> or /rate-bad <reason>";
+const OPENCODE_RETRY_COMMAND = "/rate good or /rate bad";
+const OPENCODE_REASON_RETRY_COMMAND = "/rate good <reason> or /rate bad <reason>";
 
 function fireworksKeyOrEmpty(value) {
   return typeof value === "string" && value.trim().startsWith("fw_") ? value.trim() : "";

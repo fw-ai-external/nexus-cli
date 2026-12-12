@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {
   assertRequestedModelsServable,
   assertRequestedModelServable,
-  isModelIdValidationApplicable,
 } from "../../lib/fireworks/model-servability.mjs";
+import { isModelIdValidationApplicable } from "../../lib/fireworks/model-access.mjs";
 import { cacheServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 import { mockServerlessModel } from "../helpers.mjs";
 
@@ -220,49 +220,6 @@ describe("model-servability assertRequestedModelsServable", () => {
       assert.equal(fetchCount, 1, "catalog fetched once for the whole batch");
     } finally {
       globalThis.fetch = previousFetch;
-    }
-  });
-});
-
-
-describe("model-servability probeModelServable", () => {
-  it("404 means retired; 200/429/other-4xx means it serves", async () => {
-    const { probeModelServable } = await import("../../lib/fireworks/model-servability.mjs");
-    const prev = process.env.NEXUS_TEST;
-    delete process.env.NEXUS_TEST;
-    try {
-      assert.equal(await probeModelServable("retired", "key", { fetchImpl: async () => new Response("Model not found", { status: 404 }) }), false);
-      assert.equal(await probeModelServable("live", "key", { fetchImpl: async () => new Response("{}", { status: 200 }) }), true);
-      assert.equal(await probeModelServable("limited", "key", { fetchImpl: async () => new Response("{}", { status: 429 }) }), true);
-    } finally {
-      if (prev !== undefined) process.env.NEXUS_TEST = prev;
-    }
-  });
-
-  it("network failure keeps the model (fail-open); NEXUS_TEST gates real calls", async () => {
-    const { probeModelServable } = await import("../../lib/fireworks/model-servability.mjs");
-    assert.equal(await probeModelServable("anything", "key", { fetchImpl: () => { throw new Error("must not be called"); } }), true);
-    const prev = process.env.NEXUS_TEST;
-    delete process.env.NEXUS_TEST;
-    try {
-      assert.equal(await probeModelServable("m", "key", { fetchImpl: async () => { throw new Error("offline"); } }), true);
-    } finally {
-      if (prev !== undefined) process.env.NEXUS_TEST = prev;
-    }
-  });
-
-  it("servableModels filters in parallel, order-preserving", async () => {
-    const { servableModels } = await import("../../lib/fireworks/model-servability.mjs");
-    const prev = process.env.NEXUS_TEST;
-    delete process.env.NEXUS_TEST;
-    try {
-      const statuses = { a: 200, b: 404, c: 200 };
-      const out = await servableModels(["a", "b", "c"], "key", {
-        fetchImpl: async (url, init) => new Response("", { status: statuses[JSON.parse(init.body).model] }),
-      });
-      assert.deepEqual(out, ["a", "c"]);
-    } finally {
-      if (prev !== undefined) process.env.NEXUS_TEST = prev;
     }
   });
 });

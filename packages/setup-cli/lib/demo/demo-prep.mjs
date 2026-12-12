@@ -5,7 +5,7 @@
 
 import { resolveFireworksApiKey } from "../keys/harness-api-key.mjs";
 import { warmServerlessPricingCache } from "../fireworks/models.mjs";
-import { CUSTOM_DEMO_PROMPT_ID, resolvePrompt, DEMO_PRESETS } from "./presets.mjs";
+import { CUSTOM_DEMO_PROMPT_ID, resolvePrompt } from "./presets.mjs";
 import { runSetupForm } from "./setup-form.mjs";
 import {
   defaultLeftModel,
@@ -26,14 +26,13 @@ import { saveDemoPreferences } from "./demo-preferences.mjs";
 export { FIRECONNECT_REQUIRED_MSG } from "./demo-readiness.mjs";
 
 export function normalizeOptions(ctx) {
-  const leftModel = ctx.leftModel || ctx.anthropicModel || ctx.main || defaultLeftModel();
-  const rightModel = ctx.rightModel || ctx.challenger || defaultRightModel();
+  const leftModel = ctx.leftModel || ctx.main || defaultLeftModel();
+  const rightModel = ctx.rightModel || defaultRightModel();
   return {
     prompt: ctx.prompt,
     promptFile: ctx.promptFile,
     leftModel,
     rightModel,
-    challenger: rightModel,
     out: ctx.out || "./nexus-demo",
     noOpen: ctx.noOpen,
     json: ctx.json,
@@ -114,12 +113,10 @@ export async function prepareDemoRun({
         promptSource: prompt?.source ?? "preset",
         promptPresetId: prompt?.presetId || wizardDefaults.promptPresetId,
         promptText: prompt?.rawPrompt ?? prompt?.prompt ?? "",
-        promptTitle: prompt?.title ?? DEMO_PRESETS[wizardDefaults.promptPresetId]?.title ?? "Demo",
         leftModel: options.leftModel,
         rightModel: options.rightModel,
         matchupPresetId: wizardDefaults.matchupPresetId,
         slotMapping: readiness.mapping,
-        out: options.out,
       },
       stdin,
       stdout,
@@ -127,7 +124,6 @@ export async function prepareDemoRun({
 
     options.leftModel = chosen.leftModel;
     options.rightModel = chosen.rightModel;
-    options.challenger = chosen.rightModel;
     prompt = chosen.promptSource === "literal"
       ? await resolvePrompt({ custom: chosen.prompt })
       : await resolvePrompt({ prompt: chosen.prompt });
@@ -142,7 +138,6 @@ export async function prepareDemoRun({
     }
 
     return {
-      fwKey,
       options,
       prompt,
       leftLabel: demoModelLabel(options.leftModel),
@@ -175,7 +170,6 @@ export async function prepareDemoRun({
     : await resolvePrompt({ prompt: options.prompt, promptFile: options.promptFile });
 
   return {
-    fwKey,
     options,
     prompt,
     leftLabel: demoModelLabel(options.leftModel),
