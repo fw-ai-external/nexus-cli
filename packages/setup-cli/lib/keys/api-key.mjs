@@ -173,6 +173,9 @@ const HARNESS_KEY_SOURCE = {
   pi: {
     readsFrom: "literal key in auth.json",
   },
+  omp: {
+    readsFrom: "literal apiKey in models.yml",
+  },
   deepseek: {
     readsFrom: "the Nexus DeepSeek profile's credential store",
   },

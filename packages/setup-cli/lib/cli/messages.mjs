@@ -245,6 +245,10 @@ export function printPiRestartHint() {
   printSessionRestartHint("Pi");
 }
 
+export function printOmpRestartHint() {
+  printSessionRestartHint("omp");
+}
+
 export function printDeepseekRestartHint({ launch = false, flags = "", manualFlags = [] } = {}) {
   if (manualFlags.length) {
     printRestartHint(`To open the Nexus profile, run nexus deepseek launch with the same ${manualFlags.join(" and ")} option(s) used to connect.`);

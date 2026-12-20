@@ -22,7 +22,7 @@ import { AUTO_PROVIDER_KEYS } from "../keys/auto-provider-keys.mjs";
 
 // Codex has its own upgrade re-`on` (codex/upgrade-reon.mjs), and Claude
 // Desktop's shim reads the saved keys live, so neither is listed.
-const TARGETS = [HARNESS.CLAUDE, HARNESS.OPENCODE, HARNESS.PI, HARNESS.COPILOT_CLI, HARNESS.DEEPSEEK, HARNESS.VSCODE];
+const TARGETS = [HARNESS.CLAUDE, HARNESS.OPENCODE, HARNESS.PI, HARNESS.OMP, HARNESS.COPILOT_CLI, HARNESS.DEEPSEEK, HARNESS.VSCODE];
 
 /** "A", "A and B", "A, B and C". */
 function joinLabels(labels) {

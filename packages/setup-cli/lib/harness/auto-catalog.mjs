@@ -91,8 +91,9 @@ export async function ensureAutoCatalogEntry(harnessId, home, opts = {}) {
     case HARNESS.CLAUDE:
     case HARNESS.DEEPSEEK:
     case HARNESS.PI:
-      // Claude and Pi are separately handled (Pi by refreshPiCatalog);
-      // DeepSeek has no catalog.
+    case HARNESS.OMP:
+      // Claude, Pi, and omp are separately handled (Pi by refreshPiCatalog;
+      // omp writes Auto into models.yml on every `on`); DeepSeek has no catalog.
       return false;
     case HARNESS.OPENCODE:
     case HARNESS.CODEX:

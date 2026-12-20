@@ -11,6 +11,7 @@ const HARNESS_LABELS = {
   opencode: "OpenCode",
   codex: "Codex",
   pi: "Pi",
+  omp: "Oh My Pi (omp)",
   cursor: "Cursor",
   vscode: "VS Code",
   "copilot-app": "Copilot app",
