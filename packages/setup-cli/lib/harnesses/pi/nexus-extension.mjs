@@ -41,10 +41,13 @@ const EXTENSION_FILES = [
 /** Pi runs this code on launch: only its owner may change the folder. */
 const PI_EXTENSION_DIR_MODE = 0o700;
 
-/** `~/.pi/agent/extensions/fireworks-nexus` for the settings.json at `settingsPath`. */
-export function piExtensionDir(settingsPath) {
-  return path.join(path.dirname(settingsPath), "extensions", PI_EXTENSION_DIRNAME);
+/** `<agent dir>/extensions/fireworks-nexus` for a harness's config/settings file. */
+export function nexusExtensionDir(configPath) {
+  return path.join(path.dirname(configPath), "extensions", PI_EXTENSION_DIRNAME);
 }
+
+/** `~/.pi/agent/extensions/fireworks-nexus` for the settings.json at `settingsPath`. */
+export const piExtensionDir = nexusExtensionDir;
 
 /** The deepest part of `dir` that exists (a symlink counts, even a dangling one); Nexus creates the rest. */
 function deepestExisting(dir) {
@@ -120,7 +123,7 @@ function isInside(parent, child) {
 }
 
 /**
- * Whether Nexus may put code Pi auto-loads at the extension folder: no one
+ * Whether Nexus may put code a harness auto-loads at the extension folder: no one
  * else can rename or replace any folder on the way to it, so nobody else can
  * put their own code where Pi loads it. Fails closed (no extension, no footer
  * line) whenever that can't be shown.
@@ -137,7 +140,8 @@ function isInside(parent, child) {
  * @param {string} settingsPath
  * @param {{ platform?: string, uid?: number, home?: string }} [system] for tests
  */
-export function arePiExtensionParentsPrivate(settingsPath, system = {}) {
+export function areNexusExtensionParentsPrivate(configPath, system = {}) {
+  const settingsPath = configPath;
   const platform = system.platform ?? process.platform;
   const extensions = path.join(path.resolve(path.dirname(settingsPath)), "extensions");
   try {
@@ -171,14 +175,14 @@ export function arePiExtensionParentsPrivate(settingsPath, system = {}) {
  * @param {string} settingsPath
  * @param {{ explain?: boolean }} [options] say why a refused copy was skipped
  */
-export async function installPiExtension(settingsPath, { explain = false } = {}) {
-  if (!arePiExtensionParentsPrivate(settingsPath)) {
+export async function installNexusExtension(configPath, { explain = false, harnessName = "Pi" } = {}) {
+  if (!areNexusExtensionParentsPrivate(configPath)) {
     if (explain || process.env.NEXUS_DEBUG === "1") {
-      process.stderr.write(`Skipped Pi's footer extension: ${piExtensionDir(settingsPath)} isn't in a folder only you can change.\n`);
+      process.stderr.write(`Skipped ${harnessName}'s footer extension: ${nexusExtensionDir(configPath)} isn't in a folder only you can change.\n`);
     }
     return false;
   }
-  return installOwnedDir(piExtensionDir(settingsPath), EXTENSION_ASSET_DIR, EXTENSION_FILES, {
+  return installOwnedDir(nexusExtensionDir(configPath), EXTENSION_ASSET_DIR, EXTENSION_FILES, {
     mode: PI_EXTENSION_DIR_MODE,
   });
 }
@@ -188,9 +192,13 @@ export async function installPiExtension(settingsPath, { explain = false } = {})
  * throws, so `off` stops with Pi still routed and can be run again.
  * @param {string} settingsPath
  */
-export async function removePiExtension(settingsPath) {
-  return removeOwnedDir(piExtensionDir(settingsPath));
+export async function removeNexusExtension(configPath) {
+  return removeOwnedDir(nexusExtensionDir(configPath));
 }
+
+export const arePiExtensionParentsPrivate = areNexusExtensionParentsPrivate;
+export const installPiExtension = installNexusExtension;
+export const removePiExtension = removeNexusExtension;
 
 /**
  * Whether the folder is missing, or Nexus's with files other than this
@@ -202,8 +210,8 @@ export async function removePiExtension(settingsPath) {
  * hang or flood an upgrade.
  */
 export function isPiExtensionStale(settingsPath) {
-  const dir = piExtensionDir(settingsPath);
-  if (!canInstallOwnedDir(dir) || !arePiExtensionParentsPrivate(settingsPath)) return false;
+  const dir = nexusExtensionDir(settingsPath);
+  if (!canInstallOwnedDir(dir) || !areNexusExtensionParentsPrivate(settingsPath)) return false;
   if (!isNexusOwnedDir(dir)) return true;
   // Windows has no POSIX mode bits to enforce: only the files count there.
   if (process.platform !== "win32") {

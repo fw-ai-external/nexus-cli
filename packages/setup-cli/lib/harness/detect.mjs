@@ -294,6 +294,20 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
       [],
       win ? [] : [path.join(home, ".pi", "agent", "bin")],
     ),
+    // omp keeps its sessions under ~/.omp/agent/sessions; the Tern app also
+    // installs it under the macOS Application Support directory.
+    [HARNESS.OMP]: spec(
+      "the `omp` command or omp's session history",
+      ["omp"],
+      [
+        path.join(home, ".omp", "agent", "sessions"),
+        ...(darwin
+          ? [path.join(home, "Library", "Application Support", "Tern", "omp")]
+          : []),
+      ],
+      [],
+      win ? [] : [path.join(home, ".omp", "agent", "bin")],
+    ),
     // Grok Build is Cursor renamed (`Grok Build.app`, sharing Cursor's
     // user-data folder), so its bundle and AppImage count as a Cursor install.
     // Its shell command is not counted: Grok Build also names a separate

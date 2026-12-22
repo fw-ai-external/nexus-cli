@@ -1,4 +1,4 @@
-/** @typedef {"" | "claude" | "claude-desktop" | "opencode" | "codex" | "pi" | "cursor" | "vscode" | "copilot-app" | "copilot-cli" | "deepseek" | "hermes" | "factory"} HarnessArg */
+/** @typedef {"" | "claude" | "claude-desktop" | "opencode" | "codex" | "pi" | "omp" | "cursor" | "vscode" | "copilot-app" | "copilot-cli" | "deepseek" | "hermes" | "factory"} HarnessArg */
 
 export const HARNESS = Object.freeze({
   CLAUDE: "claude",
@@ -8,6 +8,7 @@ export const HARNESS = Object.freeze({
   OPENCODE: "opencode",
   CODEX: "codex",
   PI: "pi",
+  OMP: "omp",
   CURSOR: "cursor",
   VSCODE: "vscode",
   // GitHub ships two products both branded "GitHub Copilot", with no shared
@@ -52,6 +53,7 @@ export const HARNESS_COMMANDS = Object.freeze([
   { command: "chatgpt", name: "ChatGPT desktop app", featured: true },
   { command: "claude-desktop", name: "Claude Desktop (Limited)", featured: true },
   { command: "pi", name: "Pi" },
+  { command: "omp", name: "Oh My Pi (omp)" },
   // One row: `nexus grok` is an alias, but Cursor and Grok Build share one
   // install footprint, so a second row couldn't report install state apart.
   { command: "cursor", name: "Cursor IDE / Grok Build" },
@@ -73,11 +75,12 @@ export function resolveHarnessAlias(token) {
   return HARNESS_ALIASES[token] ?? token;
 }
 
-/** Codex, OpenCode, Pi, DeepSeek Harness, Hermes Agent, and Factory Droid — file-based configs (literal or legacy env ref). */
+/** Codex, OpenCode, Pi, omp, DeepSeek Harness, Hermes Agent, and Factory Droid — file-based configs (literal or legacy env ref). */
 export const FILE_CONFIG_HARNESS_IDS = Object.freeze([
   HARNESS.CODEX,
   HARNESS.OPENCODE,
   HARNESS.PI,
+  HARNESS.OMP,
   HARNESS.DEEPSEEK,
   HARNESS.HERMES,
   HARNESS.FACTORY,

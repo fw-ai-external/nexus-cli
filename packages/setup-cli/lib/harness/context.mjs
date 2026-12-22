@@ -39,6 +39,11 @@ import {
   piModelsPath,
   piSettingsPath,
 } from "../harnesses/pi/core.mjs";
+import {
+  ompConfigPath,
+  ompDataDir,
+  ompModelsPathForConfig,
+} from "../harnesses/omp/core.mjs";
 import { cursorStateDbPath, cursorDataDir } from "../harnesses/cursor/core.mjs";
 import { chatLanguageModelsPath, vscodeDataDir, vscodeStateDbPath } from "../harnesses/vscode/core.mjs";
 import { copilotDataDir } from "../harnesses/copilot-app/core.mjs";
@@ -98,6 +103,18 @@ export function piPathsFor(ctx) {
     authPath: piAuthPath(ctx.home, "", settingsPath),
     modelsPath: piModelsPath(ctx.home, settingsPath),
     dataDir: piDataDir(ctx.home, ctx.dataDir),
+  };
+}
+
+/**
+ * @param {HarnessContext} ctx
+ */
+export function ompPathsFor(ctx) {
+  const configPath = ompConfigPath(ctx.home, ctx.settingsPath || ctx.configPath);
+  return {
+    configPath,
+    modelsPath: ompModelsPathForConfig(configPath),
+    dataDir: ompDataDir(ctx.home, ctx.dataDir),
   };
 }
 
@@ -364,6 +381,7 @@ const HOME_VALIDATION = {
   opencode: { fields: ["configPath"], flag: "--config-path" },
   codex: { fields: ["configPath"], flag: "--config-path" },
   pi: { fields: ["settingsPath", "configPath"], flag: "--settings-path" },
+  omp: { fields: ["settingsPath", "configPath"], flag: "--settings-path" },
   cursor: { fields: ["dbPath"], flag: "--db-path" },
   "copilot-app": { fields: ["dbPath"], flag: "--db-path" },
   "copilot-cli": { fields: ["providersPath"], flag: "--providers-path" },

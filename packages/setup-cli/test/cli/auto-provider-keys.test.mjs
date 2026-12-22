@@ -48,9 +48,9 @@ describe("provider keys for Nexus Auto, saved with nexus auto", () => {
     await withTempHome("auto-keys-save-", async (home) => {
       const result = await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY, "--openai-api-key", OPENAI_KEY]);
       assert.match(result.stdout, /Saved the Anthropic key for Nexus Auto/);
-      assert.match(result.stdout, /Nexus Auto sends it from Claude Desktop, OpenCode, Codex, Pi, VS Code, Copilot CLI, DeepSeek Harness/);
+      assert.match(result.stdout, /Nexus Auto sends it from Claude Desktop, OpenCode, Codex, Pi, Oh My Pi \(omp\), VS Code, Copilot CLI, DeepSeek Harness/);
       assert.match(result.stdout, /Claude Code uses its own sign-in for these turns/);
-      assert.match(result.stdout, /Nexus Auto sends it from Claude Code, Claude Desktop, OpenCode, Pi, VS Code, Copilot CLI, DeepSeek Harness/);
+      assert.match(result.stdout, /Nexus Auto sends it from Claude Code, Claude Desktop, OpenCode, Pi, Oh My Pi \(omp\), VS Code, Copilot CLI, DeepSeek Harness/);
       assert.match(result.stdout, /Codex uses its own sign-in for these turns/);
       const config = JSON.parse(await readFile(globalConfigPath(home), "utf8"));
       assert.equal(config.anthropicApiKey, ANTHROPIC_KEY);

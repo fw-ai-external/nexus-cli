@@ -146,11 +146,11 @@ function validateHarnessOptions(route, ctx) {
     throw new Error("--json is supported by status and usage.");
   }
 
-  if (ctx.settingsPath && harnessId !== HARNESS.CLAUDE && harnessId !== HARNESS.PI) {
-    throw new Error("--settings-path is supported only by Claude and Pi.");
+  if (ctx.settingsPath && harnessId !== HARNESS.CLAUDE && harnessId !== HARNESS.PI && harnessId !== HARNESS.OMP) {
+    throw new Error("--settings-path is supported only by Claude, Pi, and omp.");
   }
   if (ctx.configPath && !FILE_CONFIG_HARNESS_SET.has(harnessId)) {
-    throw new Error("--config-path is supported only by OpenCode, Codex, Pi, DeepSeek Harness, Hermes Agent, and Factory Droid.");
+    throw new Error("--config-path is supported only by OpenCode, Codex, Pi, omp, DeepSeek Harness, Hermes Agent, and Factory Droid.");
   }
   if (ctx.dbPath && harnessId !== HARNESS.CURSOR && harnessId !== HARNESS.COPILOT_APP) {
     throw new Error("--db-path is supported only by Cursor and the Copilot app.");

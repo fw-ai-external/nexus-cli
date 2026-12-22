@@ -2,7 +2,7 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/fw-ai-external/nexus-cli/blob/main/LICENSE)
 
-> **One key. Twelve harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Cursor, VS Code, GitHub Copilot (app and CLI), DeepSeek Harness, Hermes Agent, and Factory Droid.
+> **One key. Thirteen harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Oh My Pi (omp), Cursor, VS Code, GitHub Copilot (app and CLI), DeepSeek Harness, Hermes Agent, and Factory Droid.
 
 Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd/systemd user unit) and is covered under [Claude Desktop](#claude-desktop).
 
@@ -14,7 +14,7 @@ Nexus CLI points each harness at Fireworks by editing that harness's own setting
 
 **Contents:** [Quick start](#quick-start) · [Supported harnesses](#supported-harnesses) ·
 [Default models](#default-models) · [Claude Code](#claude-code) · [Codex](#codex) ·
-[OpenCode](#opencode) · [Pi](#pi) · [Cursor](#cursor) · [VS Code Chat](#vs-code-chat) ·
+[OpenCode](#opencode) · [Pi](#pi) · [Oh My Pi (omp)](#oh-my-pi-omp) · [Cursor](#cursor) · [VS Code Chat](#vs-code-chat) ·
 [GitHub Copilot app](#github-copilot-app) · [GitHub Copilot CLI](#github-copilot-cli) · [DeepSeek Harness](#deepseek-harness) · [Hermes Agent](#hermes-agent) · [Factory Droid](#factory-droid) ·
 [Claude Desktop](#claude-desktop) · [Nexus Auto](#firerouter-is-now-nexus-auto) · [Models](#models) ·
 [Azure / Foundry](#azure-microsoft-foundry-endpoints) · [CLI reference](#cli-reference) ·
@@ -94,7 +94,7 @@ nexus claude off                 # back to exactly how things were
 ```
 
 Use any harness name in place of `claude`: `claude-desktop`, `opencode`, `codex` (or `chatgpt`),
-`pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`. Start with `nexus help`, then use `nexus <harness> help` or `nexus <command> --help` for options.
+`pi`, `omp`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`. Start with `nexus help`, then use `nexus <harness> help` or `nexus <command> --help` for options.
 
 ### Install notes
 
@@ -121,6 +121,7 @@ Every harness supports `on`, `off`, `status`, and `help`, and every model change
 | [Codex](#codex) | `nexus codex` / `nexus chatgpt` | `~/.codex/config.toml` + `~/.codex/pets/fireworks-nexus/` (when selecting the Nexus pet) | Restart after |
 | [OpenCode](#opencode) | `nexus opencode` | `~/.config/opencode/opencode.json` + `~/.config/opencode/plugins/fireworks-nexus/` | Restart after |
 | [Pi](#pi) | `nexus pi` | `~/.pi/agent/{settings,models,auth}.json` | Restart after |
+| [Oh My Pi (omp)](#oh-my-pi-omp) | `nexus omp` | `~/.omp/agent/{config,models}.yml` + `~/.omp/agent/extensions/fireworks-nexus/` | Restart after |
 | [Cursor](#cursor) | `nexus cursor` | `state.vscdb` (SQLite) | **Quit Cursor first** |
 | [VS Code Chat](#vs-code-chat) | `nexus vscode` | `chatLanguageModels.json` + `state.vscdb` | **Quit VS Code first** |
 | [GitHub Copilot app](#github-copilot-app) | `nexus copilot-app` | `~/.copilot/data.db` (SQLite) | **Quit Copilot first** |
@@ -388,6 +389,23 @@ your key in `auth.json`. All three files are snapshot-backed; `off` restores the
 nexus pi
 nexus pi --model glm-latest
 nexus pi off
+```
+
+## Oh My Pi (omp)
+
+Selects `fireworks/<model>` (default `fireworks/auto`) in `modelRoles.default` in
+`~/.omp/agent/config.yml`, and writes the Fireworks provider to `~/.omp/agent/models.yml`:
+your key as a literal `apiKey`, Nexus telemetry headers, and rows for the Nexus-only models
+(Nexus Auto and router models omp's bundled catalog lacks). Both files are snapshot-backed;
+`off` restores them byte-for-byte, with a surgical fallback that removes only what Nexus
+added if you edited a file while connected. The Nexus extension goes in
+`~/.omp/agent/extensions/fireworks-nexus/` for the Ultra-fast badge and `/rate`.
+`--config-path <path>` (or `--settings-path`) for a config elsewhere; `models.yml` sits beside it.
+
+```bash
+nexus omp
+nexus omp --model glm-latest
+nexus omp off
 ```
 
 ## Cursor

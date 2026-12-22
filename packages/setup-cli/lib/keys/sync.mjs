@@ -55,6 +55,14 @@ import {
   refreshPiGatewayKey,
   removePiSavedProviderKeys,
 } from "../harnesses/pi/core.mjs";
+import {
+  ompConfigPath,
+  ompDataDir,
+  ompLiteralKey,
+  readOmpModelsIfExists,
+  refreshOmpGatewayKey,
+  removeOmpSavedProviderKeys,
+} from "../harnesses/omp/core.mjs";
 import { backedUpPiSettingsPaths, managedAzurePiSettingsPaths } from "../harnesses/pi/upgrade-migrations.mjs";
 import {
   claudeDesktopHasManagedRoute,
@@ -98,6 +106,7 @@ import {
   droidPathsFor,
   hermesPathsFor,
   opencodePathsFor,
+  ompPathsFor,
   pathOverrideFlags,
   piPathsFor,
   vscodePathsFor,
@@ -350,6 +359,27 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
         readsStoredKeyAtPath: true,
       };
     })(),
+    (() => {
+      const ompPaths = ompPathsFor(ctx);
+      return {
+        id: HARNESS.OMP,
+        label: "Oh My Pi (omp)",
+        hint: "nexus omp on",
+        file: ompPaths.modelsPath,
+        also: [ompPaths.configPath],
+        refresh: () => refreshOmpGatewayKey({
+          configPath: ompPaths.configPath,
+          modelsPath: ompPaths.modelsPath,
+          dataDir: ompPaths.dataDir,
+          fireworksKey,
+        }),
+        readsStoredKey: async () => {
+          const { models } = await readOmpModelsIfExists(ompPaths.modelsPath).catch(() => ({ models: {} }));
+          return ompLiteralKey(models) === fireworksKey;
+        },
+        readsStoredKeyAtPath: true,
+      };
+    })(),
     {
       id: HARNESS.OPENCODE,
       label: "OpenCode",
@@ -466,6 +496,7 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
 const BACKED_UP_CONFIGS = {
   [HARNESS.CODEX]: { dataDir: codexDataDir, configPath: codexConfigPath },
   [HARNESS.OPENCODE]: { dataDir: (home) => opencodeDataDir(home, ""), configPath: opencodeConfigPath },
+  [HARNESS.OMP]: { dataDir: (home) => ompDataDir(home, ""), configPath: ompConfigPath },
   [HARNESS.HERMES]: { dataDir: hermesDataDir, configPath: hermesConfigPath },
   [HARNESS.FACTORY]: { dataDir: droidDataDir, configPath: droidSettingsPath },
 };
@@ -1049,6 +1080,11 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
       id: HARNESS.PI,
       label: "Pi",
       remove: () => removePiSavedProviderKeys({ modelsPath: piModelsPath(home), headerNames }),
+    },
+    {
+      id: HARNESS.OMP,
+      label: "Oh My Pi (omp)",
+      remove: () => removeOmpSavedProviderKeys({ ...ompPathsFor({ home }), headerNames }),
     },
     {
       id: HARNESS.VSCODE,

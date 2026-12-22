@@ -35,6 +35,7 @@ import { DROID_DATA_RELATIVE_DIR } from "../../harnesses/droid/constants.mjs";
 import {
   PI_DATA_RELATIVE_DIR,
 } from "../../harnesses/pi/core.mjs";
+import { OMP_DATA_RELATIVE_DIR } from "../../harnesses/omp/core.mjs";
 import {
   CURSOR_DATA_RELATIVE_DIR,
   CURSOR_FIREWORKS_ONLY_NOTE,
@@ -104,6 +105,7 @@ const HARNESS_DATA_DIR = {
   [HARNESS.OPENCODE]: OPENCODE_DATA_RELATIVE_DIR,
   [HARNESS.CODEX]: CODEX_DATA_RELATIVE_DIR,
   [HARNESS.PI]: PI_DATA_RELATIVE_DIR,
+  [HARNESS.OMP]: OMP_DATA_RELATIVE_DIR,
   [HARNESS.DEEPSEEK]: DEEPSEEK_DATA_RELATIVE_DIR,
   [HARNESS.HERMES]: HERMES_DATA_RELATIVE_DIR,
   [HARNESS.FACTORY]: DROID_DATA_RELATIVE_DIR,
@@ -367,6 +369,17 @@ export function printHelp(topic = "") {
       }),
       "",
       "  --config-path <path>      Alias for --settings-path.",
+    ),
+    omp: helpLines(
+      configHarnessHelp("omp", "Oh My Pi (omp)", {
+        configPath: "--config-path <path>",
+        configPathNote: "Explicit omp config.yml path (models.yml sits beside it).",
+      }),
+      "",
+      "  --settings-path <path>    Alias for --config-path.",
+      "Selects Nexus Auto or the given model in config.yml, writes the Fireworks provider and",
+      "Nexus-only models (Auto and routers) to models.yml, and installs the Nexus extension.",
+      "Switch models in omp with /model.",
     ),
     cursor: ideHarnessHelp("cursor", "Cursor", {
       pathFlag: "--db-path <path>",
@@ -1339,6 +1352,7 @@ function customConfigCtx(ctx, home, overrides = {}) {
  */
 const CUSTOM_PATH_RESTORE_HARNESSES = new Set([
   HARNESS.HERMES,
+  HARNESS.OMP,
   HARNESS.FACTORY,
 ]);
 

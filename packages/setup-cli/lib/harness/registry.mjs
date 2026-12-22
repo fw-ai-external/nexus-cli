@@ -9,6 +9,7 @@ import { deepseekNeedsRestore, hasDeepseekSettingsBackups } from "../harnesses/d
 import hermes from "../harnesses/hermes/index.mjs";
 import droid from "../harnesses/droid/index.mjs";
 import opencode from "../harnesses/opencode/index.mjs";
+import omp from "../harnesses/omp/index.mjs";
 import pi from "../harnesses/pi/index.mjs";
 import vscode, { vscodeNeedsRestore } from "../harnesses/vscode/index.mjs";
 import { isHarnessRouted } from "./engine.mjs";
@@ -19,7 +20,7 @@ import { readGlobalConfig } from "../config/global-config.mjs";
 /** @typedef {import("./types.mjs").HarnessAdapter} HarnessAdapter */
 
 const REGISTRY = new Map(
-  [claude, claudeDesktop, opencode, codex, pi, cursor, vscode, copilotApp, copilotCli, deepseek, hermes, droid].map((adapter) => [adapter.id, adapter]),
+  [claude, claudeDesktop, opencode, codex, pi, omp, cursor, vscode, copilotApp, copilotCli, deepseek, hermes, droid].map((adapter) => [adapter.id, adapter]),
 );
 
 /**
