@@ -669,6 +669,52 @@ function distroPiPackageDir(bin, root) {
   }
 }
 
+// Homebrew writes `bin/pi` as a small env-script wrapper around
+// `libexec/bin/pi` in the formula's Cellar directory. Resolve that wrapper to
+// the package entrypoint so the normal package-layout verification applies.
+function homebrewPiEntrypoint(realBin, { platform, cwd, env, home }) {
+  if (platform === "win32") return "";
+  const binDir = path.posix.dirname(realBin);
+  const formulaDir = path.posix.dirname(binDir);
+  const formulaRoot = path.posix.dirname(formulaDir);
+  const cellarDir = path.posix.dirname(formulaRoot);
+  if (
+    path.posix.basename(realBin) !== "pi"
+    || path.posix.basename(binDir) !== "bin"
+    || !path.posix.basename(formulaDir)
+    || path.posix.basename(formulaRoot) !== "pi-coding-agent"
+    || path.posix.basename(cellarDir) !== "Cellar"
+  ) {
+    return "";
+  }
+  if (!isInsideDedicatedGlobalToolRoot(realBin, { home, env, cwd })) return "";
+  const libexecBin = path.posix.join(formulaDir, "libexec", "bin", "pi");
+  let source = "";
+  try {
+    if (!statSync(realBin).isFile()) return "";
+    accessSync(realBin, constants.X_OK);
+    if (!isTrustedLocalMetadataPath(realBin, platform, { env, home })) return "";
+    source = readSmallRegularFile(realBin, 8 * 1024)?.toString("utf8") ?? "";
+  } catch {
+    return "";
+  }
+  if (!source.startsWith("#!")) return "";
+  const execTargets = [];
+  for (const line of source.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    for (const match of trimmed.matchAll(/\bexec\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))/g)) {
+      execTargets.push(match[1] ?? match[2] ?? match[3]);
+    }
+  }
+  if (execTargets.length !== 1 || execTargets[0] !== libexecBin) return "";
+  try {
+    return realpathSync(libexecBin);
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Locate the `@earendil-works/pi-coding-agent` or `@mariozechner/pi-coding-agent`
  * package directory that owns `bin` (via symlink resolution or Windows npm shim layout).
@@ -677,6 +723,8 @@ function distroPiPackageDir(bin, root) {
  * entrypoint matches `bin` and whose metadata path is trusted on the host OS.
  * The recognized root-owned Linux distro launcher instead uses its fixed system
  * layout to verify the native entrypoint and package metadata.
+ * A Homebrew Cellar wrapper is followed to its `libexec/bin/pi` entrypoint, which
+ * then goes through the same standard package-layout verification.
  * @param {string} bin
  * @param {string} [platform]
  * @param {{ verifyEntrypoint?: boolean, cwd?: string, env?: NodeJS.ProcessEnv, home?: string, root?: string, onManagedWorkspace?: (root: string) => void }} [options]
@@ -703,6 +751,11 @@ export function piPackageDirForBinary(
       && path.basename(current) === "bin" && path.basename(path.dirname(current)) === "agent"
       && path.basename(path.dirname(path.dirname(current))) === ".pi") {
       return managedPiPackageDir(bin, realBin, { platform, cwd, env, home, onManagedWorkspace });
+    }
+    const homebrewTarget = homebrewPiEntrypoint(realBin, { platform, cwd, env, home });
+    if (homebrewTarget) {
+      realBin = homebrewTarget;
+      current = path.dirname(realBin);
     }
     for (let depth = 0; depth < 6; depth += 1) {
       const pkg = readBoundedPackageJson(path.join(current, "package.json"));
