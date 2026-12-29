@@ -361,7 +361,7 @@ export function lookupCatalogEntryById(modelId) {
     return null;
   }
   const normalized = modelId.replace(/\[1m\]$/i, "");
-  return snapshot.entries.find((entry) => entry.id === normalized) ?? null;
+  return snapshot.entries?.find((entry) => entry.id === normalized) ?? null;
 }
 
 /**

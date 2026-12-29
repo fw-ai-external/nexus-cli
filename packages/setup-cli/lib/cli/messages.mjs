@@ -201,6 +201,13 @@ export function printDroidRestartHint({ off = false } = {}) {
     : "Droid reloads its settings on its own: pick a Nexus model with `/model` (under Custom Models), or start a new session.");
 }
 
+/** Pi Roam reads models.json live; a session keeps its model until changed in the picker. */
+export function printPiRoamRestartHint({ off = false } = {}) {
+  printRestartHint(off
+    ? "Pi Roam reads models.json on its own: the Fireworks (Nexus) provider is gone. Switch any session still using it to another model."
+    : "Pi Roam reads models.json on its own: pick a model under Fireworks (Nexus) in a session's model picker.");
+}
+
 export function printClaudeRestartHint() {
   printSessionRestartHint("Claude Code");
 }

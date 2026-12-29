@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -49,6 +50,98 @@ describe("Claude Code mods in settings env", () => {
       assert.equal(withClaudeMods(settings, { ...opts, delimiter: path.delimiter, enabled: true }).env[CLAUDE_PLUGIN_DIRS_ENV],
         [mine, MOD].join(path.delimiter));
       assert.equal(stripClaudeMods(settings).changed, false);
+    });
+  });
+
+  it("rejects oversized, symlinked, and FIFO plugin.json manifests without blocking", async () => {
+    await withTempHome("mods-unsafe-manifest-", async (home) => {
+      // Oversized (> 64 KiB) manifest containing the Nexus plugin name must be rejected.
+      const bigEntry = path.join(home, "plugins-big", "mods", "ultrafast-fireworks");
+      await mkdir(path.join(bigEntry, ".claude-plugin"), { recursive: true });
+      const oversized = JSON.stringify({ name: "nexus-ultrafast", pad: "x".repeat(65 * 1024) });
+      await writeFile(path.join(bigEntry, ".claude-plugin", "plugin.json"), oversized, "utf8");
+      assert.equal(isNexusModEntry(bigEntry), false);
+
+      if (process.platform === "win32") return;
+
+      // Symlinked plugin.json pointing to a valid Nexus manifest must not be followed.
+      const realManifest = path.join(home, "real-plugin.json");
+      await writeFile(realManifest, JSON.stringify({ name: "nexus-ultrafast" }), "utf8");
+      const symlinkEntry = path.join(home, "plugins-sym", "mods", "ultrafast-fireworks");
+      await mkdir(path.join(symlinkEntry, ".claude-plugin"), { recursive: true });
+      await symlink(realManifest, path.join(symlinkEntry, ".claude-plugin", "plugin.json"));
+      assert.equal(isNexusModEntry(symlinkEntry), false);
+
+      // Symlinked .claude-plugin directory must not be followed either.
+      const realPluginDir = path.join(home, "real-plugin-dir");
+      await mkdir(realPluginDir, { recursive: true });
+      await writeFile(path.join(realPluginDir, "plugin.json"), JSON.stringify({ name: "nexus-ultrafast" }), "utf8");
+      const symlinkDirEntry = path.join(home, "plugins-symdir", "mods", "ultrafast-fireworks");
+      await mkdir(symlinkDirEntry, { recursive: true });
+      await symlink(realPluginDir, path.join(symlinkDirEntry, ".claude-plugin"));
+      assert.equal(isNexusModEntry(symlinkDirEntry), false);
+
+      // FIFO at plugin.json must return immediately without blocking.
+      const fifoEntry = path.join(home, "plugins-fifo", "mods", "ultrafast-fireworks");
+      await mkdir(path.join(fifoEntry, ".claude-plugin"), { recursive: true });
+      const fifoPath = path.join(fifoEntry, ".claude-plugin", "plugin.json");
+      const mkfifo = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+      if (mkfifo.status === 0) {
+        assert.equal(isNexusModEntry(fifoEntry), false);
+      }
+    });
+  });
+
+  it("never claims or replaces symlinked or unsafe user plugins in install-shaped paths", async () => {
+    await withTempHome("mods-install-shaped-unsafe-", async (home) => {
+      // Oversized and malformed manifests in install-shaped paths must not fall back to INSTALL_SIGNS.
+      const oversizedEntry = path.join(home, ".nexus", "oversized", "mods", "ultrafast-fireworks");
+      await mkdir(path.join(oversizedEntry, ".claude-plugin"), { recursive: true });
+      await writeFile(
+        path.join(oversizedEntry, ".claude-plugin", "plugin.json"),
+        JSON.stringify({ name: "my-user-plugin", pad: "x".repeat(65 * 1024) }),
+        "utf8",
+      );
+      assert.equal(isNexusModEntry(oversizedEntry), false);
+
+      const malformedEntry = path.join(home, ".nexus", "malformed", "mods", "ultrafast-fireworks");
+      await mkdir(path.join(malformedEntry, ".claude-plugin"), { recursive: true });
+      await writeFile(path.join(malformedEntry, ".claude-plugin", "plugin.json"), "{not-json", "utf8");
+      assert.equal(isNexusModEntry(malformedEntry), false);
+
+      // Genuinely missing old install paths still fall back to INSTALL_SIGNS.
+      assert.equal(isNexusModEntry(path.join(home, "gone", "setup-cli", "mods", "ultrafast-fireworks")), true);
+
+      if (process.platform === "win32") return;
+
+      // User plugin in an install-shaped path with a symlinked plugin.json must not be replaced or removed.
+      const userManifest = path.join(home, "user-manifest.json");
+      await writeFile(userManifest, JSON.stringify({ name: "my-user-plugin" }), "utf8");
+      const symlinkManifestEntry = path.join(home, "setup-cli", "mods", "ultrafast-fireworks");
+      await mkdir(path.join(symlinkManifestEntry, ".claude-plugin"), { recursive: true });
+      await symlink(userManifest, path.join(symlinkManifestEntry, ".claude-plugin", "plugin.json"));
+      assert.equal(isNexusModEntry(symlinkManifestEntry), false);
+      const manifestSettings = { env: { [CLAUDE_PLUGIN_DIRS_ENV]: symlinkManifestEntry } };
+      assert.equal(
+        withClaudeMods(manifestSettings, { ...opts, delimiter: path.delimiter, enabled: true }).env[CLAUDE_PLUGIN_DIRS_ENV],
+        [symlinkManifestEntry, MOD].join(path.delimiter),
+      );
+      assert.equal(stripClaudeMods(manifestSettings, { ...opts, delimiter: path.delimiter }).changed, false);
+
+      // User plugin in an install-shaped path with a symlinked .claude-plugin directory must not be replaced or removed.
+      const userPluginDir = path.join(home, "user-claude-plugin");
+      await mkdir(userPluginDir, { recursive: true });
+      await writeFile(path.join(userPluginDir, "plugin.json"), JSON.stringify({ name: "my-user-plugin" }), "utf8");
+      const symlinkDirEntry = path.join(home, ".nexus", "custom", "mods", "ultrafast-fireworks");
+      await mkdir(symlinkDirEntry, { recursive: true });
+      await symlink(userPluginDir, path.join(symlinkDirEntry, ".claude-plugin"));
+      assert.equal(isNexusModEntry(symlinkDirEntry), false);
+      const dirSettings = { env: { [CLAUDE_PLUGIN_DIRS_ENV]: symlinkDirEntry } };
+      assert.equal(
+        withClaudeMods(dirSettings, { ...opts, delimiter: path.delimiter, enabled: true }).env[CLAUDE_PLUGIN_DIRS_ENV],
+        [symlinkDirEntry, MOD].join(path.delimiter),
+      );
+      assert.equal(stripClaudeMods(dirSettings, { ...opts, delimiter: path.delimiter }).changed, false);
     });
   });
 
@@ -143,12 +236,28 @@ describe("`nexus claude on/off` and the banner mod", () => {
     });
   });
 
-  it("skips the mod on a Claude Code release that can't load it", async () => {
+  it("skips old releases, then backfills the mod once on upgrade and restores user plugins on off", async () => {
     await withTempHome("claude-mods-old", async (home) => {
-      await connect(home, "2.1.250 (Claude Code)");
-      const settings = JSON.parse(await readFile(path.join(home, ".claude", "settings.json"), "utf8"));
-      assert.equal(settings.env[CLAUDE_PLUGIN_DIRS_ENV], undefined);
+      const settingsPath = path.join(home, ".claude", "settings.json");
+      const original = JSON.stringify({ env: { [CLAUDE_PLUGIN_DIRS_ENV]: "/opt/my-plugins" }, theme: "dark" });
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, original);
+      const env = await connect(home, "2.1.250 (Claude Code)");
+      const settings = JSON.parse(await readFile(settingsPath, "utf8"));
+      assert.equal(settings.env[CLAUDE_PLUGIN_DIRS_ENV], "/opt/my-plugins");
       assert.ok(settings.statusLine, "the status line still plays the banner there");
+      env.NEXUS_TEST_CLAUDE_VERSION = CLAUDE_CODE_MODS_MIN_VERSION;
+      for (const disabled of [true, false, false]) {
+        const result = await runFireconnect(["finalize-install"], { ...env, NEXUS_CLAUDE_MODS: disabled ? "0" : "" });
+        assert.equal(result.code, 0, result.stderr);
+        const next = JSON.parse(await readFile(settingsPath, "utf8"));
+        assert.equal(next.env[CLAUDE_PLUGIN_DIRS_ENV], disabled
+          ? "/opt/my-plugins"
+          : ["/opt/my-plugins", ultrafastModDir()].join(path.delimiter));
+      }
+      const off = await runFireconnect(["claude", "off"], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), original);
     });
   });
 });

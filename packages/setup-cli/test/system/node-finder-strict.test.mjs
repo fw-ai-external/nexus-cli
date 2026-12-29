@@ -7,10 +7,14 @@ import process from "node:process";
 import { describe, it } from "node:test";
 
 import {
+  LEGACY_NODE_FINDER_STRICT_ONE_LINE_SCRIPT,
   NODE_FINDER_SCRIPT,
   NODE_FINDER_SHELL,
   NODE_FINDER_STRICT_ONE_LINE_SCRIPT,
   NODE_FINDER_STRICT_SCRIPT,
+  isKnownStrictOneLineFinderScript,
+  isNodeBinary,
+  isNodeBinaryName,
   nodeFinderArgv,
   nodeFinderStrictHasNode,
   parseNodeFinderArgv,
@@ -149,5 +153,29 @@ describe("strict node finder (Claude Code's key helper)", () => {
     assert.equal(has(["/h/.volta/bin/node", "/h/.asdf/shims/node", "/h/.local/share/mise/shims/node"], withHome), false);
     assert.equal(has([fnm], ["/opt/x/script.mjs", "key", "export"]), false, "no --home");
     assert.equal(has(["h/.local/share/fnm/aliases/default/bin/node"], ["/opt/x/script.mjs", "--home", "h"]), false, "relative --home");
+  });
+
+  it("isKnownStrictOneLineFinderScript accepts the frozen historical pre-OPENSSL_* script and rejects unknown scripts", () => {
+    assert.notEqual(LEGACY_NODE_FINDER_STRICT_ONE_LINE_SCRIPT, NODE_FINDER_STRICT_ONE_LINE_SCRIPT);
+    assert.equal(LEGACY_NODE_FINDER_STRICT_ONE_LINE_SCRIPT.includes("OPENSSL_CONF"), false);
+    assert.equal(isKnownStrictOneLineFinderScript(LEGACY_NODE_FINDER_STRICT_ONE_LINE_SCRIPT), true);
+    assert.equal(isKnownStrictOneLineFinderScript(NODE_FINDER_STRICT_ONE_LINE_SCRIPT), true);
+    assert.equal(isKnownStrictOneLineFinderScript(NODE_FINDER_STRICT_SCRIPT), false);
+    assert.equal(isKnownStrictOneLineFinderScript(': nexus: run with this Node; export MY_VAULT=1; exec "$0" "$@"'), false);
+    assert.equal(isKnownStrictOneLineFinderScript(""), false);
+    assert.equal(isKnownStrictOneLineFinderScript(null), false);
+  });
+
+  it("isNodeBinary and isNodeBinaryName accept standard/versioned Node binaries and reject non-Node executables", () => {
+    for (const valid of ["node", "NODE.EXE", "nodejs", "nodejs.exe", "node22", "node-v22.14.0"]) {
+      assert.equal(isNodeBinaryName(valid), true, valid);
+    }
+    for (const validPath of ["/usr/bin/node", "/usr/bin/nodejs", "/usr/local/bin/node-v22.14.0", "C:\\Program Files\\nodejs\\NODEJS.EXE"]) {
+      assert.equal(isNodeBinary(validPath), true, validPath);
+    }
+    for (const invalid of ["", null, "node-helper", "node.sh", "node.cmd", "my-vault-wrapper", "node22."]) {
+      assert.equal(isNodeBinaryName(invalid), false, String(invalid));
+      assert.equal(isNodeBinary(invalid), false, String(invalid));
+    }
   });
 });

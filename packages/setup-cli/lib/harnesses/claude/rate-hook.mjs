@@ -26,6 +26,7 @@ import {
   submitRatingSignal,
   USAGE_MESSAGE,
 } from "../../ratings/rate-core.mjs";
+import { isFeedbackSilencedByEnv } from "../../ratings/feedback-mode.mjs";
 import { readFeedbackConfig, recordClaudeSessionRated } from "../../ratings/feedback-store.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 import { stableNodeExec } from "../../system/node-exec.mjs";
@@ -416,8 +417,8 @@ async function resolveRateApiKey(
 /**
  * Claude Code `UserPromptSubmit` hook handler for `/rate`.
  * Returns `null` for normal prompts and `{ decision: "block", reason }` for `/rate`.
- * Never throws; writes only `feedback-state.json` after a successful rating when
- * opt-in feedback mode is enabled (skipped when `NEXUS_TEST=1`).
+ * Never throws; writes only `feedback-state.json` after a successful rating
+ * (skipped when `NEXUS_TEST=1`).
  */
 export async function executeClaudeRateHook(
   payload,
@@ -514,11 +515,11 @@ export async function executeClaudeRateHook(
     });
     let feedbackStateWarning = "";
     if (result.ok && home && env?.NEXUS_TEST !== "1") {
-      const feedback = await readFeedbackConfig(home).catch(() => null);
-      if (feedback?.enabled) {
-        const persisted = await recordClaudeSessionRated(home, { sessionId, grade: parsed.grade })
-          .catch(() => false);
-        if (!persisted) {
+      const persisted = await recordClaudeSessionRated(home, { sessionId, grade: parsed.grade })
+        .catch(() => false);
+      if (!persisted && !isFeedbackSilencedByEnv(env)) {
+        const feedback = await readFeedbackConfig(home, { key: keyResult.apiKey, gatewayUrl }).catch(() => null);
+        if (feedback?.enabled) {
           feedbackStateWarning = " Warning: could not update local feedback state.";
         }
       }

@@ -5,11 +5,6 @@ import {
 } from "../../firerouter/core.mjs";
 import { isFireworksShapedKey } from "../../keys/key-type.mjs";
 
-export {
-  CLAUDE_FIREROUTER_ENV_KEYS,
-  firerouterStatusFromEnv,
-} from "../../firerouter/core.mjs";
-
 /**
  * Re-point the Fireworks key baked into Claude's config at the key that was
  * just stored: the custom-headers line for every managed install, and — for

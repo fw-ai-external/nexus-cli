@@ -2,7 +2,7 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/fw-ai-external/nexus-cli/blob/main/LICENSE)
 
-> **One key. Twelve harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Cursor, VS Code, GitHub Copilot (app and CLI), DeepSeek Harness, Hermes Agent, and Factory Droid.
+> **One key. Thirteen harnesses.** Use [Fireworks AI](https://fireworks.ai) models inside the coding tools you already love: Claude Code, Claude Desktop, OpenCode, Codex, Pi, Pi Roam, Cursor, VS Code, GitHub Copilot (app and CLI), DeepSeek Harness, Hermes Agent, and Factory Droid.
 
 Nexus CLI points each harness at Fireworks by editing that harness's own settings. No hosted service to deploy. **Claude Desktop** is the one exception: it runs a tiny local shim (a launchd/systemd user unit) and is covered under [Claude Desktop](#claude-desktop).
 
@@ -14,7 +14,7 @@ Nexus CLI points each harness at Fireworks by editing that harness's own setting
 
 **Contents:** [Quick start](#quick-start) · [Supported harnesses](#supported-harnesses) ·
 [Default models](#default-models) · [Claude Code](#claude-code) · [Codex](#codex) ·
-[OpenCode](#opencode) · [Pi](#pi) · [Cursor](#cursor) · [VS Code Chat](#vs-code-chat) ·
+[OpenCode](#opencode) · [Pi](#pi) · [Pi Roam](#pi-roam) · [Cursor](#cursor) · [VS Code Chat](#vs-code-chat) ·
 [GitHub Copilot app](#github-copilot-app) · [GitHub Copilot CLI](#github-copilot-cli) · [DeepSeek Harness](#deepseek-harness) · [Hermes Agent](#hermes-agent) · [Factory Droid](#factory-droid) ·
 [Claude Desktop](#claude-desktop) · [Nexus Auto](#firerouter-is-now-nexus-auto) · [Models](#models) ·
 [Azure / Foundry](#azure-microsoft-foundry-endpoints) · [CLI reference](#cli-reference) ·
@@ -94,7 +94,7 @@ nexus claude off                 # back to exactly how things were
 ```
 
 Use any harness name in place of `claude`: `claude-desktop`, `opencode`, `codex` (or `chatgpt`),
-`pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`. Start with `nexus help`, then use `nexus <harness> help` or `nexus <command> --help` for options.
+`pi`, `pi-roam`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`. Start with `nexus help`, then use `nexus <harness> help` or `nexus <command> --help` for options.
 
 ### Install notes
 
@@ -121,6 +121,7 @@ Every harness supports `on`, `off`, `status`, and `help`, and every model change
 | [Codex](#codex) | `nexus codex` / `nexus chatgpt` | `~/.codex/config.toml` + `~/.codex/pets/fireworks-nexus/` (when selecting the Nexus pet) | Restart after |
 | [OpenCode](#opencode) | `nexus opencode` | `~/.config/opencode/opencode.json` + `~/.config/opencode/plugins/fireworks-nexus/` | Restart after |
 | [Pi](#pi) | `nexus pi` | `~/.pi/agent/{settings,models,auth}.json` | Restart after |
+| [Pi Roam](#pi-roam) | `nexus pi-roam` | `~/.config/pi/server/default/models.json` | Picked up live; choose in the model picker |
 | [Cursor](#cursor) | `nexus cursor` | `state.vscdb` (SQLite) | **Quit Cursor first** |
 | [VS Code Chat](#vs-code-chat) | `nexus vscode` | `chatLanguageModels.json` + `state.vscdb` | **Quit VS Code first** |
 | [GitHub Copilot app](#github-copilot-app) | `nexus copilot-app` | `~/.copilot/data.db` (SQLite) | **Quit Copilot first** |
@@ -388,6 +389,31 @@ your key in `auth.json`. All three files are snapshot-backed; `off` restores the
 nexus pi
 nexus pi --model glm-latest
 nexus pi off
+```
+
+## Pi Roam
+
+Sends Pi Roam (Earendil's desktop app; it keeps its own server and config, apart from the `pi`
+CLI's `~/.pi/agent`) through Fireworks. `on` adds a **Fireworks (Nexus)** provider to the default
+Pi's `~/.config/pi/server/default/models.json` (`$XDG_CONFIG_HOME/pi/server/default` on Linux): an
+OpenAI-compatible endpoint at `https://api.fireworks.ai/inference/v1` (your data-residency endpoint
+when your account has one) with one model per Fireworks model your account can call, **Nexus
+Auto** first unless you pass `--model`. Your other providers are kept. A re-`on` keeps the model
+listed first and brings the list in line with your account's models.
+
+Pi Roam reads the file live: pick a model under Fireworks (Nexus) in a session's model picker.
+Where it can, the provider's key is a command (`"apiKey": "!…nexus-key-export.mjs …"`) that Pi
+Roam runs for each request to fetch your key from Nexus, so `models.json` holds no key and a
+rotated key is picked up on its own. Otherwise (`NEXUS_PI_ROAM_KEY_HELPER=0`, Windows, or a key
+Nexus's key store doesn't hold) the key is saved in the file, and `nexus login` rewrites it. The
+file is owner-only while Nexus is on. Comments aren't kept while Nexus is on. `--config-path
+<path>` for another Pi's `models.json`. `off` puts the original file back byte-for-byte, or, if it
+changed in the meantime, removes only the Nexus provider.
+
+```bash
+nexus pi-roam
+nexus pi-roam --model <model-id>   # any id from `nexus models`
+nexus pi-roam off
 ```
 
 ## Cursor
@@ -752,7 +778,7 @@ nexus opencode      # goes through your Foundry endpoint
 Harness-first: `nexus <harness> <command>`, plus a few global commands.
 `nexus <harness>` with no command runs `on`.
 
-**Per harness** (`claude`, `claude-desktop`, `opencode`, `codex` / `chatgpt`, `pi`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`)
+**Per harness** (`claude`, `claude-desktop`, `opencode`, `codex` / `chatgpt`, `pi`, `pi-roam`, `cursor`, `vscode`, `copilot-app`, `copilot-cli`, `deepseek`, `hermes`, `factory`)
 
 ```text
 nexus <harness> on           Send the harness through Fireworks (the default when no command given).

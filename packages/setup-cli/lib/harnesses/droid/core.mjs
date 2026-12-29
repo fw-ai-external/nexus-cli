@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readlink, realpath, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import {
@@ -18,13 +18,19 @@ import { prettyModelName } from "../../fireworks/models.mjs";
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 import { ANTHROPIC_BYOK_HEADER, OPENAI_BYOK_HEADER } from "../../firerouter/core.mjs";
 import { NEXUS_PROVIDERS_HEADER } from "../../config/auto-providers.mjs";
+import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
+import { backupRank, prefersBackupCandidate } from "../../harness/backup-rank.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { writeJson } from "../../io/json.mjs";
-import { ensurePrivateParent, readPrivateFileIfExists } from "../../io/private-files.mjs";
+import { patchJsoncStringValues } from "../../io/jsonc-patch.mjs";
+import { ensurePrivateParent, readPrivateFileIfExists, withValidatedPrivateFile } from "../../io/private-files.mjs";
+import { canonicalConfigPath, resolveCanonicalPath } from "../../io/safe-read.mjs";
 import { MISSING_FIREWORKS_API_KEY_MESSAGE } from "../../keys/key-type.mjs";
 import { FIRECONNECT_TELEMETRY_HEADER_NAMES } from "../../telemetry/request-headers.mjs";
+import { printable } from "../../ui.mjs";
+import { isRepointableKeyHelper, sameKeyHelper } from "../claude/key-helper.mjs";
 import {
   DROID_DATA_RELATIVE_DIR,
   DROID_FIREWORKS_BASE_URL,
@@ -33,7 +39,14 @@ import {
   DROID_PROVIDER,
   DROID_SETTINGS_FILENAME,
 } from "./constants.mjs";
-import { droidKeyHelperReadsHome, isNexusDroidKeyHelper } from "./key-helper.mjs";
+import {
+  DROID_KEY_HELPER_ENV,
+  DROID_KEY_HELPER_FAILURE,
+  DROID_KEY_HELPER_MOVED_NOTE,
+  droidKeyHelperReadsHome,
+  isNexusDroidKeyHelper,
+  nexusDroidKeyHelperCommand,
+} from "./key-helper.mjs";
 
 export {
   DROID_API_KEY_ENV,
@@ -183,17 +196,17 @@ async function settingsTarget(settingsPath) {
     if (error.code !== "ENOENT") {
       throw error;
     }
-    const missing = path.resolve(path.dirname(settingsPath), await readlink(settingsPath));
-    // Resolve its folder as realpath would, so the same link names the same
-    // path once the target exists.
-    const folder = await realpath(path.dirname(missing)).catch(() => path.dirname(missing));
-    return path.join(folder, path.basename(missing));
+    return resolveCanonicalPath(settingsPath);
   }
 }
 
 // Far above any real settings.json; a larger file is refused rather than
 // read into memory.
 const MAX_SETTINGS_BYTES = 8 * 1024 * 1024;
+
+// A backup holds one settings.json of at most MAX_SETTINGS_BYTES, which JSON
+// escaping can grow up to sixfold (`\u0000`), plus a few checksums.
+export const DROID_MAX_BACKUP_BYTES = 7 * MAX_SETTINGS_BYTES;
 
 /**
  * Read settings.json without ever blocking, through one open handle: the
@@ -411,6 +424,18 @@ export function droidCurrentModelId(settings) {
   return droidRowWireId(row);
 }
 
+// A missing `custom:nexus/...` selection returns null so status never borrows
+// another Nexus row's auth; a non-Nexus/built-in default intentionally falls
+// back to rows[0] so Fireworks picker rows still report their auth state.
+export function droidSelectedFireworksRow(settings) {
+  const rows = customModels(settings).filter(isFireworksDroidRow);
+  const selected = typeof settings?.model === "string" ? settings.model : "";
+  if (selected.startsWith(DROID_NEXUS_ID_PREFIX)) {
+    return rows.find((entry) => entry.id === selected) ?? null;
+  }
+  return rows[0] ?? null;
+}
+
 /** The key on the Nexus rows that point at Fireworks (they all carry the same one). */
 export function droidStoredKey(settings) {
   const key = customModels(settings)
@@ -420,9 +445,18 @@ export function droidStoredKey(settings) {
   return key ? key.trim() : "";
 }
 
+function hasKeyHelper(row) {
+  return typeof row?.apiKeyHelper === "string" && row.apiKeyHelper.trim() !== "";
+}
+
 /** Whether `row` fetches its key with Nexus's apiKeyHelper (and so carries none). */
 function usesNexusKeyHelper(row) {
   return typeof row?.apiKeyHelper === "string" && isNexusDroidKeyHelper(row.apiKeyHelper);
+}
+
+export function droidHasKeyHelper(settings) {
+  const rows = customModels(settings).filter(isFireworksDroidRow);
+  return rows.length > 0 && rows.every(hasKeyHelper);
 }
 
 /**
@@ -582,7 +616,7 @@ async function readBackup(dataDir, settingsPath) {
   // can't be swapped between the check and the read.
   let raw;
   try {
-    raw = readPrivateFileIfExists(backupPath, { root: path.resolve(dataDir) });
+    raw = readPrivateFileIfExists(backupPath, { root: path.resolve(dataDir), maxBytes: DROID_MAX_BACKUP_BYTES });
   } catch {
     throw unusable();
   }
@@ -659,6 +693,7 @@ async function writeTracked({ dataDir, settingsPath, target, raw, current, backu
  *   headers?: Record<string, string>,
  *   catalogModelIds?: string[],
  *   catalogAvailable?: boolean,
+ *   carriedBackup?: object | null,
  * }} args
  */
 export async function enableDroidFireworks({
@@ -670,6 +705,7 @@ export async function enableDroidFireworks({
   headers = {},
   catalogModelIds = [],
   catalogAvailable = catalogModelIds.length > 0,
+  carriedBackup = null,
 }) {
   const effectiveApiKey = effectiveApiKeyInput.trim();
   if (!effectiveApiKey) {
@@ -694,8 +730,21 @@ export async function enableDroidFireworks({
   assertSameTarget(existingBackup, target, settingsPath);
   // Snapshot once, before the first edit. A file already routed by Nexus
   // with no backup (deleted data dir) has no original left to capture.
-  const hasSnapshot = existingBackup.snapshot !== undefined;
-  const takeSnapshot = !hasSnapshot && !droidRoutedByNexus(current);
+  const hasExistingRestoreData = existingBackup.snapshot !== undefined
+    || (existingBackup.hadModel === true && existingBackup.previousModel !== undefined);
+  const carried = !hasExistingRestoreData && !snapshot.existed ? asPlainObject(carriedBackup) : null;
+  const targetKey = carried ? await canonicalConfigPath(target) : "";
+  const carriedTargetKey = carried && typeof carried.configPath === "string"
+    ? await canonicalConfigPath(typeof carried.target === "string" ? carried.target : carried.configPath)
+    : "";
+  const validCarried = carried
+    && typeof carried.configPath === "string"
+    && carriedTargetKey !== ""
+    && carriedTargetKey === targetKey
+    && (carried.snapshot !== undefined || (carried.hadModel === true && carried.previousModel !== undefined))
+    ? carried
+    : null;
+  const takeSnapshot = !hasExistingRestoreData && !validCarried && !droidRoutedByNexus(current);
 
   const modelIds = droidModelList({
     currentIds: nexusDroidRows(current).map(droidRowWireId).filter((id) => id !== null),
@@ -713,6 +762,15 @@ export async function enableDroidFireworks({
   });
   const nextRaw = serializeDroidSettings(next);
 
+  const carriedFields = validCarried
+    ? {
+      ...(validCarried.snapshot !== undefined ? { snapshot: validCarried.snapshot } : {}),
+      ...(Object.hasOwn(validCarried, "hadModel") ? { hadModel: validCarried.hadModel } : {}),
+      ...(Object.hasOwn(validCarried, "previousModel") ? { previousModel: validCarried.previousModel } : {}),
+      written: [],
+      edited: validCarried.edited === true,
+    }
+    : {};
   const backup = {
     ...existingBackup,
     configPath: path.resolve(settingsPath),
@@ -725,7 +783,7 @@ export async function enableDroidFireworks({
         written: [],
         edited: false,
       }
-      : {}),
+      : carriedFields),
     managedHeaderNames: Object.keys(headers),
   };
   await writeTracked({
@@ -747,10 +805,10 @@ export async function enableDroidFireworks({
 }
 
 /**
- * @param {{ settingsPath: string, dataDir: string }} args
+ * @param {{ settingsPath: string, dataDir: string, recreatedBackup?: object }} args
  * @returns {Promise<"restored" | "stripped" | "unchanged">}
  */
-export async function disableDroidFireworks({ settingsPath, dataDir }) {
+export async function disableDroidFireworks({ settingsPath, dataDir, recreatedBackup }) {
   const backupPath = droidBackupPath(dataDir, settingsPath);
   const backup = await readBackup(dataDir, settingsPath);
   const hasBackup = backup.configPath !== undefined;
@@ -771,7 +829,15 @@ export async function disableDroidFireworks({ settingsPath, dataDir }) {
     }
   };
 
-  if (snapshot && backup.edited !== true && now.existed && writtenSums(backup).includes(sha256(now.raw))) {
+  const hash = now.existed ? sha256(now.raw) : null;
+  const clean = now.existed && (
+    (backup.edited !== true && writtenSums(backup).includes(hash))
+    || (recreatedBackup && recreatedBackup.edited !== true && writtenSums(recreatedBackup).includes(hash))
+  );
+  if (recreatedBackup && (!snapshot?.existed || (now.existed && !clean))) {
+    throw new Error("Factory backups disagree and the config changed. Nexus kept all backups. Review the config before retrying.");
+  }
+  if (snapshot && clean) {
     await restoreSnapshot();
     await unlinkIfExists(backupPath);
     return "restored";
@@ -896,4 +962,298 @@ export async function removeDroidSavedProviderKeys({ settingsPath, dataDir = "",
     backup: await readBackup(dataDir, settingsPath),
   });
   return true;
+}
+
+export async function droidHasBackup({ settingsPath, dataDir }) {
+  try {
+    return (await readBackup(dataDir, settingsPath)).configPath !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+async function classifyDroidBackup(backup, { settingsPath, target }) {
+  if (backup.configPath === undefined) return "none";
+  if (backup.configPath !== path.resolve(settingsPath)) return "unusable";
+  const snapshot = asPlainObject(backup.snapshot);
+  const hasRestoreData = Boolean(
+    snapshot || (backup.hadModel === true && backup.previousModel !== undefined),
+  );
+  try {
+    const resolvedTarget = target ?? await settingsTarget(settingsPath);
+    if (typeof backup.target === "string" && backup.target !== resolvedTarget) return "unusable";
+    if (snapshot && backup.edited !== true) {
+      const now = await readSettingsRaw(resolvedTarget);
+      if (now.existed && writtenSums(backup).includes(sha256(now.raw))) {
+        return "exact";
+      }
+    }
+  } catch {
+    // Config unreadable; the backup itself is verified for this path.
+  }
+  return hasRestoreData ? "snapshot" : "matching";
+}
+
+export async function readDroidBackup({ settingsPath, dataDir }) {
+  const backup = await readBackup(dataDir, settingsPath);
+  return backup.configPath === path.resolve(settingsPath) ? backup : null;
+}
+
+export async function inspectDroidBackup({ settingsPath, dataDir }) {
+  let backup;
+  try {
+    backup = await readBackup(dataDir, settingsPath);
+  } catch {
+    return "unusable";
+  }
+  return classifyDroidBackup(backup, { settingsPath });
+}
+
+export async function retireDroidBackup({ settingsPath, dataDir }) {
+  if (!dataDir || !settingsPath) return false;
+  const resolvedSettingsPath = path.resolve(settingsPath);
+  const backupPath = droidBackupPath(dataDir, resolvedSettingsPath);
+  try {
+    const target = await settingsTarget(resolvedSettingsPath);
+    return await withValidatedPrivateFile(backupPath, async ({ entryPath, content }) => {
+      let backup;
+      try {
+        backup = asPlainObject(JSON.parse(content));
+      } catch {
+        return false;
+      }
+      if (!backup || backup.configPath !== resolvedSettingsPath) {
+        return false;
+      }
+      if (backup.target !== undefined && (typeof backup.target !== "string" || backup.target !== target)) {
+        return false;
+      }
+      await unlinkIfExists(entryPath);
+      return true;
+    }, { root: path.resolve(dataDir), maxBytes: DROID_MAX_BACKUP_BYTES });
+  } catch {
+    return false;
+  }
+}
+
+function droidRowNeedsRepoint(row, resolvedHome, currentCommand, nodeExists) {
+  return isFireworksDroidRow(row)
+    && isRepointableKeyHelper(row.apiKeyHelper, currentCommand, resolvedHome)
+    && !sameKeyHelper(row.apiKeyHelper, currentCommand, nodeExists ? { nodeExists } : undefined);
+}
+
+async function settingsFileIdentity(target) {
+  const canonical = await realpath(target).catch(() => target);
+  return `path:${process.platform === "win32" ? canonical.toLowerCase() : canonical}`;
+}
+
+async function droidSettingsNeedsRepoint({ settingsPath, home, currentCommand, nodeExists }) {
+  const resolvedHome = path.resolve(home);
+  const target = await settingsTarget(settingsPath);
+  const current = await readSettingsRaw(target);
+  if (!current.existed) return false;
+  const settings = parseDroidSettings(current.raw, settingsPath);
+  return customModels(settings).some((row) => droidRowNeedsRepoint(row, resolvedHome, currentCommand, nodeExists));
+}
+
+function droidKeyHelperFailureNote(overrides = {}, formatRepair = (cmd) => `\`${cmd}\``, { missingBackup = false } = {}) {
+  const command = formatRepair("nexus factory on", overrides, { suggestDataDirIfMissing: missingBackup });
+  if (command === "`nexus factory on`") return DROID_KEY_HELPER_FAILURE;
+  return `Couldn't update Factory Droid's Fireworks key lookup. Run ${command}.`;
+}
+
+export async function repointDroidKeyHelper({
+  settingsPath,
+  dataDir = "",
+  home,
+  currentCommand,
+  nodeExists,
+  onFallback,
+  patchJsonc = patchJsoncStringValues,
+}) {
+  if (!home || !currentCommand) return false;
+  const resolvedHome = path.resolve(home);
+  const target = await settingsTarget(settingsPath);
+  const current = await readSettingsRaw(target);
+  if (!current.existed) return false;
+  const settings = parseDroidSettings(current.raw, settingsPath);
+  const needsRepoint = (row) => droidRowNeedsRepoint(row, resolvedHome, currentCommand, nodeExists);
+  const rows = customModels(settings);
+  if (!rows.some(needsRepoint)) return false;
+  // Require a matching backup so upgrade never invalidates an untracked --data-dir snapshot.
+  const backup = await readBackup(dataDir, settingsPath);
+  if (backup.configPath !== path.resolve(settingsPath)) return false;
+  const replacements = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    if (needsRepoint(rows[i])) {
+      replacements.push({ path: ["customModels", i, "apiKeyHelper"], value: currentCommand });
+    }
+  }
+  const patchedRaw = patchJsonc(current.raw, replacements);
+  const nextRaw = patchedRaw
+    ?? serializeDroidSettings({
+      ...settings,
+      customModels: rows.map((row) => (needsRepoint(row) ? { ...row, apiKeyHelper: currentCommand } : row)),
+    });
+  if (Buffer.byteLength(nextRaw) > MAX_SETTINGS_BYTES) {
+    throw new Error(`${settingsPath} would grow past ${MAX_SETTINGS_BYTES / (1024 * 1024)} MiB, so Nexus left it alone.`);
+  }
+  await writeTracked({ dataDir, settingsPath, target, raw: nextRaw, current, backup });
+  if (patchedRaw === null) {
+    onFallback?.(settingsPath);
+  }
+  return true;
+}
+
+/**
+ * Surgical upgrade repoint for Factory Droid's apiKeyHelper: keychain-free,
+ * network-free, zero stdout, never probes `droid --version` (which under
+ * minimal upgrade PATH would fall back to plaintext apiKey), and preserves
+ * backup checksums for exact `off`. Never throws.
+ */
+export async function reapplyDroidKeyHelperOnUpgrade(
+  home,
+  { command = nexusDroidKeyHelperCommand, nodeExists, env = process.env, patchJsonc = patchJsoncStringValues } = {},
+) {
+  if (!home || env.NEXUS_TEST === "1" || env[DROID_KEY_HELPER_ENV] === "0") return [];
+  let current = "";
+  try {
+    current = command(home) || "";
+  } catch {
+    return [];
+  }
+  if (!current) return [];
+  try {
+    const { harnesses = {} } = await readGlobalConfig(home).catch(() => ({ harnesses: {} }));
+    // Loaded dynamically to avoid static cycles with lib/keys/sync.mjs and lib/harness/context.mjs.
+    const [{ harnessCustomConfigs }, { formatHarnessRepairCommand }] = await Promise.all([
+      import("../../keys/sync.mjs"),
+      import("../../harness/context.mjs"),
+    ]);
+    const defaultEnabled = isEnabledFireworksHarness(harnesses, HARNESS.FACTORY);
+    const defaultTarget = {
+      settingsPath: droidSettingsPath(home, ""),
+      dataDir: droidDataDir(home, ""),
+      overrides: {},
+    };
+    const rawCandidates = [];
+    for (const { overrides } of await harnessCustomConfigs(home, harnesses, { harnessId: HARNESS.FACTORY })) {
+      rawCandidates.push({
+        settingsPath: droidSettingsPath(home, overrides.configPath || ""),
+        dataDir: droidDataDir(home, overrides.dataDir || ""),
+        overrides,
+      });
+    }
+    if (defaultEnabled || await droidHasBackup(defaultTarget)) {
+      rawCandidates.push(defaultTarget);
+    }
+    const seen = new Set();
+    const candidates = [];
+    for (const candidate of rawCandidates) {
+      const key = `${path.resolve(candidate.settingsPath)}\0${path.resolve(candidate.dataDir)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(candidate);
+    }
+
+    const trackedByFile = new Map();
+    const untracked = [];
+    const reportedUntracked = new Set();
+    const failureNotes = new Set();
+    const recordFailure = (overrides, options) => {
+      failureNotes.add(droidKeyHelperFailureNote(overrides, formatHarnessRepairCommand, options));
+    };
+
+    // Resolve file identities and backup ranks before any atomic write can rotate inodes or checksums.
+    for (const candidate of candidates) {
+      let fileId = "";
+      try {
+        const target = await settingsTarget(candidate.settingsPath);
+        fileId = await settingsFileIdentity(target);
+        const backup = await readBackup(candidate.dataDir, candidate.settingsPath);
+        const matchesConfig = backup.configPath === path.resolve(candidate.settingsPath);
+        const matchesTarget = typeof backup.target !== "string" || backup.target === target;
+        if (matchesConfig) {
+          const rank = backupRank(await classifyDroidBackup(backup, {
+            settingsPath: candidate.settingsPath,
+            target,
+          }));
+          let group = trackedByFile.get(fileId);
+          if (!group) {
+            group = [];
+            trackedByFile.set(fileId, group);
+          }
+          group.push({ ...candidate, fileId, matchesTarget, rank });
+        } else {
+          untracked.push({ ...candidate, fileId });
+        }
+      } catch {
+        if (fileId) reportedUntracked.add(fileId);
+        recordFailure(candidate.overrides);
+      }
+    }
+
+    const trackedFileIds = new Set();
+    const fallbackNotes = new Set();
+    let updated = false;
+    for (const group of trackedByFile.values()) {
+      let best = group[0];
+      for (let i = 1; i < group.length; i += 1) {
+        if (prefersBackupCandidate(group[i], best)) {
+          best = group[i];
+        }
+      }
+      if (best.matchesTarget) {
+        trackedFileIds.add(best.fileId);
+      }
+      try {
+        if (await repointDroidKeyHelper({
+          settingsPath: best.settingsPath,
+          dataDir: best.dataDir,
+          home,
+          currentCommand: current,
+          nodeExists,
+          patchJsonc,
+          onFallback: (file) => {
+            fallbackNotes.add(
+              `Reformatted ${printable(file)} as standard JSON while updating Factory Droid's Fireworks key lookup `
+              + "(JSONC comments couldn't be patched in place).",
+            );
+          },
+        })) {
+          updated = true;
+        }
+      } catch {
+        recordFailure(best.overrides);
+      }
+    }
+
+    for (const candidate of untracked) {
+      if (trackedFileIds.has(candidate.fileId) || reportedUntracked.has(candidate.fileId)) {
+        continue;
+      }
+      try {
+        if (await droidSettingsNeedsRepoint({
+          settingsPath: candidate.settingsPath,
+          home,
+          currentCommand: current,
+          nodeExists,
+        })) {
+          reportedUntracked.add(candidate.fileId);
+          recordFailure(candidate.overrides, { missingBackup: true });
+        }
+      } catch {
+        reportedUntracked.add(candidate.fileId);
+        recordFailure(candidate.overrides);
+      }
+    }
+
+    const notes = [];
+    if (updated) notes.push(DROID_KEY_HELPER_MOVED_NOTE);
+    for (const note of fallbackNotes) notes.push(note);
+    for (const note of failureNotes) notes.push(note);
+    return notes;
+  } catch {
+    return [DROID_KEY_HELPER_FAILURE];
+  }
 }

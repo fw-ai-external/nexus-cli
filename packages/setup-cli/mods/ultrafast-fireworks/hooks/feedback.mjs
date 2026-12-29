@@ -1,18 +1,26 @@
+import {
+  parseFeedbackPolicyMode,
+  readFeedbackPolicy,
+  readStoredFeedbackPolicy,
+  refreshFeedbackPolicy,
+  resolveFeedbackEnabled,
+  samePolicyEntry,
+  shouldKeepFeedbackPolicy,
+} from "./feedback-policy.mjs";
 import { boostsModel } from "./frames.mjs";
 import { isMissingApiCallError } from "./session.mjs";
+
+export { samePolicyEntry, shouldKeepFeedbackPolicy };
 
 export const DEFAULT_FEEDBACK_COOLDOWN_MINUTES = 60;
 export const MIN_FEEDBACK_COOLDOWN_MINUTES = 1;
 export const MAX_FEEDBACK_COOLDOWN_MINUTES = 1440;
 export const DEFAULT_FEEDBACK_MIN_TURNS = 2;
 export const DEFAULT_FEEDBACK_MAX_TURNS = 5;
-export const DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW = 4;
+export const DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW = 3;
 export const DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK = 3;
-export const DEFAULT_RATE_TIP_WINDOW_START_HOUR = 9;
-export const DEFAULT_RATE_TIP_WINDOW_END_HOUR = 18;
-export const DEFAULT_RATE_TIP_MIN_TURNS = 1;
-const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 export const FEEDBACK_CONFIG_FILE = ".nexus/config.json";
+export const MINTED_KEY_STATE_FILE = ".nexus/minted-key.json";
 export const FEEDBACK_STATE_FILE = ".nexus/claude/feedback-state.json";
 export const FEEDBACK_STATE_LOCK_FILE = ".nexus/claude/feedback-state.json.lock";
 export const FEEDBACK_STATE_LOCK_STALE_MS = 10_000;
@@ -20,11 +28,10 @@ export const FEEDBACK_STATE_LOCK_WAIT_MS = 1_500;
 export const FEEDBACK_STATE_LOCK_RETRY_MS = 25;
 export const FEEDBACK_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const FEEDBACK_MAX_RETAINED_SESSIONS = 200;
-export const FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS = 7;
 export const FEEDBACK_RATED_FLASH_MS = 3_500;
 export const FEEDBACK_ERROR_FLASH_MS = 4_500;
+export const FEEDBACK_HOTKEY_PAUSE_MS = 400;
 export const FEEDBACK_SUBMIT_TIMEOUT_MS = 5_000;
-export const FEEDBACK_RENDER_CLOCK_TIMEOUT_MS = 100;
 export const FEEDBACK_WATCH_INTERVAL_MS = 1_500;
 export const FEEDBACK_WATCH_MAX_MS = 10 * 60_000;
 export const RATE_COMMAND_MARKER = "<!-- nexus-managed: rate-command -->";
@@ -32,6 +39,7 @@ const RATE_HOOK_MARKER = "bin/claude-rate-hook.mjs";
 const RATE_COMMAND_MAX_BYTES = 16 * 1024;
 const EXTERNAL_RATE_HOOK_RE = /(?:^|[/\\'"\s])(?:claude-)?rate(?:-reason)?-hook\.m?js(?=$|['"\s])/i;
 export const MAX_FEEDBACK_CONFIG_BYTES = 512 * 1024;
+const MINTED_KEY_STATE_MAX_BYTES = 16 * 1024;
 const MAX_FEEDBACK_FILE_BYTES = 128 * 1024;
 const MAX_LOCK_FILE_BYTES = 1024;
 const LOCK_FUTURE_SKEW_MS = 60_000;
@@ -44,15 +52,55 @@ const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export const FEEDBACK_BANNER_HEADLINE =
   "✦ How did this Auto session feel?";
-export const FEEDBACK_RATE_TIP_HEADLINE =
-  "✦ Tip: Rate Nexus Auto anytime with /rate good|bad";
-export const FEEDBACK_RATE_TIP_COMPACT =
-  "✦ Tip: /rate good|bad";
 export const FEEDBACK_PROMPT_HINT = "/rate good|bad";
+export const RATE_USAGE_MESSAGE =
+  "Usage: /rate good [reason] or /rate bad [reason] (handled locally, $0 tokens).";
+const RATE_INVALID_GATEWAY_MESSAGE =
+  "Could not send rating: invalid Fireworks gateway URL (expected HTTPS api.fireworks.ai or *.api.fireworks.ai on default port 443).";
+const MAX_RATE_REASON_BYTES = 4096;
+const MAX_SIGNALS_RESPONSE_BYTES = 64 * 1024;
+const RATE_DISALLOWED_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const FEEDBACK_SUBMIT_HINT = "(press 1/2/0 or click · $0 tokens)";
+const FEEDBACK_SUBMIT_HINT_COMPACT = "(key or click)";
+const FEEDBACK_SUBMIT_HINT_DRAFT = "(click · $0 tokens)";
+const FEEDBACK_CLICK_HINT_COMPACT = "(click)";
+
+export function resolveFeedbackActionHint({ status, maxRows, columns, hasDraft = false } = {}) {
+  const cols = typeof columns === "number" && Number.isFinite(columns) && columns > 0
+    ? Math.floor(columns)
+    : Number.POSITIVE_INFINITY;
+  const compactRows = typeof maxRows === "number" && Number.isFinite(maxRows) && maxRows < 2;
+  const draft = Boolean(hasDraft);
+  if (status === "remind") {
+    if (draft) {
+      if (compactRows) {
+        return cols >= 56 ? FEEDBACK_CLICK_HINT_COMPACT : "";
+      }
+      if (cols >= 57) return FEEDBACK_SUBMIT_HINT_DRAFT;
+      if (cols >= 45) return FEEDBACK_CLICK_HINT_COMPACT;
+      return "";
+    }
+    if (compactRows) {
+      return cols >= 63 ? FEEDBACK_SUBMIT_HINT_COMPACT : "";
+    }
+    if (cols >= 72) return FEEDBACK_SUBMIT_HINT;
+    if (cols >= 52) return FEEDBACK_SUBMIT_HINT_COMPACT;
+    return "";
+  }
+  return "";
+}
 
 export function formatFeedbackRatedNotice(grade) {
   const label = grade === "good" || grade === "bad" ? `Rated ${grade}` : "Rating recorded";
   return `✓ ${label}. Thank you for your feedback ($0 tokens)`;
+}
+
+export function parseFeedbackHotkeyAction(text, status) {
+  if (typeof text !== "string" || status !== "remind") return null;
+  if (text === "1") return "good";
+  if (text === "2") return "bad";
+  if (text === "0") return "dismiss";
+  return null;
 }
 
 export function formatFeedbackSubmitError(result, { allowRateCommand = true } = {}) {
@@ -75,7 +123,7 @@ export function formatFeedbackSubmitError(result, { allowRateCommand = true } = 
 
 export function showsFeedbackPrompt(entrypoint) {
   const value = typeof entrypoint === "string" ? entrypoint.trim().toLowerCase() : "";
-  return value === "" || value === "cli" || value === "claude-desktop" || value === "claude-vscode";
+  return value === "" || value === "cli" || value === "claude-desktop";
 }
 
 export function normalizeFeedbackGatewayUrl(rawUrl, { allowLoopback = false } = {}) {
@@ -100,8 +148,125 @@ export function normalizeFeedbackGatewayUrl(rawUrl, { allowLoopback = false } = 
   }
 }
 
+const RESIDENCY_POLICY_GATEWAY_ORIGINS = new Set(["https://us.api.fireworks.ai"]);
+
+export function normalizeFeedbackPolicyGatewayUrl(gatewayUrl) {
+  try {
+    const origin = new URL(gatewayUrl).origin;
+    return RESIDENCY_POLICY_GATEWAY_ORIGINS.has(origin) ? FIREWORKS_GATEWAY_URL : origin;
+  } catch {
+    return typeof gatewayUrl === "string" ? gatewayUrl : "";
+  }
+}
+
 export function isRatePromptText(text) {
   return typeof text === "string" && /^\/rate(?:\s|$)/i.test(text.trim());
+}
+
+function utf8CharBytes(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function utf8ByteLength(text) {
+  let bytes = 0;
+  for (const ch of text) bytes += utf8CharBytes(ch);
+  return bytes;
+}
+
+function normalizeRateReason(rawReason) {
+  const cleaned = typeof rawReason === "string"
+    ? rawReason.replace(RATE_DISALLOWED_CONTROL_RE, " ").trim()
+    : "";
+  if (!cleaned) return "";
+  if (utf8ByteLength(cleaned) <= MAX_RATE_REASON_BYTES) {
+    return cleaned;
+  }
+  let out = "";
+  let bytes = 0;
+  for (const ch of cleaned) {
+    const chBytes = utf8CharBytes(ch);
+    if (bytes + chBytes > MAX_RATE_REASON_BYTES) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out.trimEnd();
+}
+
+export function parseRateArgs(rawArgs) {
+  const rest = typeof rawArgs === "string" ? rawArgs.trim() : "";
+  if (!rest) {
+    return { ok: false, usageError: true };
+  }
+  const argMatch = /^(good|bad)(?:\s+([\s\S]*))?$/i.exec(rest);
+  if (!argMatch) {
+    return { ok: false, usageError: true };
+  }
+  return {
+    ok: true,
+    grade: argMatch[1].toLowerCase(),
+    reason: normalizeRateReason(argMatch[2] ?? ""),
+  };
+}
+
+export function isValidRateSessionId(sessionId) {
+  return typeof sessionId === "string" && SESSION_ID_RE.test(sessionId);
+}
+
+export function formatRateCommandKeyError(helperOutcome) {
+  const detail = typeof helperOutcome === "string" ? helperOutcome.trim() : "";
+  if (!detail || detail === "Nexus's key helper printed no Fireworks key") {
+    return "Could not record rating: no Fireworks API key found — run `nexus login`.";
+  }
+  if (detail === "Nexus's key helper didn't finish") {
+    return "Could not send rating right now — please try /rate again.";
+  }
+  if (detail === "no Node.js found to run Nexus's key helper") {
+    return "Could not record rating: no Node.js found to run Nexus's key helper — run `nexus claude on` to repair it.";
+  }
+  if (detail === "Nexus's key helper does not support --read-only") {
+    return "Could not record rating: Nexus's key helper is out of date — run `nexus claude on` to update it.";
+  }
+  if (detail.startsWith("Nexus's key helper exited ")) {
+    return "Could not read your stored Fireworks API key — unlock your keychain or run `nexus login`.";
+  }
+  return "Could not send rating right now — please try /rate again.";
+}
+
+export function formatRateCommandSubmitMessage(result) {
+  if (result?.ok) {
+    if (result.reasonUnsupported) {
+      return "✓ Rating recorded ($0 tokens; feedback text is not enabled for this account).";
+    }
+    return result.reasonRecorded
+      ? "✓ Rating and feedback recorded ($0 tokens)."
+      : "✓ Rating recorded ($0 tokens).";
+  }
+  if (result?.reason === "invalid-gateway") {
+    return RATE_INVALID_GATEWAY_MESSAGE;
+  }
+  if (result?.reason === "missing-key") {
+    return "Could not record rating: no Fireworks API key found — run `nexus login`.";
+  }
+  if (result?.reason === "rejected" || result?.status === 401) {
+    return "Could not record rating: Fireworks API key was rejected — run `nexus login`.";
+  }
+  if (result?.stage === "verify") {
+    return "Could not verify your Fireworks account right now — please try /rate again.";
+  }
+  if (result?.reason === "forbidden" || result?.status === 403) {
+    return "Session ratings are not enabled for this account.";
+  }
+  if (result?.status === 404) {
+    return "Session ratings are not available on this gateway.";
+  }
+  if (result?.status === 429) {
+    return "Rate limited while sending rating — please try /rate again shortly.";
+  }
+  return "Could not send rating right now — please try /rate again.";
 }
 
 export function isCountableFeedbackTurn(event) {
@@ -141,13 +306,9 @@ function parseCooldownValue(raw) {
 }
 
 export function normalizeFeedbackSettings(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { enabled: false, cooldownMinutes: DEFAULT_FEEDBACK_COOLDOWN_MINUTES };
-  }
-  const parsedCooldown = parseCooldownValue(raw.cooldownMinutes);
   return {
-    enabled: raw.enabled === true,
-    cooldownMinutes: parsedCooldown ?? DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
+    enabled: typeof raw?.enabled === "boolean" ? raw.enabled : null,
+    cooldownMinutes: parseCooldownValue(raw?.cooldownMinutes) ?? DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
   };
 }
 
@@ -171,134 +332,6 @@ export function pickFeedbackTurnTarget({
   const raw = typeof random === "function" ? random() : Math.random();
   const clamped = Number.isFinite(raw) ? Math.min(0.999999999999, Math.max(0, raw)) : 0;
   return low + Math.floor(clamped * (high - low + 1));
-}
-
-export function isValidLocalDayKey(value) {
-  return typeof value === "string" && DAY_KEY_RE.test(value);
-}
-
-function normalizeLocalDayKey(value) {
-  return isValidLocalDayKey(value) ? value : "";
-}
-
-export function isValidRateTipWindowHour(hour) {
-  return (
-    Number.isInteger(hour)
-    && hour >= DEFAULT_RATE_TIP_WINDOW_START_HOUR
-    && hour < DEFAULT_RATE_TIP_WINDOW_END_HOUR
-  );
-}
-
-function normalizeRateTipWindowHour(value) {
-  return isValidRateTipWindowHour(value) ? value : null;
-}
-
-export function localDayKeyFromMs(now = Date.now()) {
-  const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  const y = String(d.getFullYear()).padStart(4, "0");
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-export function localHourFromMs(now = Date.now()) {
-  const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? -1 : d.getHours();
-}
-
-export function isWithinRateTipWindow(now, day, hour) {
-  if (typeof now !== "number" || !Number.isFinite(now)) return false;
-  if (!isValidLocalDayKey(day) || !isValidRateTipWindowHour(hour)) return false;
-  return localDayKeyFromMs(now) === day && localHourFromMs(now) === hour;
-}
-
-export function isRateTipPromptActive(prompt, now) {
-  if (!prompt || prompt.status !== "tip") return false;
-  return isWithinRateTipWindow(now, prompt.tipWindowDay, prompt.tipWindowHour);
-}
-
-export async function readBoundedClockNow(
-  readNow,
-  { timeoutMs = FEEDBACK_RENDER_CLOCK_TIMEOUT_MS, after } = {},
-) {
-  if (typeof readNow !== "function" || !(timeoutMs > 0)) return null;
-  const schedule = after ?? ((ms, fn) => {
-    const id = setTimeout(fn, ms);
-    return { cancel: () => clearTimeout(id) };
-  });
-  return await new Promise((resolve) => {
-    let settled = false;
-    let timer;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      try {
-        timer?.cancel?.();
-      } catch {}
-      resolve(typeof value === "number" && Number.isFinite(value) ? value : null);
-    };
-    try {
-      timer = schedule(timeoutMs, () => finish(null));
-    } catch {
-      finish(null);
-      return;
-    }
-    if (settled) {
-      try {
-        timer?.cancel?.();
-      } catch {}
-      return;
-    }
-    let pending;
-    try {
-      pending = readNow();
-    } catch {
-      finish(null);
-      return;
-    }
-    Promise.resolve(pending).then(
-      (value) => finish(value),
-      () => finish(null),
-    );
-  });
-}
-
-export async function resolveVisibleFeedbackPrompt(
-  prompt,
-  {
-    hasSurvey = false,
-    isWorking = false,
-    bannerShowing = false,
-    bannerNow = 0,
-    clockNow,
-    after,
-    timeoutMs = FEEDBACK_RENDER_CLOCK_TIMEOUT_MS,
-  } = {},
-) {
-  if (!prompt) return null;
-  if (prompt.status !== "tip") return prompt;
-  if (hasSurvey || isWorking || bannerShowing) return null;
-  const promptNow = typeof bannerNow === "number" && Number.isFinite(bannerNow) && bannerNow > 0
-    ? bannerNow
-    : await readBoundedClockNow(clockNow, { timeoutMs, after });
-  return isRateTipPromptActive(prompt, promptNow) ? prompt : null;
-}
-
-export function msUntilRateTipWindowEnd(now, day, hour) {
-  if (!isWithinRateTipWindow(now, day, hour)) return 0;
-  const d = new Date(now);
-  const nextHour = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour + 1, 0, 0, 0).getTime();
-  return Number.isFinite(nextHour) ? Math.max(0, nextHour - now) : 0;
-}
-
-export function pickRateTipWindowHour({ random = Math.random } = {}) {
-  const span = DEFAULT_RATE_TIP_WINDOW_END_HOUR - DEFAULT_RATE_TIP_WINDOW_START_HOUR;
-  const raw = typeof random === "function" ? random() : Math.random();
-  const clamped = Number.isFinite(raw) ? Math.min(0.999999999999, Math.max(0, raw)) : 0;
-  return DEFAULT_RATE_TIP_WINDOW_START_HOUR + Math.floor(clamped * span);
 }
 
 function nonNegInt(value) {
@@ -348,81 +381,86 @@ function recentRatedTimestamps(timestamps, { now, windowMs }) {
   return recent;
 }
 
-function upsertShownDay(days, day) {
-  return [...days.filter((item) => item !== day), day];
+export function computeFeedbackMinGapMs({
+  windowMs = DEFAULT_FEEDBACK_COOLDOWN_MINUTES * 60_000,
+  answersPerWindow = DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
+} = {}) {
+  const safeWindowMs = typeof windowMs === "number" && Number.isFinite(windowMs) && windowMs > 0
+    ? Math.floor(windowMs)
+    : 0;
+  const safeAnswers = typeof answersPerWindow === "number" && Number.isFinite(answersPerWindow) && answersPerWindow >= 1
+    ? Math.floor(answersPerWindow)
+    : 1;
+  return Math.floor(safeWindowMs / safeAnswers);
 }
 
-function normalizeRateTipShownDays(raw, scalarDay, lastRateTipAt) {
-  let deduped = [];
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (isValidLocalDayKey(item)) {
-        deduped = upsertShownDay(deduped, item);
-      }
-    }
+function validActivityTimestamp(ts, now) {
+  const clean = nonNegInt(ts);
+  return clean > 0 && clean <= now + CLOCK_SKEW_RESET_MS ? clean : 0;
+}
+
+function latestValidNudgedAt(normState, now) {
+  const globalValid = validActivityTimestamp(normState.lastNudgedAt, now);
+  if (globalValid > 0) return globalValid;
+  let latest = 0;
+  for (const entry of Object.values(normState.sessions)) {
+    const valid = validActivityTimestamp(entry.nudgedAt, now);
+    if (valid > latest) latest = valid;
   }
-  const explicit = normalizeLocalDayKey(scalarDay);
-  const seed = explicit
-    || (deduped.length === 0 && lastRateTipAt > 0 ? normalizeLocalDayKey(localDayKeyFromMs(lastRateTipAt)) : "");
-  const merged = seed && !deduped.includes(seed) ? [...deduped, seed] : deduped;
-  return merged.slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+  return latest;
 }
 
-function upsertRateTipWindow(windows, day, hour) {
-  return [...windows.filter((entry) => entry.day !== day), { day, hour }];
-}
-
-function lookupRateTipWindowHour(windows, day) {
-  const found = windows.find((entry) => entry.day === day);
-  return found ? found.hour : null;
-}
-
-function normalizeRateTipWindows(raw, scalarDay, scalarHour) {
-  let deduped = [];
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      if (isValidLocalDayKey(item.day) && isValidRateTipWindowHour(item.hour)) {
-        deduped = upsertRateTipWindow(deduped, item.day, item.hour);
-      }
-    }
+function lastActivityAtNormalized(normState, now) {
+  let latest = latestValidNudgedAt(normState, now);
+  for (const ts of normState.ratedTimestamps) {
+    const valid = validActivityTimestamp(ts, now);
+    if (valid > latest) latest = valid;
   }
-  const rawDay = normalizeLocalDayKey(scalarDay);
-  const rawHour = normalizeRateTipWindowHour(scalarHour);
-  const merged = rawDay !== "" && rawHour !== null && lookupRateTipWindowHour(deduped, rawDay) === null
-    ? [...deduped, { day: rawDay, hour: rawHour }]
-    : deduped;
-  return merged.slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+  return latest;
+}
+
+export function lastFeedbackActivityAt(state, now = Date.now()) {
+  return lastActivityAtNormalized(normalizeFeedbackState(state), now);
+}
+
+function activeMinGapRemainingMsNormalized(normState, { now, minGapMs }) {
+  if (!(minGapMs > 0)) return 0;
+  const lastAt = lastActivityAtNormalized(normState, now);
+  if (lastAt <= 0) return 0;
+  const elapsed = now >= lastAt ? now - lastAt : 0;
+  return elapsed < minGapMs ? minGapMs - elapsed : 0;
+}
+
+export function activeMinGapRemainingMs(
+  state,
+  { now = Date.now(), minGapMs = computeFeedbackMinGapMs() } = {},
+) {
+  return activeMinGapRemainingMsNormalized(normalizeFeedbackState(state), { now, minGapMs });
 }
 
 export function normalizeFeedbackState(raw) {
   const record = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const sessions = {};
+  let maxSessionNudgedAt = 0;
   if (record.sessions && typeof record.sessions === "object" && !Array.isArray(record.sessions)) {
     for (const [id, entry] of Object.entries(record.sessions)) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const nudgedAt = nonNegInt(entry.nudgedAt);
       const ratedAt = nonNegInt(entry.ratedAt);
       const grade = normalizeGrade(entry.grade);
+      if (nudgedAt > maxSessionNudgedAt) maxSessionNudgedAt = nudgedAt;
       if (nudgedAt > 0 || ratedAt > 0) {
         sessions[id] = { nudgedAt, ratedAt, grade };
       }
     }
   }
-  const lastRateTipAt = nonNegInt(record.lastRateTipAt);
-  const rateTipShownDays = normalizeRateTipShownDays(record.rateTipShownDays, record.lastRateTipDay, lastRateTipAt);
-  const rateTipWindows = normalizeRateTipWindows(record.rateTipWindows, record.rateTipWindowDay, record.rateTipWindowHour);
-  const latestWindow = rateTipWindows.at(-1) ?? null;
+  const explicitLastNudgedAt = nonNegInt(record.lastNudgedAt);
+  const lastNudgedAt = explicitLastNudgedAt > 0 ? explicitLastNudgedAt : maxSessionNudgedAt;
   return {
     ratedTimestamps: normalizeRatedTimestamps(record.ratedTimestamps),
     consecutiveIgnored: nonNegInt(record.consecutiveIgnored),
     backoffUntil: nonNegInt(record.backoffUntil),
-    lastRateTipAt,
-    lastRateTipDay: rateTipShownDays.at(-1) ?? "",
-    rateTipShownDays,
-    rateTipWindowDay: latestWindow ? latestWindow.day : "",
-    rateTipWindowHour: latestWindow ? latestWindow.hour : null,
-    rateTipWindows,
+    lastNudgedAt,
     sessions,
   };
 }
@@ -488,6 +526,12 @@ export function evaluateActiveFeedbackNudge({
     return { shouldNudge: false, reason: "cooldown", remainingMs };
   }
 
+  const minGapMs = computeFeedbackMinGapMs({ windowMs, answersPerWindow });
+  const minGapRemainingMs = activeMinGapRemainingMsNormalized(norm, { now, minGapMs });
+  if (minGapRemainingMs > 0) {
+    return { shouldNudge: false, reason: "min-gap", remainingMs: minGapRemainingMs };
+  }
+
   return { shouldNudge: true, reason: "eligible", remainingMs: 0 };
 }
 
@@ -526,13 +570,22 @@ export function applyActiveFeedbackNudge(
     backoffUntil: consecutiveIgnored >= ignoreBackoffStreak
       ? ts + windowMs
       : (backoffExpired ? 0 : norm.backoffUntil),
-    lastRateTipAt: norm.lastRateTipAt,
-    lastRateTipDay: norm.lastRateTipDay,
-    rateTipShownDays: norm.rateTipShownDays,
-    rateTipWindowDay: norm.rateTipWindowDay,
-    rateTipWindowHour: norm.rateTipWindowHour,
-    rateTipWindows: norm.rateTipWindows,
+    lastNudgedAt: ts,
     sessions,
+  };
+}
+
+export function applyFeedbackDismissed(state, { now = Date.now() } = {}) {
+  const norm = normalizeFeedbackState(state);
+  const ts = nonNegInt(now);
+  if (ts <= 0) return norm;
+  const prevLastNudgedAt = latestValidNudgedAt(norm, ts);
+  return {
+    ratedTimestamps: pruneRatedTimestamps(norm.ratedTimestamps, ts),
+    consecutiveIgnored: norm.consecutiveIgnored,
+    backoffUntil: norm.backoffUntil,
+    lastNudgedAt: Math.max(prevLastNudgedAt, ts),
+    sessions: pruneFeedbackSessions(norm.sessions, ts),
   };
 }
 
@@ -560,150 +613,8 @@ export function applyFeedbackRated(state, { sessionId, grade = "", now = Date.no
     ratedTimestamps: pruneRatedTimestamps([...norm.ratedTimestamps, ts], ts),
     consecutiveIgnored: 0,
     backoffUntil: 0,
-    lastRateTipAt: norm.lastRateTipAt,
-    lastRateTipDay: norm.lastRateTipDay,
-    rateTipShownDays: norm.rateTipShownDays,
-    rateTipWindowDay: norm.rateTipWindowDay,
-    rateTipWindowHour: norm.rateTipWindowHour,
-    rateTipWindows: norm.rateTipWindows,
+    lastNudgedAt: latestValidNudgedAt(norm, ts),
     sessions: nextSessions,
-  };
-}
-
-export function assignDailyRateTipWindow(
-  state,
-  { now = Date.now(), localDay = localDayKeyFromMs(now), windowHour = null, random = Math.random } = {},
-) {
-  const norm = normalizeFeedbackState(state);
-  const dayKey = normalizeLocalDayKey(localDay);
-  if (!dayKey) return { state: norm, changed: false };
-  if (lookupRateTipWindowHour(norm.rateTipWindows, dayKey) !== null) {
-    return { state: norm, changed: false };
-  }
-  const chosenHour = windowHour !== null && windowHour !== undefined
-    ? normalizeRateTipWindowHour(windowHour)
-    : pickRateTipWindowHour({ random });
-  if (chosenHour === null) return { state: norm, changed: false };
-  const rateTipWindows = upsertRateTipWindow(norm.rateTipWindows, dayKey, chosenHour)
-    .slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
-  return {
-    state: {
-      ...norm,
-      rateTipWindowDay: dayKey,
-      rateTipWindowHour: chosenHour,
-      rateTipWindows,
-    },
-    changed: true,
-  };
-}
-
-export function evaluateRateTip({
-  settings,
-  state,
-  isAutoSession,
-  completedTurns,
-  now = Date.now(),
-  localDay = localDayKeyFromMs(now),
-  localHour = localHourFromMs(now),
-  env = {},
-  minTurns = DEFAULT_RATE_TIP_MIN_TURNS,
-}) {
-  const cfg = normalizeFeedbackSettings(settings);
-  if (!cfg.enabled) return { shouldShow: false, reason: "disabled", remainingMs: 0 };
-  if (isFeedbackSilencedByEnv(env)) return { shouldShow: false, reason: "silenced", remainingMs: 0 };
-  if (!isAutoSession) return { shouldShow: false, reason: "not-auto", remainingMs: 0 };
-  if (!Number.isFinite(completedTurns) || completedTurns < minTurns) {
-    return { shouldShow: false, reason: "below-min-turns", remainingMs: 0 };
-  }
-
-  const dayKey = normalizeLocalDayKey(localDay);
-  if (!dayKey) return { shouldShow: false, reason: "outside-window", remainingMs: 0 };
-
-  const norm = normalizeFeedbackState(state);
-  if (norm.rateTipShownDays.includes(dayKey)) {
-    return { shouldShow: false, reason: "shown-today", remainingMs: 0 };
-  }
-
-  if (
-    !isValidRateTipWindowHour(localHour)
-    || lookupRateTipWindowHour(norm.rateTipWindows, dayKey) !== localHour
-  ) {
-    return { shouldShow: false, reason: "outside-window", remainingMs: 0 };
-  }
-
-  return { shouldShow: true, reason: "eligible", remainingMs: 0 };
-}
-
-export function applyRateTipShown(
-  state,
-  { now = Date.now(), localDay = localDayKeyFromMs(now) } = {},
-) {
-  const norm = normalizeFeedbackState(state);
-  const ts = Math.max(0, Math.floor(now));
-  const dayKey = normalizeLocalDayKey(localDay);
-  const rateTipShownDays = dayKey
-    ? upsertShownDay(norm.rateTipShownDays, dayKey).slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS)
-    : norm.rateTipShownDays;
-  return {
-    ratedTimestamps: pruneRatedTimestamps(norm.ratedTimestamps, ts),
-    consecutiveIgnored: norm.consecutiveIgnored,
-    backoffUntil: norm.backoffUntil,
-    lastRateTipAt: ts,
-    lastRateTipDay: dayKey || norm.lastRateTipDay,
-    rateTipShownDays,
-    rateTipWindowDay: norm.rateTipWindowDay,
-    rateTipWindowHour: norm.rateTipWindowHour,
-    rateTipWindows: norm.rateTipWindows,
-    sessions: pruneFeedbackSessions(norm.sessions, ts),
-  };
-}
-
-export function revertRateTipShown(
-  state,
-  { dayKey, claimedAt = 0, prevLastRateTipAt = 0, prevRateTipShownDays = [] } = {},
-) {
-  const norm = normalizeFeedbackState(state);
-  const targetDay = normalizeLocalDayKey(dayKey);
-  const normalizedClaimedAt = nonNegInt(claimedAt);
-  const hasClaimedDay = Boolean(targetDay && norm.rateTipShownDays.includes(targetDay));
-  const matchesClaimedAt = normalizedClaimedAt > 0 && norm.lastRateTipAt === normalizedClaimedAt;
-  if (!hasClaimedDay && !matchesClaimedAt) {
-    return { state: norm, changed: false };
-  }
-  if (hasClaimedDay && norm.lastRateTipDay === targetDay && normalizedClaimedAt > 0 && !matchesClaimedAt) {
-    return { state: norm, changed: false };
-  }
-  let rateTipShownDays = hasClaimedDay
-    ? norm.rateTipShownDays.filter((day) => day !== targetDay)
-    : norm.rateTipShownDays;
-  if (hasClaimedDay && Array.isArray(prevRateTipShownDays) && prevRateTipShownDays.length > 0) {
-    const missingPrev = prevRateTipShownDays.filter(
-      (day) => day !== targetDay && isValidLocalDayKey(day) && !rateTipShownDays.includes(day),
-    );
-    if (missingPrev.length > 0) {
-      rateTipShownDays = [...missingPrev, ...rateTipShownDays].slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
-    }
-  }
-  const lastRateTipDay = rateTipShownDays.at(-1) ?? "";
-  let lastRateTipAt = norm.lastRateTipAt;
-  if (matchesClaimedAt) {
-    lastRateTipAt = nonNegInt(prevLastRateTipAt);
-  } else if (
-    hasClaimedDay
-    && rateTipShownDays.length === 0
-    && lastRateTipAt > 0
-    && localDayKeyFromMs(lastRateTipAt) === targetDay
-  ) {
-    lastRateTipAt = nonNegInt(prevLastRateTipAt);
-  }
-  return {
-    state: {
-      ...norm,
-      lastRateTipAt,
-      lastRateTipDay,
-      rateTipShownDays,
-    },
-    changed: true,
   };
 }
 
@@ -719,8 +630,8 @@ function headerValue(headers, name) {
   return "";
 }
 
-function fetchWithTimeout(rawFetch, url, init, timeoutMs, after) {
-  if (!(timeoutMs > 0)) return Promise.reject(new Error("timeout"));
+function runWithTimeout(fn, timeoutMs, after) {
+  if (!(timeoutMs > 0)) return Promise.reject(Object.assign(new Error("timeout"), { isTimeout: true }));
   const schedule = after ?? ((ms, fn) => {
     const id = setTimeout(fn, ms);
     return { cancel: () => clearTimeout(id) };
@@ -728,11 +639,11 @@ function fetchWithTimeout(rawFetch, url, init, timeoutMs, after) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer;
-    const done = (fn, value) => {
+    const done = (cb, value) => {
       if (settled) return;
       settled = true;
       try { timer?.cancel?.(); } catch {}
-      fn(value);
+      cb(value);
     };
     try {
       timer = schedule(timeoutMs, () => done(reject, Object.assign(new Error("timeout"), { isTimeout: true })));
@@ -741,12 +652,49 @@ function fetchWithTimeout(rawFetch, url, init, timeoutMs, after) {
       return;
     }
     Promise.resolve()
-      .then(() => rawFetch(url, init))
+      .then(fn)
       .then(
         (res) => done(resolve, res),
         (err) => done(reject, err),
       );
   });
+}
+
+function fetchWithTimeout(rawFetch, url, init, timeoutMs, after) {
+  return runWithTimeout(() => rawFetch(url, init), timeoutMs, after);
+}
+
+async function sha256Hex(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) return "";
+  const subtle = globalThis.crypto?.subtle;
+  if (typeof subtle?.digest !== "function") return "";
+  const hash = await subtle.digest("SHA-256", new TextEncoder().encode(trimmed));
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function readModSavedAccountId(fs, home, key) {
+  if (!fs || !home) return "";
+  const trimmedKey = typeof key === "string" ? key.trim() : "";
+  if (!trimmedKey) return "";
+  const filePath = joinSubpath(home, MINTED_KEY_STATE_FILE);
+  if (!filePath) return "";
+  const saved = await readBoundedModJson(fs, filePath, MINTED_KEY_STATE_MAX_BYTES);
+  if (
+    !saved
+    || typeof saved.keyId !== "string"
+    || !saved.keyId
+    || typeof saved.userName !== "string"
+    || !saved.userName
+    || typeof saved.keyFingerprint !== "string"
+    || !saved.keyFingerprint
+  ) {
+    return "";
+  }
+  const activeFingerprint = await sha256Hex(trimmedKey).catch(() => "");
+  if (!activeFingerprint || saved.keyFingerprint !== activeFingerprint) return "";
+  const accountId = /^accounts\/([^/]+)\//.exec(saved.userName)?.[1] ?? "";
+  return ACCOUNT_ID_RE.test(accountId) ? accountId : "";
 }
 
 function makeEventId(sessionId, now) {
@@ -767,19 +715,37 @@ function fingerprintText(text) {
   return `${text.length}:${(h >>> 0).toString(16)}`;
 }
 
+function responseRecordedReasonFromText(rawText) {
+  if (typeof rawText !== "string" || !rawText || utf8ByteLength(rawText) > MAX_SIGNALS_RESPONSE_BYTES) {
+    return null;
+  }
+  try {
+    const body = JSON.parse(rawText);
+    const signals = body?.signals;
+    if (!Array.isArray(signals)) return null;
+    return signals.some((sig) => (sig?.signalName ?? sig?.signal_name) === "user_rating_reason");
+  } catch {
+    return null;
+  }
+}
+
 export async function submitFeedbackRating({
   fetch: rawFetch,
   key,
   sessionId,
   grade,
+  reason = "",
   gatewayUrl = "",
   allowLoopback = false,
+  fs = null,
+  home = "",
   now = Date.now(),
   clock = Date.now,
   cache = null,
   timeoutMs = FEEDBACK_SUBMIT_TIMEOUT_MS,
   after,
   eventId = "",
+  includeDetails = false,
 }) {
   const trimmedKey = typeof key === "string" ? key.trim() : "";
   if (!trimmedKey) return { ok: false, reason: "missing-key", status: 0 };
@@ -788,23 +754,62 @@ export async function submitFeedbackRating({
   }
   const base = normalizeFeedbackGatewayUrl(gatewayUrl, { allowLoopback });
   if (!base) return { ok: false, reason: "invalid-gateway", status: 0 };
+  if (!(timeoutMs > 0)) {
+    return {
+      ok: false,
+      reason: "timeout",
+      status: 0,
+      ...(includeDetails ? { stage: "verify" } : {}),
+    };
+  }
 
+  const normalizedReason = normalizeRateReason(reason);
+  const withReasonDetails = Boolean(includeDetails || normalizedReason);
   const readClock = typeof clock === "function" ? clock : Date.now;
+  let stage = "verify";
   try {
     const wallStart = await readClock();
-    const remaining = async () => {
+    const rawRemaining = async () => {
       const current = await readClock();
       const elapsed = Number.isFinite(current) && Number.isFinite(wallStart)
         ? Math.max(0, current - wallStart)
         : 0;
-      return Math.max(1, timeoutMs - elapsed);
+      return timeoutMs - elapsed;
     };
     const print = fingerprintText(`${base}\n${trimmedKey}`);
     let accountId = cache && cache.fingerprint === print && ACCOUNT_ID_RE.test(cache.accountId ?? "")
       ? cache.accountId
       : "";
+    let checkedSavedAccount = false;
+    if (!accountId && fs && home) {
+      checkedSavedAccount = true;
+      const savedBudget = Math.min(250, await rawRemaining());
+      if (savedBudget > 0) {
+        const savedAccount = await runWithTimeout(
+          () => readModSavedAccountId(fs, home, trimmedKey),
+          savedBudget,
+          after,
+        ).catch(() => "");
+        if (ACCOUNT_ID_RE.test(savedAccount)) {
+          accountId = savedAccount;
+          if (cache) {
+            cache.fingerprint = print;
+            cache.accountId = accountId;
+          }
+        }
+      }
+    }
     let verifiedAccount = false;
     if (!accountId) {
+      const verifyBudget = checkedSavedAccount ? await rawRemaining() : timeoutMs;
+      if (verifyBudget <= 0) {
+        return {
+          ok: false,
+          reason: "timeout",
+          status: 0,
+          ...(includeDetails ? { stage: "verify" } : {}),
+        };
+      }
       verifiedAccount = true;
       const verified = await fetchWithTimeout(
         rawFetch,
@@ -814,7 +819,7 @@ export async function submitFeedbackRating({
           redirect: "manual",
           headers: { Authorization: `Bearer ${trimmedKey}` },
         },
-        Math.max(1, timeoutMs),
+        Math.max(1, verifyBudget),
         after,
       );
       if (verified?.status === 401 || verified?.status === 403) {
@@ -822,11 +827,21 @@ export async function submitFeedbackRating({
           cache.fingerprint = undefined;
           cache.accountId = undefined;
         }
-        return { ok: false, reason: "rejected", status: verified.status };
+        return {
+          ok: false,
+          reason: "rejected",
+          status: verified.status,
+          ...(includeDetails ? { stage: "verify" } : {}),
+        };
       }
       accountId = headerValue(verified?.headers, "x-fireworks-account-id").replace(/^accounts\//, "");
       if (!verified?.ok || !ACCOUNT_ID_RE.test(accountId)) {
-        return { ok: false, reason: "http", status: verified?.status ?? 0 };
+        return {
+          ok: false,
+          reason: "http",
+          status: verified?.status ?? 0,
+          ...(includeDetails ? { stage: "verify" } : {}),
+        };
       }
       if (cache) {
         cache.fingerprint = print;
@@ -834,43 +849,101 @@ export async function submitFeedbackRating({
       }
     }
 
-    const res = await fetchWithTimeout(
-      rawFetch,
-      `${base}/v1/accounts/${encodeURIComponent(accountId)}/signals:batch`,
-      {
-        method: "POST",
-        redirect: "manual",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Api-Key": trimmedKey,
-        },
-        body: JSON.stringify({
-          signals: [{
-            session_id: sessionId,
-            external_event_id: eventId || makeEventId(sessionId, now),
-            grade,
-          }],
-        }),
-      },
-      verifiedAccount ? await remaining() : Math.max(1, timeoutMs),
-      after,
-    );
-    if (res?.ok || res?.status === 409) {
-      return { ok: true, status: res.status };
-    }
-    if (res?.status === 401) {
-      if (cache) {
-        cache.fingerprint = undefined;
-        cache.accountId = undefined;
+    stage = "submit";
+    const resolvedEventId = eventId || makeEventId(sessionId, now);
+    const send = async (itemReason, useElapsedBudget) => {
+      const remainingMs = useElapsedBudget ? await rawRemaining() : timeoutMs;
+      if (useElapsedBudget && includeDetails && remainingMs <= 0) {
+        return { ok: false, reason: "timeout", status: 0, stage: "submit" };
       }
-      return { ok: false, reason: "rejected", status: res.status };
+      const res = await fetchWithTimeout(
+        rawFetch,
+        `${base}/v1/accounts/${encodeURIComponent(accountId)}/signals:batch`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Api-Key": trimmedKey,
+          },
+          body: JSON.stringify({
+            signals: [{
+              session_id: sessionId,
+              external_event_id: resolvedEventId,
+              grade,
+              ...(itemReason ? { reason: itemReason } : {}),
+            }],
+          }),
+        },
+        Math.max(1, remainingMs),
+        after,
+      );
+      if (res?.ok) {
+        if (!withReasonDetails) {
+          return { ok: true, status: res.status };
+        }
+        const recordedReason = itemReason ? responseRecordedReasonFromText(res?.text) : null;
+        return {
+          ok: true,
+          status: res.status,
+          reasonRecorded: recordedReason === true,
+          reasonUnsupported: recordedReason === false,
+        };
+      }
+      if (res?.status === 409) {
+        return withReasonDetails
+          ? { ok: true, status: 409, reasonRecorded: false, reasonUnsupported: false }
+          : { ok: true, status: 409 };
+      }
+      if (res?.status === 401) {
+        if (cache) {
+          cache.fingerprint = undefined;
+          cache.accountId = undefined;
+        }
+        return {
+          ok: false,
+          reason: "rejected",
+          status: res.status,
+          ...(includeDetails ? { stage: "submit" } : {}),
+        };
+      }
+      if (res?.status === 403) {
+        return {
+          ok: false,
+          reason: "forbidden",
+          status: res.status,
+          ...(includeDetails ? { stage: "submit" } : {}),
+        };
+      }
+      return {
+        ok: false,
+        reason: "http",
+        status: res?.status ?? 0,
+        ...(includeDetails ? { stage: "submit" } : {}),
+      };
+    };
+
+    const first = await send(normalizedReason, verifiedAccount || checkedSavedAccount);
+    if (first.ok) {
+      return first;
     }
-    if (res?.status === 403) {
-      return { ok: false, reason: "forbidden", status: res.status };
+    // Retry once without reason if the server rejects the optional reason field
+    // (400 or 403) so the grade is still recorded.
+    if (normalizedReason && (first.status === 400 || first.status === 403) && (await rawRemaining()) > 250) {
+      const fallback = await send("", true);
+      if (fallback.ok) {
+        return { ...fallback, reasonRecorded: false, reasonUnsupported: true };
+      }
+      return fallback;
     }
-    return { ok: false, reason: "http", status: res?.status ?? 0 };
+    return first;
   } catch (error) {
-    return { ok: false, reason: error?.isTimeout ? "timeout" : "network", status: 0 };
+    return {
+      ok: false,
+      reason: error?.isTimeout ? "timeout" : "network",
+      status: 0,
+      ...(includeDetails ? { stage } : {}),
+    };
   }
 }
 
@@ -1045,6 +1118,8 @@ export async function isNexusRateCommandActive({
   userSettings = null,
   projectSettings = null,
   localSettings = null,
+  flagSettings = null,
+  policySettings = null,
   home = "",
   claudeConfigDir = "",
   cwd = "",
@@ -1055,6 +1130,8 @@ export async function isNexusRateCommandActive({
     hasExternalRateHook(userSettings)
     || hasExternalRateHook(projectSettings)
     || hasExternalRateHook(localSettings)
+    || hasExternalRateHook(flagSettings)
+    || hasExternalRateHook(policySettings)
   ) {
     return false;
   }
@@ -1084,6 +1161,7 @@ export function newFeedbackLifecycle() {
     generation: 0,
     abovePromptSeen: false,
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     bannerShowing: false,
     activePromptId: 0,
@@ -1104,6 +1182,7 @@ export function bumpFeedbackGeneration(lifecycle) {
 export function isFeedbackBannerSuppressed(lifecycle, { timerActive = false } = {}) {
   return Boolean(
     lifecycle.hasSurvey
+    || lifecycle.isCollapsed
     || lifecycle.bannerShowing
     || timerActive
     || (lifecycle.abovePromptSeen && lifecycle.isWorking),
@@ -1114,6 +1193,7 @@ export function recordAbovePromptRender(
   lifecycle,
   {
     hasSurvey = false,
+    isCollapsed = false,
     isWorking = false,
     bannerShowing = false,
     promptStatus = null,
@@ -1121,13 +1201,17 @@ export function recordAbovePromptRender(
 ) {
   lifecycle.abovePromptSeen = true;
   lifecycle.hasSurvey = Boolean(hasSurvey);
+  lifecycle.isCollapsed = Boolean(isCollapsed);
   lifecycle.isWorking = Boolean(isWorking);
   lifecycle.bannerShowing = Boolean(bannerShowing);
 
-  const canDisplayFeedback = !lifecycle.hasSurvey && !lifecycle.isWorking && !lifecycle.bannerShowing;
+  const canDisplayFeedback = !lifecycle.hasSurvey
+    && !lifecycle.isCollapsed
+    && !lifecycle.isWorking
+    && !lifecycle.bannerShowing;
   if (
     canDisplayFeedback
-    && (promptStatus === "remind" || promptStatus === "tip")
+    && promptStatus === "remind"
     && lifecycle.activePromptId > 0
   ) {
     lifecycle.renderedPromptId = lifecycle.activePromptId;
@@ -1151,7 +1235,7 @@ export function shouldClearBannerOnPromptSubmit(
 ) {
   if (!promptStatus) return false;
   if (
-    (promptStatus === "remind" || promptStatus === "tip")
+    promptStatus === "remind"
     && lifecycle.abovePromptSeen
     && lifecycle.activePromptId > 0
     && lifecycle.renderedPromptId !== lifecycle.activePromptId
@@ -1159,7 +1243,7 @@ export function shouldClearBannerOnPromptSubmit(
     return false;
   }
   if (allowRateCommand && isRatePromptText(text)) {
-    return promptStatus === "tip";
+    return false;
   }
   return true;
 }
@@ -1192,7 +1276,68 @@ function isModLockStale(info, parsed, clockMs, staleMs) {
   return (clockMs - refTs >= staleMs) || (refTs - clockMs > LOCK_FUTURE_SKEW_MS);
 }
 
-async function releaseModFeedbackLock(fs, lockPath, token, lockVersion) {
+function parentDirsBelowRoot(filePath, rootDir) {
+  if (typeof filePath !== "string" || !filePath || typeof rootDir !== "string" || !rootDir) {
+    return null;
+  }
+  const normFile = normalizeComparePath(filePath);
+  if (normFile.endsWith("/")) return null;
+  const rawRoot = normalizeComparePath(rootDir);
+  const isPosixRoot = /^\/+$/.test(rawRoot);
+  const normRoot = isPosixRoot ? "/" : rawRoot.replace(/\/+$/, "");
+  let rel = "";
+  if (isPosixRoot) {
+    if (!normFile.startsWith("/")) return null;
+    rel = normFile.replace(/^\/+/, "");
+  } else if (normFile.startsWith(`${normRoot}/`)) {
+    rel = normFile.slice(normRoot.length + 1);
+  } else {
+    return null;
+  }
+  const segments = rel.split("/").filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg === "." || seg === "..")) {
+    return null;
+  }
+  if (segments.length === 1) return [];
+  const base = isPosixRoot ? "" : rootDir.replace(/[\\/]+$/, "");
+  const dirs = [];
+  let current = base;
+  for (const seg of segments.slice(0, -1)) {
+    current = `${current}/${seg}`;
+    dirs.push(current);
+  }
+  return dirs;
+}
+
+function makeInvalidParentDirError(info) {
+  if (info?.isLink) {
+    return Object.assign(new Error("parent path is a symlink"), { code: "ELOOP" });
+  }
+  return Object.assign(new Error("parent path is not a directory"), { code: "ENOTDIR" });
+}
+
+// Reject symlinked or non-directory parents strictly below rootDir so OS-level
+// symlinks above home (e.g. /tmp -> /private/tmp) never trigger false positives.
+async function checkModParentDirs(fs, filePath, rootDir) {
+  if (!rootDir) return null;
+  const dirs = parentDirsBelowRoot(filePath, rootDir);
+  if (!dirs) {
+    return Object.assign(new Error("path escapes root directory"), { code: "EINVAL" });
+  }
+  for (const dir of dirs) {
+    const st = await safeStat(fs, dir);
+    if (st.error) return st.error;
+    if (!st.supported) return null;
+    if (!st.info) return null;
+    if (st.info.isLink || st.info.kind !== "dir") {
+      return makeInvalidParentDirError(st.info);
+    }
+  }
+  return null;
+}
+
+async function releaseModFeedbackLock(fs, lockPath, token, lockVersion, rootDir) {
+  if (await checkModParentDirs(fs, lockPath, rootDir)) return;
   const st = await safeStat(fs, lockPath);
   if (st.error || (st.supported && (!st.info || st.info.isLink || st.info.kind !== "file"))) {
     return;
@@ -1210,40 +1355,120 @@ async function releaseModFeedbackLock(fs, lockPath, token, lockVersion) {
   await safeRemove(fs, lockPath);
 }
 
-async function tryClearStaleModLock(fs, lockPath, expectedToken, clock, staleMs) {
-  if (typeof fs?.rename !== "function") return false;
-  const asidePath = `${lockPath}.stale.${makeLockToken()}`;
+const fsRenameSupport = new WeakMap();
+
+export function markFsRenameSupported(fs, supported) {
+  if (fs && typeof fs === "object") {
+    fsRenameSupport.set(fs, Boolean(supported));
+  }
+}
+
+async function probeFsRenameSupport(fs, targetPath) {
+  if (typeof fs?.rename !== "function" || fsRenameSupport.get(fs) === false) {
+    return false;
+  }
+  if (fsRenameSupport.get(fs) === undefined) {
+    const probePath = `${targetPath}.probe.${makeLockToken()}.tmp`;
+    try {
+      await fs.rename(probePath, probePath);
+      fsRenameSupport.set(fs, true);
+    } catch (error) {
+      fsRenameSupport.set(fs, !isMissingApiCallError(error, "rename"));
+    }
+  }
+  return fsRenameSupport.get(fs) !== false;
+}
+
+async function tryClearStaleModLock(fs, lockPath, expectedToken, clock, staleMs, rootDir) {
+  if (await checkModParentDirs(fs, lockPath, rootDir)) return false;
+  if (await probeFsRenameSupport(fs, lockPath)) {
+    const asidePath = `${lockPath}.stale.${makeLockToken()}`;
+    let renamed = false;
+    try {
+      await fs.rename(lockPath, asidePath);
+      renamed = true;
+    } catch (error) {
+      if (isMissingApiCallError(error, "rename")) {
+        fsRenameSupport.set(fs, false);
+      } else {
+        return false;
+      }
+    }
+    if (renamed) {
+      const asideStat = await safeStat(fs, asidePath);
+      if (asideStat.error || (asideStat.supported && (!asideStat.info || asideStat.info.isLink || asideStat.info.kind !== "file"))) {
+        return false;
+      }
+      const asideRaw = await safeRead(fs, asidePath);
+      const asideParsed = parseLockPayload(asideRaw);
+      const sameHolder = !expectedToken || asideParsed?.token === expectedToken;
+      const nowMs = await clock();
+      if (sameHolder && isModLockStale(asideStat.info, asideParsed, nowMs, staleMs)) {
+        await safeRemove(fs, asidePath);
+        return true;
+      }
+      // Another process replaced the lock right before our rename: restore without overwriting a newer lock.
+      if (asideRaw !== null && typeof fs?.write === "function") {
+        try {
+          await fs.write(lockPath, asideRaw, { ifVersion: 0 });
+        } catch {}
+      }
+      await safeRemove(fs, asidePath);
+      return false;
+    }
+  }
+
+  if (typeof fs?.remove !== "function") return false;
+  const cur = await safeStat(fs, lockPath);
+  if (cur.error || !cur.supported || !cur.info || cur.info.isLink || cur.info.kind !== "file") {
+    return false;
+  }
+  if (typeof cur.info.version !== "number" || !Number.isFinite(cur.info.version)) {
+    return false;
+  }
+  const parsed = parseLockPayload(await safeRead(fs, lockPath));
+  const sameHolder = !expectedToken || parsed?.token === expectedToken;
+  if (!sameHolder || !isModLockStale(cur.info, parsed, await clock(), staleMs)) {
+    return false;
+  }
   try {
-    await fs.rename(lockPath, asidePath);
+    const removed = await fs.remove(lockPath, { ifVersion: cur.info.version });
+    if (removed && typeof removed === "object") {
+      if ("isDeleted" in removed) return removed.isDeleted === true;
+      if ("deleted" in removed) return removed.deleted === true;
+    }
+    return false;
   } catch {
     return false;
   }
-  const asideStat = await safeStat(fs, asidePath);
-  if (asideStat.error || (asideStat.supported && (!asideStat.info || asideStat.info.isLink || asideStat.info.kind !== "file"))) {
-    return false;
+}
+
+function isModFsExistsError(error) {
+  if (!error) return false;
+  if (typeof error === "object" && error.code === "EEXIST") return true;
+  const message = typeof error === "string"
+    ? error
+    : typeof error?.message === "string"
+      ? error.message
+      : "";
+  return / failed: EEXIST$/.test(message) || /^EEXIST(?::|\b)/.test(message);
+}
+
+function makeInvalidLockPathError(info) {
+  if (info?.isLink) {
+    return Object.assign(new Error("lock path is a symlink"), { code: "ELOOP" });
   }
-  const asideRaw = await safeRead(fs, asidePath);
-  const asideParsed = parseLockPayload(asideRaw);
-  const sameHolder = !expectedToken || asideParsed?.token === expectedToken;
-  const nowMs = await clock();
-  if (sameHolder && isModLockStale(asideStat.info, asideParsed, nowMs, staleMs)) {
-    await safeRemove(fs, asidePath);
-    return true;
+  if (info?.kind === "dir") {
+    return Object.assign(new Error("lock path is a directory"), { code: "EISDIR" });
   }
-  // Another process replaced the lock right before our rename: restore without overwriting a newer lock.
-  if (asideRaw !== null && typeof fs?.write === "function") {
-    try {
-      await fs.write(lockPath, asideRaw, { ifVersion: 0 });
-    } catch {}
-  }
-  await safeRemove(fs, asidePath);
-  return false;
+  return Object.assign(new Error("lock path is not a regular file"), { code: "EINVAL" });
 }
 
 export async function withModFeedbackStateLock(
   fs,
   {
     lockPath,
+    rootDir,
     clock = () => Date.now(),
     sleep,
     staleMs = FEEDBACK_STATE_LOCK_STALE_MS,
@@ -1254,7 +1479,12 @@ export async function withModFeedbackStateLock(
   fn,
 ) {
   if (!fs || !lockPath || typeof fs.write !== "function" || typeof fn !== "function") {
-    return { ok: false, acquired: false };
+    return {
+      ok: false,
+      acquired: false,
+      timedOut: false,
+      error: Object.assign(new Error("invalid lock arguments"), { code: "EINVAL" }),
+    };
   }
   const wait = typeof sleep === "function"
     ? sleep
@@ -1263,14 +1493,17 @@ export async function withModFeedbackStateLock(
   const maxAttempts = Math.max(1, Math.ceil(Math.max(1, waitMs) / Math.max(1, retryMs)) + 8);
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const parentErr = await checkModParentDirs(fs, lockPath, rootDir);
+    if (parentErr) return { ok: false, acquired: false, timedOut: false, error: parentErr };
     const pre = await safeStat(fs, lockPath);
-    if (pre.error) return { ok: false, acquired: false };
+    if (pre.error) return { ok: false, acquired: false, timedOut: false, error: pre.error };
     if (pre.supported && pre.info && (pre.info.isLink || pre.info.kind !== "file")) {
-      return { ok: false, acquired: false };
+      return { ok: false, acquired: false, timedOut: false, error: makeInvalidLockPathError(pre.info) };
     }
 
     let acquired = false;
     let lockVersion;
+    let writeError = null;
     if (!pre.info) {
       const payload = `${JSON.stringify({ token, createdAt: await clock() })}\n`;
       try {
@@ -1281,8 +1514,9 @@ export async function withModFeedbackStateLock(
         } else {
           acquired = parseLockPayload(await safeRead(fs, lockPath))?.token === token;
         }
-      } catch {
+      } catch (error) {
         acquired = false;
+        writeError = error;
       }
     }
 
@@ -1291,15 +1525,23 @@ export async function withModFeedbackStateLock(
         const value = await fn();
         return { ok: true, acquired: true, value };
       } finally {
-        await releaseModFeedbackLock(fs, lockPath, token, lockVersion);
+        await releaseModFeedbackLock(fs, lockPath, token, lockVersion, rootDir);
       }
     }
 
     const cur = await safeStat(fs, lockPath);
-    if (cur.error) return { ok: false, acquired: false };
-    if (cur.supported && !cur.info) continue;
+    if (cur.error) return { ok: false, acquired: false, timedOut: false, error: cur.error };
+    if (cur.supported && !cur.info) {
+      if (writeError && !isModFsExistsError(writeError)) {
+        return { ok: false, acquired: false, timedOut: false, error: writeError };
+      }
+      continue;
+    }
     if (cur.supported && (cur.info.isLink || cur.info.kind !== "file")) {
-      return { ok: false, acquired: false };
+      return { ok: false, acquired: false, timedOut: false, error: makeInvalidLockPathError(cur.info) };
+    }
+    if (!cur.supported && writeError && !isModFsExistsError(writeError)) {
+      return { ok: false, acquired: false, timedOut: false, error: writeError };
     }
     const parsed = parseLockPayload(await safeRead(fs, lockPath));
     if (isModLockStale(cur.info, parsed, await clock(), staleMs)) {
@@ -1309,19 +1551,30 @@ export async function withModFeedbackStateLock(
         typeof parsed?.token === "string" ? parsed.token : "",
         clock,
         staleMs,
+        rootDir,
       );
       if (cleared) continue;
     }
     if ((await clock()) >= deadline) {
-      return { ok: false, acquired: false };
+      return {
+        ok: false,
+        acquired: false,
+        timedOut: true,
+        error: Object.assign(new Error("timed out acquiring lock"), { code: "ELOCKTIMEOUT" }),
+      };
     }
     try {
       await wait(retryMs);
-    } catch {
-      return { ok: false, acquired: false };
+    } catch (error) {
+      return { ok: false, acquired: false, timedOut: false, error };
     }
   }
-  return { ok: false, acquired: false };
+  return {
+    ok: false,
+    acquired: false,
+    timedOut: true,
+    error: Object.assign(new Error("timed out acquiring lock"), { code: "ELOCKTIMEOUT" }),
+  };
 }
 
 async function readBoundedModJson(fs, filePath, maxBytes = MAX_FEEDBACK_FILE_BYTES) {
@@ -1345,9 +1598,117 @@ async function readBoundedModJson(fs, filePath, maxBytes = MAX_FEEDBACK_FILE_BYT
   }
 }
 
-export async function readModFeedbackSettings(fs, configPath) {
-  const raw = await readBoundedModJson(fs, configPath, MAX_FEEDBACK_CONFIG_BYTES);
-  return normalizeFeedbackSettings(raw?.feedback);
+export async function readModStoredFeedbackPolicy(fs, scope) {
+  return readStoredFeedbackPolicy(scope, path => readBoundedModJson(fs, path, 1024));
+}
+
+export async function readModFeedbackPolicy(fs, scope, now = Date.now()) {
+  return readFeedbackPolicy(scope, path => readBoundedModJson(fs, path, 1024), now);
+}
+
+export async function readModFeedbackSettingsSnapshot(
+  fs,
+  configPath,
+  scope = null,
+  now = Date.now(),
+  blockScope = null,
+) {
+  const [raw, policy, blockPolicy] = await Promise.all([
+    readBoundedModJson(fs, configPath, MAX_FEEDBACK_CONFIG_BYTES),
+    readModFeedbackPolicy(fs, scope, now),
+    blockScope ? readModFeedbackPolicy(fs, blockScope, now) : null,
+  ]);
+  const settings = normalizeFeedbackSettings(raw?.feedback);
+  const mode = blockPolicy?.mode === "FORCE_OFF" ? "FORCE_OFF" : policy?.mode;
+  return {
+    settings: { ...settings, enabled: resolveFeedbackEnabled(settings.enabled, mode) },
+    policy,
+    blockPolicy,
+  };
+}
+
+export async function readModFeedbackSettings(fs, configPath, scope = null, now = Date.now(), blockScope = null) {
+  const { settings } = await readModFeedbackSettingsSnapshot(fs, configPath, scope, now, blockScope);
+  return settings;
+}
+
+function formatPolicyPersistError(error, key) {
+  const code = typeof error?.code === "string"
+    ? error.code.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim()
+    : "";
+  let message = String(error instanceof Error ? error.message : (error ?? ""))
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .trim();
+  const trimmedKey = typeof key === "string" ? key.trim() : "";
+  if (trimmedKey) {
+    message = message.replaceAll(trimmedKey, "[redacted]");
+  }
+  if (code && message && !message.includes(code)) return `${code}: ${message}`;
+  return message || code || "unknown error";
+}
+
+function logPolicyPersistFailure(host, mode, error, key) {
+  if (!host) return;
+  const label = mode ? ` (${mode})` : "";
+  try {
+    host.log?.(`feedback policy cache persistence failed${label}: ${formatPolicyPersistError(error, key)}`);
+  } catch {}
+}
+
+export async function refreshModFeedbackPolicy(host, { gatewayUrl, key, scope, mock, account, home }) {
+  const get = url => fetchWithTimeout(
+    (target, init) => host.http.fetch(target, init),
+    url,
+    { method: "GET", redirect: "manual", headers: { Authorization: `Bearer ${key}` } },
+    3_000,
+    (ms, fn) => host.clock.after(ms, fn),
+  );
+  const { fs } = host;
+  let fetchedMode = "";
+  return refreshFeedbackPolicy(scope, {
+    clock: () => host.clock.now(),
+    ttlMs: mock ? 0 : undefined,
+    readJson: path => readBoundedModJson(fs, path, 1024),
+    withLock: async fn => {
+      const result = await withModFeedbackStateLock(fs, {
+        lockPath: `${scope.file}.lock`,
+        rootDir: home,
+        clock: () => host.clock.now(),
+        sleep: ms => new Promise(resolve => host.clock.after(ms, resolve)),
+        waitMs: 250,
+      }, fn);
+      if (!result.acquired) {
+        const lockError = result.timedOut
+          ? Object.assign(new Error("timed out acquiring policy cache lock"), { code: "ELOCKTIMEOUT" })
+          : (result.error ?? Object.assign(new Error("failed to acquire policy cache lock"), { code: "ELOCKFAILED" }));
+        logPolicyPersistFailure(host, fetchedMode, lockError, key);
+      }
+      return result;
+    },
+    writeJson: async (filePath, value) => {
+      try {
+        await writeModFileAtomic(fs, filePath, JSON.stringify(value), { exclusiveTmp: true, rootDir: home });
+      } catch (error) {
+        logPolicyPersistFailure(host, value?.mode || fetchedMode, error, key);
+        throw error;
+      }
+    },
+    fetchPolicy: async () => {
+      if (account.fingerprint !== scope.fingerprint) {
+        const verified = await get(`${gatewayUrl}/verifyApiKey`);
+        const id = headerValue(verified?.headers, "x-fireworks-account-id").replace(/^accounts\//, "");
+        if (!verified?.ok || !ACCOUNT_ID_RE.test(id)) return null;
+        account.fingerprint = scope.fingerprint;
+        account.id = id;
+      }
+      const result = await get(`${gatewayUrl}/v1/accounts/${account.id}/policySettings`);
+      if (result?.status === 401 || result?.status === 403) account.fingerprint = undefined;
+      if (!result?.ok || typeof result.text !== "string" || result.text.length > 2 * 1024 * 1024) return null;
+      const parsed = JSON.parse(result.text);
+      fetchedMode = parseFeedbackPolicyMode(parsed) ?? "";
+      return parsed;
+    },
+  });
 }
 
 export async function readModFeedbackState(fs, statePath) {
@@ -1390,56 +1751,111 @@ async function readModFeedbackStateStrict(fs, statePath) {
   }
 }
 
-const fsRenameSupport = new WeakMap();
+async function writeModFileAtomic(
+  fs,
+  filePath,
+  payload,
+  { token = makeLockToken(), exclusiveTmp = false, ifVersion, rootDir } = {},
+) {
+  if (!fs || !filePath || typeof fs.write !== "function") {
+    throw new Error("File write unavailable");
+  }
+  const parentErr = await checkModParentDirs(fs, filePath, rootDir);
+  if (parentErr) throw parentErr;
+  const st = await safeStat(fs, filePath);
+  if (st.error) throw st.error;
+  if (st.supported && st.info && (st.info.isLink || st.info.kind !== "file")) {
+    throw new Error("Target path is not a regular file");
+  }
+  if (ifVersion !== undefined) {
+    // fs.rename cannot enforce ifVersion; conditional overwrites must go directly through fs.write.
+    const written = await fs.write(filePath, payload, { ifVersion });
+    const version = typeof written?.version === "number" && Number.isFinite(written.version)
+      ? written.version
+      : undefined;
+    if (!written || typeof written !== "object" || written.isSet !== true) {
+      return { isSet: false, version };
+    }
+    return { isSet: true, version };
+  }
+  if (await probeFsRenameSupport(fs, filePath)) {
+    const tmpPath = `${filePath}.${token}.tmp`;
+    let wroteTmp = false;
+    let preRenameErr = null;
+    try {
+      const written = exclusiveTmp
+        ? await fs.write(tmpPath, payload, { ifVersion: 0 })
+        : await fs.write(tmpPath, payload);
+      if (written?.isSet === false) {
+        throw new Error(exclusiveTmp ? "Policy cache write failed" : "File write failed");
+      }
+      wroteTmp = true;
+      preRenameErr = await checkModParentDirs(fs, filePath, rootDir);
+      if (preRenameErr) throw preRenameErr;
+      await fs.rename(tmpPath, filePath);
+      return { isSet: true, version: undefined };
+    } catch (error) {
+      if (!preRenameErr && (wroteTmp || !exclusiveTmp)) await safeRemove(fs, tmpPath);
+      if (wroteTmp && !preRenameErr && isMissingApiCallError(error, "rename")) {
+        fsRenameSupport.set(fs, false);
+      } else {
+        throw error;
+      }
+    }
+  }
+  const written = await fs.write(filePath, payload);
+  if (written?.isSet === false) {
+    throw new Error("File write failed");
+  }
+  return {
+    isSet: true,
+    version: typeof written?.version === "number" && Number.isFinite(written.version)
+      ? written.version
+      : undefined,
+  };
+}
 
-export function markFsRenameSupported(fs, supported) {
-  if (fs && typeof fs === "object") {
-    fsRenameSupport.set(fs, Boolean(supported));
+async function writeModFeedbackStateAtomicWithMeta(
+  fs,
+  statePath,
+  nextState,
+  token = makeLockToken(),
+  { rootDir } = {},
+) {
+  try {
+    const payload = `${JSON.stringify(normalizeFeedbackState(nextState), null, 2)}\n`;
+    const written = await writeModFileAtomic(fs, statePath, payload, { token, rootDir });
+    return { ok: true, version: written?.version };
+  } catch {
+    return { ok: false, version: undefined };
   }
 }
 
-export async function writeModFeedbackStateAtomic(fs, statePath, nextState, token = makeLockToken()) {
-  if (!fs || !statePath || typeof fs.write !== "function") return false;
-  const st = await safeStat(fs, statePath);
-  if (st.error) return false;
-  if (st.supported && st.info && (st.info.isLink || st.info.kind !== "file")) {
-    return false;
-  }
-  const payload = `${JSON.stringify(normalizeFeedbackState(nextState), null, 2)}\n`;
-  if (typeof fs.rename === "function" && fsRenameSupport.get(fs) !== false) {
-    const tmpPath = `${statePath}.${token}.tmp`;
-    if (fsRenameSupport.get(fs) === undefined) {
-      const probePath = `${statePath}.probe.${makeLockToken()}.tmp`;
-      try {
-        await fs.rename(probePath, probePath);
-        fsRenameSupport.set(fs, true);
-      } catch (error) {
-        fsRenameSupport.set(fs, !isMissingApiCallError(error, "rename"));
-      }
-    }
-    if (fsRenameSupport.get(fs) !== false) {
-      let wroteTmp = false;
-      try {
-        await fs.write(tmpPath, payload);
-        wroteTmp = true;
-        await fs.rename(tmpPath, statePath);
-        return true;
-      } catch (error) {
-        await safeRemove(fs, tmpPath);
-        if (wroteTmp && isMissingApiCallError(error, "rename")) {
-          fsRenameSupport.set(fs, false);
-        } else {
-          return false;
-        }
-      }
-    }
-  }
+async function writeModFeedbackStateConditional(
+  fs,
+  statePath,
+  nextState,
+  ifVersion,
+  { rootDir } = {},
+) {
   try {
-    await fs.write(statePath, payload);
-    return true;
+    const payload = `${JSON.stringify(normalizeFeedbackState(nextState), null, 2)}\n`;
+    const written = await writeModFileAtomic(fs, statePath, payload, { ifVersion, rootDir });
+    return { ok: true, isSet: Boolean(written?.isSet), version: written?.version };
   } catch {
-    return false;
+    return { ok: false, isSet: false, version: undefined };
   }
+}
+
+export async function writeModFeedbackStateAtomic(
+  fs,
+  statePath,
+  nextState,
+  token = makeLockToken(),
+  { rootDir } = {},
+) {
+  const res = await writeModFeedbackStateAtomicWithMeta(fs, statePath, nextState, token, { rootDir });
+  return res.ok;
 }
 
 export async function persistModFeedbackRated({
@@ -1458,14 +1874,190 @@ export async function persistModFeedbackRated({
   const token = makeLockToken();
   const res = await withModFeedbackStateLock(
     fs,
-    { lockPath, clock, sleep, token, ...lockOptions },
+    { ...lockOptions, lockPath, rootDir: home, clock, sleep, token },
     async () => {
       const current = await readModFeedbackState(fs, statePath);
       const next = applyFeedbackRated(current, { sessionId, grade, now });
-      return await writeModFeedbackStateAtomic(fs, statePath, next, token);
+      return await writeModFeedbackStateAtomic(fs, statePath, next, token, { rootDir: home });
     },
   );
   return Boolean(res.ok && res.acquired && res.value);
+}
+
+function makeSafeLockClock(clock) {
+  return async () => {
+    try {
+      const ts = await clock();
+      if (typeof ts === "number" && Number.isFinite(ts)) return ts;
+    } catch {}
+    return Date.now();
+  };
+}
+
+export async function refreshModFeedbackNudgePublishedAt({
+  fs,
+  home,
+  sessionId = "",
+  claimedAt = 0,
+  publishedAt = 0,
+  clock = () => Date.now(),
+  sleep,
+  lockOptions,
+} = {}) {
+  const claimed = nonNegInt(claimedAt);
+  const published = nonNegInt(publishedAt);
+  if (!home || claimed <= 0 || published <= claimed) return false;
+  const lockPath = `${home}/${FEEDBACK_STATE_LOCK_FILE}`;
+  const statePath = `${home}/${FEEDBACK_STATE_FILE}`;
+  const readLockClock = makeSafeLockClock(clock);
+  try {
+    const token = makeLockToken();
+    const res = await withModFeedbackStateLock(
+      fs,
+      { ...lockOptions, lockPath, rootDir: home, clock: readLockClock, sleep, token },
+      async () => {
+        const current = await readModFeedbackStateStrict(fs, statePath);
+        if (!current.ok || current.missing) return false;
+        if (current.state.lastNudgedAt !== claimed) return false;
+        const hasSession = typeof sessionId === "string" && sessionId.length > 0;
+        const existing = hasSession && Object.hasOwn(current.state.sessions, sessionId)
+          ? current.state.sessions[sessionId]
+          : null;
+        const sessions = existing && existing.nudgedAt === claimed
+          ? {
+            ...current.state.sessions,
+            [sessionId]: { ...existing, nudgedAt: published },
+          }
+          : current.state.sessions;
+        const next = {
+          ...current.state,
+          lastNudgedAt: published,
+          sessions,
+        };
+        return await writeModFeedbackStateAtomic(fs, statePath, next, token, { rootDir: home });
+      },
+    );
+    return Boolean(res.ok && res.acquired && res.value);
+  } catch {
+    return false;
+  }
+}
+
+export async function persistModFeedbackDismissed({
+  fs,
+  home,
+  now = Date.now(),
+  clock = () => Date.now(),
+  sleep,
+  lockOptions,
+} = {}) {
+  const ts = nonNegInt(now);
+  if (!home || ts <= 0) return false;
+  const lockPath = `${home}/${FEEDBACK_STATE_LOCK_FILE}`;
+  const statePath = `${home}/${FEEDBACK_STATE_FILE}`;
+  const token = makeLockToken();
+  try {
+    const res = await withModFeedbackStateLock(
+      fs,
+      { ...lockOptions, lockPath, rootDir: home, clock: makeSafeLockClock(clock), sleep, token },
+      async () => {
+        const current = await readModFeedbackStateStrict(fs, statePath);
+        if (!current.ok) return false;
+        const next = applyFeedbackDismissed(current.state, { now: ts });
+        return await writeModFeedbackStateAtomic(fs, statePath, next, token, { rootDir: home });
+      },
+    );
+    return Boolean(res.ok && res.acquired && res.value);
+  } catch {
+    return false;
+  }
+}
+
+function sameNumberList(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export async function revertModFeedbackNudgeClaim({
+  fs,
+  home,
+  claim,
+  clock = () => Date.now(),
+  sleep,
+  lockOptions,
+} = {}) {
+  const claimedAt = nonNegInt(claim?.claimedAt);
+  if (!home || claimedAt <= 0 || !claim?.previousState || !claim?.persistedState) return false;
+  const lockPath = `${home}/${FEEDBACK_STATE_LOCK_FILE}`;
+  const statePath = `${home}/${FEEDBACK_STATE_FILE}`;
+  const readLockClock = makeSafeLockClock(clock);
+  const prev = normalizeFeedbackState(claim.previousState);
+  const persisted = normalizeFeedbackState(claim.persistedState);
+  const sessionId = typeof claim.sessionId === "string" ? claim.sessionId : "";
+  try {
+    const token = makeLockToken();
+    const res = await withModFeedbackStateLock(
+      fs,
+      { ...lockOptions, lockPath, rootDir: home, clock: readLockClock, sleep, token },
+      async () => {
+        const current = await readModFeedbackStateStrict(fs, statePath);
+        if (!current.ok || current.missing) return false;
+        const cur = current.state;
+        if (cur.lastNudgedAt !== claimedAt) return false;
+
+        const unchangedPacing = cur.consecutiveIgnored === persisted.consecutiveIgnored
+          && cur.backoffUntil === persisted.backoffUntil
+          && sameNumberList(cur.ratedTimestamps, persisted.ratedTimestamps);
+        const concurrentRating = !unchangedPacing
+          && cur.consecutiveIgnored === 0
+          && cur.backoffUntil === 0
+          && cur.ratedTimestamps.length > 0
+          && !sameNumberList(cur.ratedTimestamps, persisted.ratedTimestamps);
+        if (!unchangedPacing && !concurrentRating) return false;
+
+        const sessions = { ...cur.sessions };
+        if (sessionId && Object.hasOwn(sessions, sessionId) && sessions[sessionId].nudgedAt === claimedAt) {
+          const prevSession = Object.hasOwn(prev.sessions, sessionId) ? prev.sessions[sessionId] : null;
+          if (prevSession) {
+            sessions[sessionId] = {
+              ...sessions[sessionId],
+              nudgedAt: prevSession.nudgedAt,
+            };
+          } else if (sessions[sessionId].ratedAt === 0 && !sessions[sessionId].grade) {
+            delete sessions[sessionId];
+          } else {
+            sessions[sessionId] = {
+              ...sessions[sessionId],
+              nudgedAt: 0,
+            };
+          }
+        }
+
+        const next = unchangedPacing
+          ? {
+            ratedTimestamps: cur.ratedTimestamps,
+            consecutiveIgnored: prev.consecutiveIgnored,
+            backoffUntil: prev.backoffUntil,
+            lastNudgedAt: prev.lastNudgedAt,
+            sessions,
+          }
+          : {
+            ratedTimestamps: cur.ratedTimestamps,
+            consecutiveIgnored: cur.consecutiveIgnored,
+            backoffUntil: cur.backoffUntil,
+            lastNudgedAt: prev.lastNudgedAt,
+            sessions,
+          };
+        return await writeModFeedbackStateAtomic(fs, statePath, next, token, { rootDir: home });
+      },
+    );
+    return Boolean(res.ok && res.acquired && res.value);
+  } catch {
+    return false;
+  }
 }
 
 export async function claimAndPersistFeedbackPrompt({
@@ -1478,13 +2070,14 @@ export async function claimAndPersistFeedbackPrompt({
   session,
   checkStartedAt = 0,
   settingsEnabledAtStart = false,
-  allowRateCommand = true,
   readSessionId,
-  publishTip,
+  readSettings = () => readModFeedbackSettings(fs, `${home}/${FEEDBACK_CONFIG_FILE}`),
+  isBannerTimerActive,
   now = () => Date.now(),
   clock = () => Date.now(),
   sleep,
   random,
+  resetSession = true,
   lockOptions,
 } = {}) {
   if (!home || !conversation || !lifecycle || !session) {
@@ -1493,20 +2086,32 @@ export async function claimAndPersistFeedbackPrompt({
   if (lifecycle.generation !== generation) {
     return { kind: "none", persisted: false, settingsEnabled: false, now: 0 };
   }
+  if (session.turnsSinceSurvey < session.nextSurveyTurns) {
+    return { kind: "none", persisted: false, settingsEnabled: settingsEnabledAtStart, now: 0 };
+  }
+  const suppressed = () => isFeedbackBannerSuppressed(lifecycle, {
+    timerActive: Boolean(typeof isBannerTimerActive === "function" && isBannerTimerActive()),
+  });
+  if (suppressed()) {
+    return { kind: "none", persisted: false, suppressed: true, settingsEnabled: settingsEnabledAtStart, now: 0 };
+  }
 
   const lockPath = `${home}/${FEEDBACK_STATE_LOCK_FILE}`;
   const statePath = `${home}/${FEEDBACK_STATE_FILE}`;
-  const configPath = `${home}/${FEEDBACK_CONFIG_FILE}`;
   const token = makeLockToken();
   let outcome = { kind: "none", persisted: false, settingsEnabled: settingsEnabledAtStart, now: 0 };
-  let pendingTipClaim = null;
+  let needsSelectiveRollback = false;
 
   const lockRes = await withModFeedbackStateLock(
     fs,
-    { lockPath, clock, sleep, token, ...lockOptions },
+    { ...lockOptions, lockPath, rootDir: home, clock, sleep, token },
     async () => {
       if (lifecycle.generation !== generation) {
         outcome = { kind: "none", persisted: false, settingsEnabled: false, now: 0 };
+        return;
+      }
+      if (suppressed()) {
+        outcome = { kind: "none", persisted: false, suppressed: true, settingsEnabled: settingsEnabledAtStart, now: 0 };
         return;
       }
       const liveSessionId = typeof readSessionId === "function"
@@ -1517,7 +2122,7 @@ export async function claimAndPersistFeedbackPrompt({
         return;
       }
 
-      const freshSettings = await readModFeedbackSettings(fs, configPath);
+      const freshSettings = await readSettings();
       const freshState = await readModFeedbackState(fs, statePath);
       const currentNow = await now();
       if (lifecycle.generation !== generation) {
@@ -1546,89 +2151,90 @@ export async function claimAndPersistFeedbackPrompt({
         now: currentNow,
         env,
       });
-      if (decision.shouldNudge) {
-        if (lifecycle.generation !== generation) {
-          outcome = { kind: "none", persisted: false, settingsEnabled: freshSettings.enabled, now: currentNow };
-          return;
-        }
-        const cooldownMinutes = resolveFeedbackCooldownMinutes(freshSettings, env);
-        const nextState = applyActiveFeedbackNudge(freshState, {
-          sessionId: conversation,
-          now: currentNow,
-          cooldownMinutes,
-        });
-        const persisted = await writeModFeedbackStateAtomic(fs, statePath, nextState, token);
-        outcome = persisted
-          ? { kind: "remind", persisted: true, settingsEnabled: freshSettings.enabled, now: currentNow }
-          : { kind: "none", persisted: false, settingsEnabled: freshSettings.enabled, now: currentNow };
-        return;
-      }
-
-      if (!allowRateCommand || isFeedbackSilencedByEnv(env) || session.autoTurns < DEFAULT_RATE_TIP_MIN_TURNS) {
+      if (!decision.shouldNudge || lifecycle.generation !== generation) {
         outcome = { kind: "none", persisted: false, settingsEnabled: freshSettings.enabled, now: currentNow };
         return;
       }
+      if (suppressed()) {
+        outcome = { kind: "none", persisted: false, suppressed: true, settingsEnabled: freshSettings.enabled, now: currentNow };
+        return;
+      }
 
-      const dayKey = localDayKeyFromMs(currentNow);
-      const localHour = localHourFromMs(currentNow);
-      const assigned = assignDailyRateTipWindow(freshState, {
+      const cooldownMinutes = resolveFeedbackCooldownMinutes(freshSettings, env);
+      const nextState = applyActiveFeedbackNudge(freshState, {
+        sessionId: conversation,
         now: currentNow,
-        localDay: dayKey,
-        random,
+        cooldownMinutes,
       });
-      const tipState = assigned.state;
-
-      const tip = evaluateRateTip({
-        settings: freshSettings,
-        state: tipState,
-        isAutoSession: true,
-        completedTurns: session.autoTurns,
-        now: currentNow,
-        localDay: dayKey,
-        localHour,
-        env,
-      });
-      if (!tip.shouldShow || lifecycle.generation !== generation) {
-        let windowPersisted = !assigned.changed;
-        if (assigned.changed && lifecycle.generation === generation) {
-          windowPersisted = await writeModFeedbackStateAtomic(fs, statePath, tipState, token);
+      const writeRes = await writeModFeedbackStateAtomicWithMeta(fs, statePath, nextState, token, { rootDir: home });
+      const claim = writeRes.ok
+        ? {
+          sessionId: conversation,
+          claimedAt: Math.max(0, Math.floor(currentNow)),
+          previousState: freshState,
+          persistedState: nextState,
         }
+        : undefined;
+      if (writeRes.ok && (lifecycle.generation !== generation || suppressed())) {
+        let reverted = false;
+        let revertErrored = false;
+        if (typeof writeRes.version === "number" && Number.isFinite(writeRes.version) && writeRes.version > 0) {
+          const rollbackRes = await writeModFeedbackStateConditional(
+            fs,
+            statePath,
+            freshState,
+            writeRes.version,
+            { rootDir: home },
+          );
+          if (rollbackRes.ok && rollbackRes.isSet) {
+            reverted = true;
+          } else if (!rollbackRes.ok || rollbackRes.version === writeRes.version) {
+            revertErrored = true;
+          }
+        }
+        if (reverted) {
+          outcome = {
+            kind: "none",
+            persisted: false,
+            suppressed: lifecycle.generation === generation,
+            settingsEnabled: freshSettings.enabled,
+            now: currentNow,
+          };
+          return;
+        }
+        if (revertErrored) {
+          outcome = {
+            kind: "none",
+            persisted: false,
+            suppressed: lifecycle.generation === generation,
+            revertFailed: true,
+            settingsEnabled: freshSettings.enabled,
+            now: currentNow,
+            claim,
+          };
+          return;
+        }
+        // Release our lock before acquiring a fresh lock for a selective merge rollback.
+        needsSelectiveRollback = true;
         outcome = {
           kind: "none",
           persisted: false,
+          suppressed: lifecycle.generation === generation,
           settingsEnabled: freshSettings.enabled,
           now: currentNow,
-          windowAssigned: windowPersisted && assigned.changed,
-          windowWriteFailed: assigned.changed && lifecycle.generation === generation && !windowPersisted,
+          claim,
         };
         return;
       }
-
-      const nextTipState = applyRateTipShown(tipState, { now: currentNow, localDay: dayKey });
-      const persisted = await writeModFeedbackStateAtomic(fs, statePath, nextTipState, token);
-      if (!persisted) {
-        outcome = { kind: "none", persisted: false, settingsEnabled: freshSettings.enabled, now: currentNow };
-        return;
-      }
-
-      const tipClaim = {
-        kind: "tip",
-        persisted: true,
-        settingsEnabled: freshSettings.enabled,
-        now: currentNow,
-        tipWindowDay: dayKey,
-        tipWindowHour: localHour,
-      };
-      pendingTipClaim = {
-        claim: tipClaim,
-        rollback: {
-          dayKey,
-          claimedAt: nextTipState.lastRateTipAt,
-          prevLastRateTipAt: tipState.lastRateTipAt,
-          prevRateTipShownDays: tipState.rateTipShownDays,
-        },
-      };
-      outcome = tipClaim;
+      outcome = writeRes.ok
+        ? {
+          kind: "remind",
+          persisted: true,
+          settingsEnabled: freshSettings.enabled,
+          now: currentNow,
+          claim,
+        }
+        : { kind: "none", persisted: false, settingsEnabled: freshSettings.enabled, now: currentNow };
     },
   );
 
@@ -1636,81 +2242,80 @@ export async function claimAndPersistFeedbackPrompt({
     return { kind: "none", persisted: false, settingsEnabled: settingsEnabledAtStart, now: 0 };
   }
 
-  const readRevertClock = async () => {
-    try {
-      const ts = await clock();
-      if (typeof ts === "number" && Number.isFinite(ts)) return ts;
-    } catch {}
-    return Date.now();
-  };
-
-  const revertTipClaim = async () => {
-    if (!pendingTipClaim) return false;
-    const attempt = async () => {
-      try {
-        const revertToken = makeLockToken();
-        const revertLock = await withModFeedbackStateLock(
-          fs,
-          { lockPath, clock: readRevertClock, sleep, token: revertToken, ...lockOptions },
-          async () => {
-            const current = await readModFeedbackStateStrict(fs, statePath);
-            if (!current.ok) return false;
-            if (current.missing) return true;
-            const reverted = revertRateTipShown(current.state, pendingTipClaim.rollback);
-            if (!reverted.changed) return true;
-            return await writeModFeedbackStateAtomic(fs, statePath, reverted.state, revertToken);
-          },
-        );
-        return Boolean(revertLock.ok && revertLock.acquired && revertLock.value);
-      } catch {
-        return false;
-      }
-    };
-    return (await attempt()) || (await attempt());
-  };
-
-  if (pendingTipClaim && typeof publishTip === "function") {
-    let res;
-    if (lifecycle.generation !== generation) {
-      res = { published: false, settingsEnabled: pendingTipClaim.claim.settingsEnabled, now: pendingTipClaim.claim.now };
-    } else {
-      try {
-        res = await publishTip(pendingTipClaim.claim, {
-          isEnabled: async () => (await readModFeedbackSettings(fs, configPath)).enabled && !isFeedbackSilencedByEnv(env),
-        });
-      } catch {
-        res = { published: false, settingsEnabled: pendingTipClaim.claim.settingsEnabled, now: pendingTipClaim.claim.now };
-      }
-    }
-    if (!res?.published) {
-      const reverted = await revertTipClaim();
-      const settingsEnabled = res?.settingsEnabled ?? pendingTipClaim.claim.settingsEnabled;
-      return {
+  if (needsSelectiveRollback && outcome.claim) {
+    const reverted = await revertModFeedbackNudgeClaim({
+      fs,
+      home,
+      claim: outcome.claim,
+      clock,
+      sleep,
+      lockOptions,
+    });
+    const isSuppressed = lifecycle.generation === generation;
+    return reverted
+      ? {
         kind: "none",
         persisted: false,
-        published: false,
-        settingsEnabled,
-        now: res?.now ?? pendingTipClaim.claim.now,
-        tipReverted: reverted,
+        suppressed: isSuppressed,
+        settingsEnabled: outcome.settingsEnabled,
+        now: outcome.now,
+      }
+      : {
+        kind: "none",
+        persisted: false,
+        suppressed: isSuppressed,
+        revertFailed: true,
+        settingsEnabled: outcome.settingsEnabled,
+        now: outcome.now,
+        claim: outcome.claim,
       };
-    }
-    outcome = { ...pendingTipClaim.claim, published: true, now: res?.now ?? pendingTipClaim.claim.now };
+  }
+
+  if (outcome.revertFailed) {
+    return {
+      ...outcome,
+      suppressed: lifecycle.generation === generation,
+    };
   }
 
   if (lifecycle.generation !== generation) {
-    if (pendingTipClaim && typeof publishTip !== "function") {
-      const reverted = await revertTipClaim();
-      return {
+    return {
+      kind: "none",
+      persisted: false,
+      settingsEnabled: outcome.settingsEnabled,
+      now: outcome.now,
+      claim: outcome.claim,
+    };
+  }
+  if (outcome.persisted && outcome.claim && suppressed()) {
+    const reverted = await revertModFeedbackNudgeClaim({
+      fs,
+      home,
+      claim: outcome.claim,
+      clock,
+      sleep,
+      lockOptions,
+    });
+    const isSuppressed = lifecycle.generation === generation;
+    return reverted
+      ? {
         kind: "none",
         persisted: false,
+        suppressed: isSuppressed,
         settingsEnabled: outcome.settingsEnabled,
         now: outcome.now,
-        tipReverted: reverted,
+      }
+      : {
+        kind: "none",
+        persisted: false,
+        suppressed: isSuppressed,
+        revertFailed: true,
+        settingsEnabled: outcome.settingsEnabled,
+        now: outcome.now,
+        claim: outcome.claim,
       };
-    }
-    return { kind: "none", persisted: false, settingsEnabled: outcome.settingsEnabled, now: outcome.now };
   }
-  if (outcome.persisted && outcome.kind === "remind") {
+  if (outcome.persisted && outcome.kind === "remind" && resetSession) {
     resetFeedbackSurveyCounter(session, random);
   }
   return outcome;

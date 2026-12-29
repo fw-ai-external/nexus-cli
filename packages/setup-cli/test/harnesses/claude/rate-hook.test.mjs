@@ -38,8 +38,13 @@ import {
   userSettingsPath,
 } from "../../../lib/harnesses/claude/core.mjs";
 import { FIREWORKS_BASE_URL } from "../../../lib/fireworks/model-id.mjs";
+import { loadAccountFeedback } from "../../../lib/fireworks/account-policy.mjs";
 import { writeMintedKeyState } from "../../../lib/keys/mint-api-key.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
+import {
+  FEEDBACK_STATE_RELATIVE_PATH,
+  evaluateActiveFeedbackNudge,
+} from "../../../lib/ratings/feedback-mode.mjs";
 import { feedbackStatePath, readFeedbackState, recordClaudeActiveFeedbackNudge } from "../../../lib/ratings/feedback-store.mjs";
 import { isolatedProfileEnv, runFireconnect, seedServerlessCatalogCache, withMockVerifyGateway, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
 
@@ -50,7 +55,10 @@ const OTHER_ACCOUNT_ID = "other-account";
 const HOOK_BIN = fileURLToPath(new URL("../../../bin/claude-rate-hook.mjs", import.meta.url));
 const CLAUDE_RATE_HOOK_URL = new URL("../../../lib/harnesses/claude/rate-hook.mjs", import.meta.url).href;
 
-async function snapshotDirTree(root) {
+const FEEDBACK_STATE_REL = path.normalize(FEEDBACK_STATE_RELATIVE_PATH);
+const FEEDBACK_STATE_DIR_REL = path.dirname(FEEDBACK_STATE_REL);
+
+async function snapshotDirTree(root, { ignoreFeedbackState = false } = {}) {
   const entries = [];
   const walk = async (dir) => {
     const names = (await readdir(dir)).sort();
@@ -59,9 +67,12 @@ async function snapshotDirTree(root) {
       const rel = path.relative(root, full);
       const info = await stat(full);
       if (info.isDirectory()) {
-        entries.push(`d:${rel}`);
+        if (!ignoreFeedbackState || rel !== FEEDBACK_STATE_DIR_REL) {
+          entries.push(`d:${rel}`);
+        }
         await walk(full);
       } else {
+        if (ignoreFeedbackState && rel === FEEDBACK_STATE_REL) continue;
         entries.push(`f:${rel}:${await readFile(full, "utf8")}`);
       }
     }
@@ -846,7 +857,7 @@ globalThis.fetch = (url, init) => {
         assert.equal(requests[0].headers["x-api-key"], TEST_KEY);
       });
 
-      assert.deepEqual(await snapshotDirTree(home), before);
+      assert.deepEqual(await snapshotDirTree(home, { ignoreFeedbackState: true }), before);
     });
 
     // 3b. Missing plaintext secret alongside key-storage.json never deletes key-storage.json.
@@ -935,7 +946,7 @@ globalThis.fetch = (url, init) => {
       assert.equal(parsed.res.decision, "block");
       assert.match(parsed.res.reason, /Rating recorded/);
       assert.equal(parsed.sentKey, TEST_KEY);
-      assert.deepEqual(await snapshotDirTree(home), before);
+      assert.deepEqual(await snapshotDirTree(home, { ignoreFeedbackState: true }), before);
     });
 
     // 3c. Coexisting external rate hook or user-owned commands/rate.md yields silently with zero network I/O.
@@ -1017,7 +1028,7 @@ globalThis.fetch = (url, init) => {
     });
   });
 
-  it("submits ratings directly with reason fallback, exact status/error copy, and zero disk writes", async () => {
+  it("submits ratings directly with reason fallback, exact status/error copy, and writes only feedback-state.json", async () => {
     await withTempHome("rate-submit-e2e-", async (home) => {
       await writeMintedKeyState(home, {
         keyId: "key-1",
@@ -1221,8 +1232,15 @@ globalThis.fetch = (url, init) => {
       );
       assert.equal(disabled, null);
 
-      // Entire temp HOME directory tree remained byte-for-byte unchanged.
-      assert.deepEqual(await snapshotDirTree(home), treeBefore);
+      // All credential/settings files in temp HOME remained byte-for-byte unchanged;
+      // only feedback-state.json recorded the 6 successful ratings (never failed or disabled calls).
+      assert.deepEqual(await snapshotDirTree(home, { ignoreFeedbackState: true }), treeBefore);
+      const recordedState = await readFeedbackState(home);
+      assert.deepEqual(
+        Object.keys(recordedState.sessions).sort(),
+        ["sess-1", "sess-2", "sess-200-empty", "sess-409", "sess-fallback-400", "sess-fallback-403"],
+      );
+      assert.equal(recordedState.ratedTimestamps.length, 6);
     });
   });
 
@@ -1371,7 +1389,7 @@ globalThis.fetch = (url, init) => {
     });
   });
 
-  it("records rated state and resets ignore backoff on successful /rate only when feedback mode is enabled", async () => {
+  it("records rated state and resets ignore backoff only on successful /rate", async () => {
     await withTempHome("rate-feedback-state", async (home) => {
       await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       await writeMintedKeyState(home, {
@@ -1427,7 +1445,7 @@ globalThis.fetch = (url, init) => {
     });
   });
 
-  it("writes no feedback state when feedback mode is off", async () => {
+  it("records rated state for manual /rate when feedback is disabled or FORCE_OFF and paces surveys within min-gap", async () => {
     await withTempHome("rate-feedback-disabled", async (home) => {
       await writeMintedKeyState(home, {
         keyId: "key-fb-off",
@@ -1453,7 +1471,123 @@ globalThis.fetch = (url, init) => {
         );
         assert.equal(ok.decision, "block");
         assert.equal(ok.reason, "✓ Rating recorded ($0 tokens).");
-        assert.equal(existsSync(feedbackStatePath(home)), false);
+        const afterOff = await readFeedbackState(home);
+        assert.ok(afterOff.sessions["fb-off-1"]?.ratedAt > 0);
+        assert.equal(afterOff.sessions["fb-off-1"]?.grade, "good");
+        assert.equal(afterOff.ratedTimestamps.length, 1);
+
+        // Re-enabling feedback within the 20m min-gap suppresses surveys.
+        const ratedAt = afterOff.sessions["fb-off-1"].ratedAt;
+        const withinMinGap = ratedAt + 5 * 60_000;
+        const suppressed = evaluateActiveFeedbackNudge({
+          settings: { enabled: true, cooldownMinutes: 60 },
+          state: afterOff,
+          sessionId: "fb-off-next",
+          isAutoSession: true,
+          completedTurns: 2,
+          minTurns: 2,
+          now: withinMinGap,
+        });
+        assert.equal(suppressed.shouldNudge, false);
+        assert.equal(suppressed.reason, "min-gap");
+        assert.equal(suppressed.remainingMs, 15 * 60_000);
+
+        // Once the 20m min-gap elapses, surveys become eligible again.
+        const afterMinGap = ratedAt + 20 * 60_000;
+        const eligible = evaluateActiveFeedbackNudge({
+          settings: { enabled: true, cooldownMinutes: 60 },
+          state: afterOff,
+          sessionId: "fb-off-next",
+          isAutoSession: true,
+          completedTurns: 2,
+          minTurns: 2,
+          now: afterMinGap,
+        });
+        assert.equal(eligible.shouldNudge, true);
+        assert.equal(eligible.reason, "eligible");
+
+        const rate = (session_id) => executeClaudeRateHook({ prompt: "/rate good", session_id }, {
+          home, env: { HOME: home, NEXUS_GATEWAY_URL: baseUrl },
+          resolveStoredKey: async () => TEST_KEY, fetchFn: (u, o) => fetch(u, o),
+        });
+        const cache = (nexusFeedbackMode) => loadAccountFeedback(home, TEST_KEY, {
+          env: {}, gatewayUrl: baseUrl, policy: { nexusFeedbackMode },
+        });
+        await cache("DEFAULT_ON");
+        await recordClaudeActiveFeedbackNudge(home, { sessionId: "inherited" });
+        assert.equal((await rate("inherited")).reason, ok.reason);
+        const state = await readFeedbackState(home);
+        assert.ok(state.sessions.inherited.ratedAt > 0);
+        assert.equal(state.consecutiveIgnored, 0);
+        await writeGlobalConfig(home, { feedback: { enabled: true } });
+        await cache("FORCE_OFF");
+        assert.equal((await rate("prohibited")).reason, ok.reason);
+        const afterForceOff = await readFeedbackState(home);
+        assert.ok(afterForceOff.sessions.prohibited?.ratedAt > 0);
+        assert.equal(afterForceOff.ratedTimestamps.length, state.ratedTimestamps.length + 1);
+      });
+    });
+  });
+
+  it("records rated state under NEXUS_RATE_REMINDER=0 so unsilenced sessions pace surveys within min-gap", async () => {
+    await withTempHome("rate-feedback-muted", async (home) => {
+      await writeMintedKeyState(home, {
+        keyId: "key-fb-muted",
+        userName: `accounts/${ACCOUNT_ID}/users/user-1`,
+        displayName: "nexus-test",
+        apiKey: TEST_KEY,
+      });
+      let received = 0;
+      await withMockSignalsServer((_req, res) => {
+        received += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ signals: [{ signalName: "user_rating" }] }));
+      }, async ({ baseUrl }) => {
+        await loadAccountFeedback(home, TEST_KEY, {
+          env: {},
+          gatewayUrl: baseUrl,
+          policy: { nexusFeedbackMode: "DEFAULT_ON" },
+        });
+        const rateMuted = (session_id) => executeClaudeRateHook({ prompt: "/rate good", session_id }, {
+          home,
+          env: { HOME: home, NEXUS_GATEWAY_URL: baseUrl, NEXUS_RATE_REMINDER: "0" },
+          resolveStoredKey: async () => TEST_KEY,
+          fetchFn: (u, o) => fetch(u, o),
+        });
+
+        const first = await rateMuted("muted-1");
+        assert.equal(first.decision, "block");
+        assert.equal(first.reason, "✓ Rating recorded ($0 tokens).");
+        assert.equal(received, 1);
+        const afterFirst = await readFeedbackState(home);
+        assert.ok(afterFirst.sessions["muted-1"]?.ratedAt > 0);
+        assert.equal(afterFirst.ratedTimestamps.length, 1);
+
+        // Opening an unsilenced session within the 20m min-gap paces surveys.
+        const checkNow = afterFirst.sessions["muted-1"].ratedAt + 5 * 60_000;
+        const nudge = evaluateActiveFeedbackNudge({
+          settings: { enabled: true, cooldownMinutes: 60 },
+          state: afterFirst,
+          sessionId: "muted-next",
+          isAutoSession: true,
+          completedTurns: 2,
+          minTurns: 2,
+          now: checkNow,
+          env: {},
+        });
+        assert.equal(nudge.shouldNudge, false);
+        assert.equal(nudge.reason, "min-gap");
+        assert.equal(nudge.remainingMs, 15 * 60_000);
+
+        await recordClaudeActiveFeedbackNudge(home, { sessionId: "unmuted-sess" });
+        const second = await rateMuted("muted-2");
+        assert.equal(second.decision, "block");
+        assert.equal(second.reason, "✓ Rating recorded ($0 tokens).");
+        assert.equal(received, 2);
+        const afterSecond = await readFeedbackState(home);
+        assert.ok(afterSecond.sessions["muted-2"]?.ratedAt > 0);
+        assert.equal(afterSecond.consecutiveIgnored, 0);
+        assert.equal(afterSecond.ratedTimestamps.length, 2);
       });
     });
   });
@@ -1531,6 +1665,41 @@ globalThis.fetch = (url, init) => {
           ok.reason,
           "✓ Rating recorded ($0 tokens). Warning: could not update local feedback state.",
         );
+
+        // Silenced env suppresses the local-state warning even when feedback mode is enabled.
+        const silenced = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "fb-sym-2" },
+          {
+            home,
+            env: {
+              HOME: home,
+              NEXUS_GATEWAY_URL: baseUrl,
+              NEXUS_RATE_REMINDER: "0",
+              ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${TEST_KEY}`,
+            },
+            fetchFn: (u, o) => fetch(u, o),
+          },
+        );
+        assert.equal(silenced.decision, "block");
+        assert.equal(silenced.reason, "✓ Rating recorded ($0 tokens).");
+
+        // Disabled feedback mode also suppresses the local-state warning.
+        await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
+        const disabled = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "fb-sym-3" },
+          {
+            home,
+            env: {
+              HOME: home,
+              NEXUS_GATEWAY_URL: baseUrl,
+              ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${TEST_KEY}`,
+            },
+            fetchFn: (u, o) => fetch(u, o),
+          },
+        );
+        assert.equal(disabled.decision, "block");
+        assert.equal(disabled.reason, "✓ Rating recorded ($0 tokens).");
+        assert.equal(submissions, 3);
         assert.equal(await readFile(decoy, "utf8"), JSON.stringify({ keep: true }));
       });
     });

@@ -71,6 +71,22 @@ function assertNoSymlinkWindowsChain(boundary, parts, create) {
   return current;
 }
 
+function readValidatedFileSync(fileFd, resolved, leaf, maxBytes) {
+  if (maxBytes === undefined) return readFileSync(fileFd, "utf8");
+  if (leaf.size > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
+  const chunks = [];
+  let length = 0;
+  for (;;) {
+    const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - length));
+    const read = readSync(fileFd, chunk, 0, chunk.length, null);
+    if (read === 0) break;
+    chunks.push(chunk.subarray(0, read));
+    length += read;
+    if (length > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
+  }
+  return Buffer.concat(chunks, length).toString("utf8");
+}
+
 function validatePrivateLeafStat(info, { platform, uid }) {
   if (!info.isFile()) {
     throw new Error(PRIVATE_DIR_ERROR);
@@ -237,19 +253,7 @@ export function readPrivateFileIfExists(filePath, { root, platform = process.pla
     }
     const leaf = fstatSync(fileFd);
     validatePrivateLeafStat(leaf, { platform, uid });
-    if (maxBytes === undefined) return readFileSync(fileFd, "utf8");
-    if (leaf.size > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
-    const chunks = [];
-    let length = 0;
-    for (;;) {
-      const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - length));
-      const read = readSync(fileFd, chunk, 0, chunk.length, null);
-      if (read === 0) break;
-      chunks.push(chunk.subarray(0, read));
-      length += read;
-      if (length > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
-    }
-    return Buffer.concat(chunks, length).toString("utf8");
+    return readValidatedFileSync(fileFd, resolved, leaf, maxBytes);
   } finally {
     if (fileFd !== null) closeSync(fileFd);
     if (dirFd !== null) closeSync(dirFd);
@@ -263,7 +267,11 @@ export function readPrivateFileIfExists(filePath, { root, platform = process.pla
  * descriptor, then run `fn` with `{ entryPath, dirPath, name, content }`
  * anchored to the validated directory fd on Linux.
  */
-export async function withValidatedPrivateFile(filePath, fn, { root, platform = process.platform, uid = process.getuid?.() } = {}) {
+export async function withValidatedPrivateFile(
+  filePath,
+  fn,
+  { root, platform = process.platform, uid = process.getuid?.(), maxBytes } = {},
+) {
   const resolved = path.resolve(filePath);
   const name = path.basename(resolved);
   const useProcFd = supportsProcSelfFd(platform);
@@ -299,8 +307,9 @@ export async function withValidatedPrivateFile(filePath, fn, { root, platform = 
       if (error.code === "ENOENT") throw error;
       throw new Error(PRIVATE_DIR_ERROR, { cause: error });
     }
-    validatePrivateLeafStat(fstatSync(fileFd), { platform, uid });
-    const content = readFileSync(fileFd, "utf8");
+    const leaf = fstatSync(fileFd);
+    validatePrivateLeafStat(leaf, { platform, uid });
+    const content = readValidatedFileSync(fileFd, resolved, leaf, maxBytes);
     closeSync(fileFd);
     fileFd = null;
     const dirPath = useProcFd && dirFd !== null ? `/proc/self/fd/${dirFd}` : parentPath;

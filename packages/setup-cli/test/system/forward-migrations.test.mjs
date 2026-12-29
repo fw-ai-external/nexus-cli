@@ -42,8 +42,14 @@ import {
 import { installOpencodePlugin, opencodePluginDir } from "../../lib/harnesses/opencode/nexus-plugin.mjs";
 import { opencodeV2ProviderEntry } from "../../lib/harnesses/opencode/providers-v2.mjs";
 import { piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
-import { chatLanguageModelsPath } from "../../lib/harnesses/vscode/core.mjs";
-import { copilotCliPathsFor, pathOverrideFlags } from "../../lib/harness/context.mjs";
+import { chatLanguageModelsPath, makeFireconnectSecretId } from "../../lib/harnesses/vscode/core.mjs";
+import { copilotCliPathsFor, cursorPathsFor, pathOverrideFlags } from "../../lib/harness/context.mjs";
+import {
+  APPLICATION_USER_KEY,
+  CURSOR_FIREWORKS_BASE_URL,
+} from "../../lib/harnesses/cursor/core.mjs";
+import { grokByokPath } from "../../lib/harnesses/cursor/grok-byok.mjs";
+import { applyItemTableWrites, ensureItemTable } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
 import { ensureAutoCatalogEntry } from "../../lib/harness/auto-catalog.mjs";
 import {
   HARNESS_FORWARD_MIGRATIONS,
@@ -54,7 +60,7 @@ import {
   migrateVscodeReasoningEffortOnUpgrade,
   migrateVscodeThinkingOnUpgrade,
 } from "../../lib/harnesses/vscode/upgrade-migrations.mjs";
-import { warmTestCatalogSnapshot, withTempHome, withTempHomeEnv } from "../helpers.mjs";
+import { warmTestCatalogSnapshot, withIsolatedProfileEnv, withTempHome, withTempHomeEnv } from "../helpers.mjs";
 import { setServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
   clearModelsDevFireworksRegistry,
@@ -90,6 +96,142 @@ describe("runHarnessForwardMigrations", () => {
     } else {
       process.env[CODEX_RATE_HOOK_ENV] = prevCodexRateHookEnv;
     }
+  });
+
+  it("keeps the Cursor running guard out of the VS Code migration", async () => {
+    await withTempHome("forward-migrate-guard-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const file = chatLanguageModelsPath({ home });
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeJson(file, [{ apiType: "responses", apiKey: `\${input:${makeFireconnectSecretId()}}` }]);
+        let cursorChecked = false;
+        const notes = await runHarnessForwardMigrations(home, {
+          isRunning() {
+            cursorChecked = true;
+            return true;
+          },
+        });
+        assert.ok(notes.some((note) => note.includes("VS Code") && note.includes("provider")), notes.join("\n"));
+        assert.equal(cursorChecked, false);
+      });
+    });
+  });
+
+  it("re-syncs Grok Build's agent window store for a routed Cursor install and names both apps when it skips", async () => {
+    await withTempHome("forward-migrate-grok-byok-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const previousSeam = process.env.NEXUS_VSCODE_SECRET_PLAINTEXT;
+        const previousOptIn = process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST;
+        process.env.NEXUS_VSCODE_SECRET_PLAINTEXT = "1";
+        process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST = "1";
+        try {
+          const { dbPath } = cursorPathsFor({ home });
+          await mkdir(path.dirname(dbPath), { recursive: true });
+          await ensureItemTable(dbPath);
+          const blob = {
+            openAIBaseUrl: CURSOR_FIREWORKS_BASE_URL,
+            useOpenAIKey: true,
+            aiSettings: {
+              userAddedModels: ["nexus/auto"],
+              modelOverrideEnabled: ["nexus/auto"],
+              fireconnectAddedModels: ["nexus/auto"],
+              modelConfig: {
+                composer: { modelName: "nexus/auto", selectedModels: [{ modelId: "nexus/auto", parameters: [] }] },
+              },
+            },
+          };
+          await applyItemTableWrites(dbPath, [
+            { op: "set", key: APPLICATION_USER_KEY, value: JSON.stringify(blob) },
+            { op: "set", key: "secret://cursorAuth/openAIKey", value: "fw_test_key_12345" },
+          ]);
+          await writeGlobalConfig(home, { harnesses: { cursor: { enabled: true, provider: "fireworks" } } });
+          const storePath = grokByokPath(home);
+          await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+          const stale = JSON.stringify({
+            openAIKey: "fw_stale_key_000000",
+            useOpenAIKey: false,
+            openAIBaseUrl: CURSOR_FIREWORKS_BASE_URL,
+            claudeKey: "sk-ant-user",
+          });
+          await writeFile(storePath, stale, { mode: 0o600 });
+
+          // App open: the step is skipped, and the note names both apps the guard matches.
+          const skipped = await runHarnessForwardMigrations(home, { isRunning: () => true });
+          assert.ok(
+            skipped.some((note) => /Didn't update Grok Build's agent window settings while Cursor or Grok Build is open/.test(note)),
+            skipped.join("\n"),
+          );
+          assert.equal(await readFile(storePath, "utf8"), stale, "skipped step leaves the store alone");
+
+          // App closed: the registered step runs, updates the store, and reports the note.
+          const notes = await runHarnessForwardMigrations(home, { isRunning: () => false });
+          assert.ok(notes.some((note) => /Updated Grok Build's agent window/.test(note)), notes.join("\n"));
+          const store = JSON.parse(await readFile(storePath, "utf8"));
+          assert.equal(store.openAIKey, "fw_test_key_12345");
+          assert.equal(store.useOpenAIKey, true);
+          assert.equal(store.openAIBaseUrl, CURSOR_FIREWORKS_BASE_URL);
+          assert.equal(store.claudeKey, "sk-ant-user");
+        } finally {
+          if (previousSeam === undefined) delete process.env.NEXUS_VSCODE_SECRET_PLAINTEXT;
+          else process.env.NEXUS_VSCODE_SECRET_PLAINTEXT = previousSeam;
+          if (previousOptIn === undefined) delete process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST;
+          else process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST = previousOptIn;
+        }
+      });
+    });
+  });
+
+  it("reports the failure note when Grok Build's agent window store cannot be updated", async () => {
+    await withTempHome("forward-migrate-grok-byok-fail-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const previousSeam = process.env.NEXUS_VSCODE_SECRET_PLAINTEXT;
+        const previousOptIn = process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST;
+        process.env.NEXUS_VSCODE_SECRET_PLAINTEXT = "1";
+        process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST = "1";
+        try {
+          const { dbPath } = cursorPathsFor({ home });
+          await mkdir(path.dirname(dbPath), { recursive: true });
+          await ensureItemTable(dbPath);
+          const blob = {
+            openAIBaseUrl: CURSOR_FIREWORKS_BASE_URL,
+            useOpenAIKey: true,
+            aiSettings: {
+              userAddedModels: ["nexus/auto"],
+              modelOverrideEnabled: ["nexus/auto"],
+              fireconnectAddedModels: ["nexus/auto"],
+              modelConfig: {
+                composer: { modelName: "nexus/auto", selectedModels: [{ modelId: "nexus/auto", parameters: [] }] },
+              },
+            },
+          };
+          await applyItemTableWrites(dbPath, [
+            { op: "set", key: APPLICATION_USER_KEY, value: JSON.stringify(blob) },
+            { op: "set", key: "secret://cursorAuth/openAIKey", value: "fw_test_key_12345" },
+          ]);
+          await writeGlobalConfig(home, { harnesses: { cursor: { enabled: true, provider: "fireworks" } } });
+          const storePath = grokByokPath(home);
+          await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+          await writeFile(storePath, JSON.stringify({ sealed: "bm90LWEtc2VhbGVkLXBheWxvYWQ=" }), { mode: 0o600 });
+
+          const notes = await runHarnessForwardMigrations(home, { isRunning: () => false });
+          assert.ok(
+            notes.some((note) => /Couldn't update Grok Build's agent window settings\. Quit Cursor or Grok Build, then run `nexus grok on`\./.test(note)),
+            notes.join("\n"),
+          );
+
+          const record = path.join(home, ".nexus", "cursor", "grok-byok-owner.json");
+          await mkdir(path.dirname(record), { recursive: true, mode: 0o700 });
+          await writeFile(record, "{", { mode: 0o600 });
+          const invalid = await runHarnessForwardMigrations(home, { isRunning: () => false });
+          assert.ok(invalid.some((note) => /grok-byok-owner\.json.*permissions.*backup.*retry/i.test(note)), invalid.join("\n"));
+        } finally {
+          if (previousSeam === undefined) delete process.env.NEXUS_VSCODE_SECRET_PLAINTEXT;
+          else process.env.NEXUS_VSCODE_SECRET_PLAINTEXT = previousSeam;
+          if (previousOptIn === undefined) delete process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST;
+          else process.env.NEXUS_GROK_BYOK_SYNC_IN_TEST = previousOptIn;
+        }
+      });
+    });
   });
 
   it("backfills ENABLE_TOOL_SEARCH for an enabled Claude and reports a note", async () => {

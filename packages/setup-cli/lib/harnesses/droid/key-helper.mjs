@@ -30,6 +30,7 @@ import { withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
 import { storedKeyNeedsShellEnv } from "../../keys/shell-env-probe.mjs";
 import { resolveHarnessCommand } from "../../harness/detect.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
+import { runsLeanExporter } from "../claude/env-key.mjs";
 import {
   claudeKeyHelperCommand,
   claudeKeyHelperParts,
@@ -38,6 +39,15 @@ import {
 } from "../claude/key-helper.mjs";
 
 export const DROID_KEY_HELPER_ENV = "NEXUS_FACTORY_KEY_HELPER";
+
+export const DROID_KEY_HELPER_NO_STORED_KEY =
+  "Nexus's key store holds no Fireworks key, so Factory Droid can't get one. Run `nexus login`.";
+
+export const DROID_KEY_HELPER_MOVED_NOTE =
+  "Pointed Factory Droid's Fireworks key lookup at the updated Nexus. Restart Droid to pick it up.";
+
+export const DROID_KEY_HELPER_FAILURE =
+  "Couldn't update Factory Droid's Fireworks key lookup. Run nexus factory on.";
 
 /** The first Droid whose custom models start with an apiKeyHelper and no static apiKey. */
 export const DROID_KEY_HELPER_MIN_VERSION = "0.189.0";
@@ -202,10 +212,23 @@ export async function planDroidKeyHelper({
   }
 }
 
-/** Whether `command` is the helper `factory on` writes: the lean key export. */
+const LEAN_EXPORTER_SCRIPT_RE = /(?:^|[\s'"/\\])nexus-key-export\.mjs(?:[\s'"]|$)/u;
+
+/** Whether `command` invokes Nexus's lean key exporter (directly or wrapped). */
 export function isNexusDroidKeyHelper(command) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  if (runsLeanExporter(command)) return true;
   const parts = claudeKeyHelperParts(command);
-  return Boolean(parts) && /(?:^|[\\/])nexus-key-export\.mjs$/u.test(parts.entry[0] ?? "");
+  if (parts?.entry.some((arg) => /(?:^|[\\/])nexus-key-export\.mjs$/u.test(arg))) {
+    return true;
+  }
+  return LEAN_EXPORTER_SCRIPT_RE.test(command) && /(?:^|\s)key\s+export(?:\s|$)/u.test(command);
+}
+
+export function droidKeyHelperTargetHome(command) {
+  if (typeof command !== "string" || !runsLeanExporter(command)) return "";
+  const entry = claudeKeyHelperParts(command)?.entry ?? [];
+  return entry[1] === "--home" && entry[2] ? path.resolve(entry[2]) : "";
 }
 
 /**
@@ -218,10 +241,9 @@ export function isNexusDroidKeyHelper(command) {
  * @param {{ problem?: typeof droidKeyHelperProblem }} [deps]
  */
 export function droidKeyHelperReadsHome(command, home, { problem = droidKeyHelperProblem } = {}) {
-  if (!home || !isNexusDroidKeyHelper(command)) return false;
-  const entry = claudeKeyHelperParts(command)?.entry ?? [];
-  const at = entry.indexOf("--home");
-  if (at < 0 || !entry[at + 1] || path.resolve(entry[at + 1]) !== path.resolve(home)) return false;
+  if (!home) return false;
+  const targetHome = droidKeyHelperTargetHome(command);
+  if (!targetHome || targetHome !== path.resolve(home)) return false;
   return !problem(String(command));
 }
 
@@ -230,8 +252,8 @@ export function droidKeyHelperReadsHome(command, home, { problem = droidKeyHelpe
  * checks only. For status.
  * @param {string} command
  */
-export function droidKeyHelperProblem(command) {
-  return claudeKeyHelperProblem(command, { harness: "Factory Droid", repair: "nexus factory on" });
+export function droidKeyHelperProblem(command, { repairText = "" } = {}) {
+  return claudeKeyHelperProblem(command, { harness: "Factory Droid", repair: "nexus factory on", repairText });
 }
 
 /**

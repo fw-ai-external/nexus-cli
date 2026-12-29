@@ -150,6 +150,26 @@ describe("structured harness status output", () => {
     assert.match(lines.join("\n"), /\$1\.4 \/ \$4\.4/);
   });
 
+  it("shows nexus key export hook for helper auth when configured and missing when not", () => {
+    const capture = (keyConfigured) => {
+      const lines = [];
+      const original = console.log;
+      console.log = (line = "") => lines.push(String(line));
+      try {
+        printStructuredHarnessStatus("pi-roam", {
+          provider: "fireworks",
+          keyConfigured,
+          authMode: "helper",
+        });
+      } finally {
+        console.log = original;
+      }
+      return lines.join("\n");
+    };
+    assert.match(capture(true), /Auth: nexus key export hook/);
+    assert.match(capture(false), /Auth: missing/);
+  });
+
   it("prints no routing line", () => {
     const lines = [];
     const original = console.log;

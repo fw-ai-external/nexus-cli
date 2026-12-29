@@ -7,6 +7,7 @@ import {
   HELPER_TIMEOUT_MS,
   HELPER_BLANK_ENV,
   HELPER_MAX_NODES,
+  hasConflictingApiKeyHelper,
   helperNodeCandidates,
   keyFromNexusHelper,
   MAX_RESPONSE_CHARS,
@@ -16,6 +17,10 @@ import {
   mockOrigin,
   runningWindow,
   sanitizeReason,
+  storedKeyExportScript,
+  storedKeyHelperArgv,
+  storedKeyHelperArgvCandidates,
+  trustedWindowsDir,
   windowRewardReason,
 } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
 
@@ -408,5 +413,397 @@ describe("the key from Nexus's apiKeyHelper", () => {
     const threw = await keyFromNexusHelper({ run: runner(new Error("aborted: still running after 15000ms")).run, argv: ARGV, now: 1 });
     assert.deepEqual([threw.key, threw.outcome], ["", "Nexus's key helper didn't finish"]);
     assert.equal(threw.cache.outcome, threw.outcome, "the cached miss keeps its reason");
+  });
+
+  test("appends --read-only when readOnly is true while caching under the base helper argv", async () => {
+    const { run, calls } = runner({ exitCode: 0, stdout: `${KEY}\n` });
+    const got = await keyFromNexusHelper({ run, argv: ARGV, now: 1_000, readOnly: true });
+    assert.equal(got.key, KEY);
+    assert.deepEqual(calls[0].argv, [...ARGV, "--read-only"]);
+    assert.deepEqual(got.cache.argv, ARGV);
+  });
+
+  test("fails closed without retrying other Nodes or dropping --read-only when an older helper rejects --read-only", async () => {
+    const seen = [];
+    const res = await keyFromNexusHelper({
+      run: async (argv) => {
+        seen.push([...argv]);
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "usage: nexus-key-export [--home <dir>] key export --stored-only\n",
+        };
+      },
+      argv: ARGV,
+      nodes: ["/a/node", "/b/node", "/c/node"],
+      now: 1_000,
+      readOnly: true,
+    });
+    assert.deepEqual(seen, [["/a/node", ...ARGV.slice(1), "--read-only"]]);
+    assert.deepEqual([res.key, res.outcome], ["", "Nexus's key helper does not support --read-only"]);
+  });
+
+  test("shares one deadline across candidate retries and stops retrying once budget expires", async () => {
+    let clockNow = 10_000;
+    const timers = [];
+    const after = (ms, fn) => {
+      const timer = { ms, fn, dueAt: clockNow + ms, cancelled: false, cancel() { this.cancelled = true; } };
+      timers.push(timer);
+      return timer;
+    };
+    const seen = [];
+    const pending = keyFromNexusHelper({
+      run: async (argv, init) => {
+        seen.push({ node: argv[0], timeoutMs: init.timeoutMs });
+        if (argv[0] === "/a/node") {
+          clockNow += 3_000;
+          return { exitCode: 1, stdout: "" };
+        }
+        return new Promise(() => {});
+      },
+      argv: ARGV,
+      nodes: ["/a/node", "/b/node", "/c/node", "/d/node"],
+      now: clockNow,
+      timeoutMs: 5_000,
+      clock: () => clockNow,
+      after,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(seen, [
+      { node: "/a/node", timeoutMs: 5_000 },
+      { node: "/b/node", timeoutMs: 2_000 },
+    ]);
+    assert.equal(timers[0].cancelled, true);
+    assert.equal(timers[1].ms, 2_000);
+    clockNow = timers[1].dueAt;
+    timers[1].fn();
+    const result = await pending;
+    assert.deepEqual([result.key, result.outcome], ["", "Nexus's key helper didn't finish"]);
+    assert.equal(seen.length, 2, "remaining candidates must not run after budget exhaustion");
+
+    // Exhausted budget after a slow non-zero exit also stops before the next candidate.
+    let clock2 = 20_000;
+    const seen2 = [];
+    const exhausted = await keyFromNexusHelper({
+      run: async (argv, init) => {
+        seen2.push({ node: argv[0], timeoutMs: init.timeoutMs });
+        clock2 += 5_000;
+        return { exitCode: 1, stdout: "" };
+      },
+      argv: ARGV,
+      nodes: ["/a/node", "/b/node", "/c/node"],
+      now: clock2,
+      timeoutMs: 5_000,
+      clock: () => clock2,
+    });
+    assert.deepEqual(seen2, [{ node: "/a/node", timeoutMs: 5_000 }]);
+    assert.deepEqual([exhausted.key, exhausted.outcome], ["", "Nexus's key helper didn't finish"]);
+
+    // Non-positive timeout returns immediately without invoking nodes() or run().
+    let touched = false;
+    const zero = await keyFromNexusHelper({
+      run: async () => { touched = true; return { exitCode: 0, stdout: KEY }; },
+      argv: ARGV,
+      nodes: async () => { touched = true; return ["/a/node"]; },
+      now: 1,
+      timeoutMs: 0,
+    });
+    assert.equal(touched, false);
+    assert.deepEqual([zero.key, zero.outcome], ["", "Nexus's key helper didn't finish"]);
+  });
+
+  test("builds stored-key fallback argv from plugin root or user settings, detects conflicting helpers, and stops retrying on missing-key stderr", async () => {
+    assert.equal(
+      storedKeyExportScript("/opt/nexus/mods/ultrafast-fireworks"),
+      "/opt/nexus/bin/nexus-key-export.mjs",
+    );
+    assert.equal(
+      storedKeyExportScript("C:\\Users\\Me\\cli\\mods\\ultrafast-fireworks\\"),
+      "C:\\Users\\Me\\cli\\bin\\nexus-key-export.mjs",
+    );
+    assert.equal(storedKeyExportScript("/tmp/unrelated/plugin"), "");
+    assert.equal(storedKeyExportScript("relative/mods/ultrafast-fireworks"), "");
+    assert.equal(storedKeyExportScript("/opt/nexus/../evil/mods/ultrafast-fireworks"), "");
+    assert.equal(storedKeyExportScript("//server/share/mods/ultrafast-fireworks"), "");
+    assert.equal(storedKeyExportScript("\\\\server\\share\\mods\\ultrafast-fireworks"), "");
+
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "/opt/nexus/mods/ultrafast-fireworks",
+        home: "/home/example",
+      }),
+      ["", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+    );
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "/opt/nexus/mods/ultrafast-fireworks",
+        home: "/home/example",
+        settings: {
+          hooks: {
+            UserPromptSubmit: [{ hooks: [{ command: "/custom/v22/bin/node /opt/nexus/bin/claude-rate-hook.mjs" }] }],
+          },
+        },
+      }),
+      ["/custom/v22/bin/node", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+    );
+    // Missing or non-matching pluginRoot falls back to user rate hook or CLAUDE_CODE_PLUGIN_DIRS.
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "",
+        home: "/home/example",
+        settings: {
+          hooks: {
+            UserPromptSubmit: [{
+              hooks: [{
+                command: "'/opt/node22/bin/node' '/opt/nexus/bin/claude-rate-hook.mjs' --settings-path '/home/example/.claude/settings.json'",
+              }],
+            }],
+          },
+        },
+      }),
+      ["/opt/node22/bin/node", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+    );
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "/home/example/.claude/plugins/cache/nexus-ultrafast/0.1.0",
+        home: "/home/example",
+        settings: {
+          hooks: {
+            UserPromptSubmit: [{ hooks: [{ command: "node /opt/nexus/bin/claude-rate-hook.mjs" }] }],
+          },
+        },
+      }),
+      ["", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+    );
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: undefined,
+        home: "/home/example",
+        settings: {
+          env: {
+            CLAUDE_CODE_PLUGIN_DIRS: "/home/example/my-plugin:/opt/nexus/mods/ultrafast-fireworks",
+          },
+        },
+      }),
+      ["", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+    );
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "",
+        home: "C:\\Users\\Me",
+        settings: {
+          hooks: {
+            UserPromptSubmit: [{
+              hooks: [{
+                command: '"C:\\Users\\Me\\AppData\\Local\\Programs\\nodejs\\node.exe" "C:\\Users\\Me\\.nexus\\cli\\bin\\claude-rate-hook.mjs"',
+              }],
+            }],
+          },
+        },
+      }),
+      [
+        "C:\\Users\\Me\\AppData\\Local\\Programs\\nodejs\\node.exe",
+        "C:\\Users\\Me\\.nexus\\cli\\bin\\nexus-key-export.mjs",
+        "--home",
+        "C:\\Users\\Me",
+        "key",
+        "export",
+        "--stored-only",
+      ],
+    );
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "",
+        home: "C:\\Users\\Me",
+        settings: {
+          hooks: {
+            UserPromptSubmit: [{
+              hooks: [{
+                command: "'C:\\Program Files\\nodejs\\node.exe' 'C:\\Users\\Me\\.nexus\\cli\\bin\\claude-rate-hook.mjs'",
+              }],
+            }],
+          },
+        },
+      }),
+      [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\Me\\.nexus\\cli\\bin\\nexus-key-export.mjs",
+        "--home",
+        "C:\\Users\\Me",
+        "key",
+        "export",
+        "--stored-only",
+      ],
+    );
+    assert.deepEqual(
+      storedKeyHelperArgv({
+        pluginRoot: "",
+        home: "C:\\Users\\Me",
+        settings: {
+          env: {
+            CLAUDE_CODE_PLUGIN_DIRS: "D:\\my-plugin;C:\\Users\\Me\\.nexus\\cli\\mods\\ultrafast-fireworks",
+          },
+        },
+      }),
+      [
+        "",
+        "C:\\Users\\Me\\.nexus\\cli\\bin\\nexus-key-export.mjs",
+        "--home",
+        "C:\\Users\\Me",
+        "key",
+        "export",
+        "--stored-only",
+      ],
+    );
+    // Candidates preserve fallback order (pluginRoot -> UserPromptSubmit -> CLAUDE_CODE_PLUGIN_DIRS) without duplicates.
+    assert.deepEqual(
+      storedKeyHelperArgvCandidates({
+        pluginRoot: "/tmp/copied/mods/ultrafast-fireworks",
+        home: "/home/example",
+        settings: {
+          hooks: {
+            UserPromptSubmit: [{ hooks: [{ command: "/custom/node /opt/nexus/bin/claude-rate-hook.mjs" }] }],
+          },
+          env: {
+            CLAUDE_CODE_PLUGIN_DIRS: "/opt/nexus/mods/ultrafast-fireworks:/alt/nexus/mods/ultrafast-fireworks",
+          },
+        },
+      }),
+      [
+        ["", "/tmp/copied/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+        ["/custom/node", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+        ["", "/alt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+      ],
+    );
+    // Rejects relative, traversal, UNC, injected, and cross-platform mismatched paths.
+    for (const bad of [
+      { pluginRoot: "/opt/nexus/mods/ultrafast-fireworks", home: "relative-home" },
+      { pluginRoot: "/opt/nexus/mods/ultrafast-fireworks", home: "/home/../etc" },
+      { pluginRoot: "C:\\nexus\\mods\\ultrafast-fireworks", home: "/home/example" },
+      { pluginRoot: "", home: "/home/example", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: "node ./bin/claude-rate-hook.mjs" }] }] } } },
+      { pluginRoot: "", home: "/home/example", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: "./node /opt/nexus/bin/claude-rate-hook.mjs" }] }] } } },
+      { pluginRoot: "", home: "/home/example", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: "node /opt/nexus/../evil/bin/claude-rate-hook.mjs" }] }] } } },
+      { pluginRoot: "", home: "/home/example", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: 'node "/opt/$USER/bin/claude-rate-hook.mjs"' }] }] } } },
+      { pluginRoot: "", home: "/home/example", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: "/usr/bin/node /opt/nexus/bin/claude-rate-hook.mjs; id" }] }] } } },
+      { pluginRoot: "", home: "/home/example", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: "/usr/bin/node /opt/nexus/bin/claude-rate-hook.mjs --extra foo" }] }] } } },
+      { pluginRoot: "", home: "C:\\Users\\Me", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: 'node "C:\\Users\\%USERNAME%\\bin\\claude-rate-hook.mjs"' }] }] } } },
+      { pluginRoot: "", home: "C:\\Users\\Me", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: 'node "C:\\a"^"&calc&^"\\bin\\claude-rate-hook.mjs"' }] }] } } },
+      { pluginRoot: "", home: "C:\\Users\\Me", settings: { hooks: { UserPromptSubmit: [{ hooks: [{ command: 'node "\\\\evil\\share\\bin\\claude-rate-hook.mjs"' }] }] } } },
+    ]) {
+      assert.equal(storedKeyHelperArgv(bad), null, JSON.stringify(bad));
+    }
+
+    assert.deepEqual(
+      helperNodeCandidates(
+        ["", "/opt/nexus/bin/nexus-key-export.mjs", "--home", "/home/example", "key", "export", "--stored-only"],
+        { nvmVersions: ["v20.19.0", "v22.5.0", "v24.1.0"] },
+      ),
+      [
+        "/home/example/.nvm/versions/node/v24.1.0/bin/node",
+        "/home/example/.nvm/versions/node/v22.5.0/bin/node",
+        "/home/example/.local/share/fnm/aliases/default/bin/node",
+        "/home/example/Library/Application Support/fnm/aliases/default/bin/node",
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+      ],
+    );
+    assert.deepEqual(
+      helperNodeCandidates(["", "C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Me", "key", "export", "--stored-only"]),
+      [
+        "C:\\Users\\Me\\AppData\\Local\\Programs\\nodejs\\node.exe",
+        "C:\\Users\\Me\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",
+        "C:\\Users\\Me\\AppData\\Local\\fnm\\aliases\\default\\node.exe",
+        "C:\\Users\\Me\\scoop\\apps\\nodejs\\current\\node.exe",
+        "C:\\Users\\Me\\scoop\\apps\\nodejs-lts\\current\\node.exe",
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Program Files (x86)\\nodejs\\node.exe",
+      ],
+    );
+    assert.deepEqual(
+      helperNodeCandidates(
+        ["", "C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Me", "key", "export", "--stored-only"],
+        {
+          programFiles: [
+            "D:\\Program Files",
+            "c:\\program files\\",
+            "relative\\Program Files",
+            "\\\\evil\\share\\Program Files",
+            "C:\\Program Files\\..\\evil",
+            "/usr/local",
+          ],
+          localAppData: "D:\\UserData\\Local\\",
+          appData: "D:\\UserData\\Roaming",
+          localNvmVersions: ["v20.11.0", "v22.14.0", "v24.2.0", "elevate.cmd", "..\\evil"],
+          roamingNvmVersions: ["v18.20.0", "v22.5.0", "settings.txt"],
+        },
+      ),
+      [
+        "D:\\UserData\\Local\\Programs\\nodejs\\node.exe",
+        "D:\\UserData\\Local\\nvm\\v24.2.0\\node.exe",
+        "D:\\UserData\\Local\\nvm\\v22.14.0\\node.exe",
+        "D:\\UserData\\Roaming\\nvm\\v22.5.0\\node.exe",
+        "D:\\UserData\\Roaming\\fnm\\aliases\\default\\node.exe",
+        "D:\\UserData\\Local\\fnm\\aliases\\default\\node.exe",
+        "C:\\Users\\Me\\scoop\\apps\\nodejs\\current\\node.exe",
+        "C:\\Users\\Me\\scoop\\apps\\nodejs-lts\\current\\node.exe",
+        "D:\\Program Files\\nodejs\\node.exe",
+        "c:\\program files\\nodejs\\node.exe",
+        "C:\\Program Files (x86)\\nodejs\\node.exe",
+      ],
+    );
+    // Untrusted/relative/UNC AppData overrides are ignored in favor of trusted --home defaults.
+    assert.deepEqual(
+      helperNodeCandidates(
+        ["", "C:\\nexus\\bin\\nexus-key-export.mjs", "--home", "C:\\Users\\Me", "key", "export", "--stored-only"],
+        {
+          localAppData: ".\\planted\\local",
+          appData: "\\\\evil-server\\share\\roaming",
+          programFiles: ["", "C:\\", "C:relative", "C:\\Users\\Me/mixed"],
+        },
+      ),
+      [
+        "C:\\Users\\Me\\AppData\\Local\\Programs\\nodejs\\node.exe",
+        "C:\\Users\\Me\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",
+        "C:\\Users\\Me\\AppData\\Local\\fnm\\aliases\\default\\node.exe",
+        "C:\\Users\\Me\\scoop\\apps\\nodejs\\current\\node.exe",
+        "C:\\Users\\Me\\scoop\\apps\\nodejs-lts\\current\\node.exe",
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Program Files (x86)\\nodejs\\node.exe",
+      ],
+    );
+    // Windows fallback with no --home still checks trusted Program Files defaults.
+    assert.deepEqual(
+      helperNodeCandidates(["", "C:\\nexus\\bin\\nexus-key-export.mjs", "key", "export", "--stored-only"]),
+      [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Program Files (x86)\\nodejs\\node.exe",
+      ],
+    );
+    assert.equal(trustedWindowsDir("C:\\Program Files\\"), "C:\\Program Files");
+    assert.equal(trustedWindowsDir("C:\\"), "");
+    assert.equal(trustedWindowsDir("\\\\evil\\share"), "");
+    assert.equal(trustedWindowsDir("relative\\dir"), "");
+    assert.equal(trustedWindowsDir("C:\\Users\\..\\evil"), "");
+    assert.equal(trustedWindowsDir("C:\\Users\\\\Me"), "");
+
+    assert.equal(hasConflictingApiKeyHelper(null), false);
+    assert.equal(hasConflictingApiKeyHelper({}), false);
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "   " }), false);
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "/home/me/.local/bin/nexus key export --stored-only" }), false);
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "/usr/local/bin/custom-vault-helper" }), true);
+
+    const tried = [];
+    const missing = await keyFromNexusHelper({
+      run: async (argv) => {
+        tried.push(argv[0]);
+        return { exitCode: 1, stdout: "", stderr: "No Fireworks API key found. Run `nexus login` to sign in.\n" };
+      },
+      argv: ARGV,
+      nodes: ["/a/node", "/b/node", "/c/node"],
+      now: 1_000,
+    });
+    assert.deepEqual(tried, ["/a/node"]);
+    assert.deepEqual([missing.key, missing.outcome], ["", "Nexus's key helper printed no Fireworks key"]);
   });
 });

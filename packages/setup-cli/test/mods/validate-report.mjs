@@ -9,10 +9,13 @@ const MAX_STDERR_BYTES = 64 * 1024;
 
 export const EXPECTED_MOD_EVENTS = [
   "command.run",
+  "prompt.change",
+  "prompt.edit",
   "prompt.submit",
   "session.end",
   "session.start",
   "turn.complete",
+  "ui.key",
   "ui.render",
 ];
 

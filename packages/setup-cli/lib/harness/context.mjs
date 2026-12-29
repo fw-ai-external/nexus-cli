@@ -1,6 +1,7 @@
 import path from "node:path";
 import process from "node:process";
 import { isWindowsUncPath } from "../io/safe-read.mjs";
+import { hasControlChars } from "../ui/sanitize.mjs";
 import {
   resolveDataDir,
   userSettingsPath,
@@ -29,6 +30,7 @@ import {
 import { DEEPSEEK_HOME_RELATIVE_DIR } from "../harnesses/deepseek/constants.mjs";
 import { hermesConfigPath, hermesDataDir } from "../harnesses/hermes/core.mjs";
 import { droidDataDir, droidSettingsPath } from "../harnesses/droid/core.mjs";
+import { piRoamDataDir, piRoamModelsPath } from "../harnesses/pi-roam/core.mjs";
 import {
   opencodeConfigPath,
   opencodeDataDir,
@@ -357,6 +359,16 @@ export function droidPathsFor(ctx) {
   };
 }
 
+/**
+ * @param {HarnessContext} ctx
+ */
+export function piRoamPathsFor(ctx) {
+  return {
+    modelsPath: piRoamModelsPath(ctx.home, ctx.configPath),
+    dataDir: piRoamDataDir(ctx.home, ctx.dataDir),
+  };
+}
+
 /** Per-harness path-override fields + the flag to suggest in the error message. */
 const HOME_VALIDATION = {
   claude: { fields: ["settingsPath"], flag: "--settings-path" },
@@ -372,6 +384,7 @@ const HOME_VALIDATION = {
   deepseek: { fields: ["configPath"], flag: "--config-path" },
   hermes: { fields: ["configPath"], flag: "--config-path" },
   factory: { fields: ["configPath"], flag: "--config-path" },
+  "pi-roam": { fields: ["configPath"], flag: "--config-path" },
 };
 
 /** The flag that sets each path-override field, for "re-run" hints. */
@@ -398,9 +411,7 @@ export function harnessPathOverrides(ctx, harnessId) {
   const fields = HOME_VALIDATION[harnessId]?.fields ?? [];
   const set = (field) => typeof ctx[field] === "string" && ctx[field];
   const overrides = fields.filter(set);
-  // `--data-dir` goes with the file it backs up (a key refresh may update
-  // the backup there), but alone it doesn't make a separate config.
-  if (overrides.length && set("dataDir")) overrides.push("dataDir");
+  if (set("dataDir")) overrides.push("dataDir");
   return Object.fromEntries(overrides.map((field) => [field, path.resolve(ctx[field])]));
 }
 
@@ -467,6 +478,66 @@ export function pathOverrideFlags(overrides, { platform = process.platform } = {
   return parts.join(" ");
 }
 
+export function formatHarnessRepairCommand(
+  baseCommand,
+  overrides = {},
+  { platform = process.platform, suggestDataDirIfMissing = false } = {},
+) {
+  const entries = Object.entries(overrides)
+    .filter(([field, value]) => PATH_OVERRIDE_FLAGS[field] && typeof value === "string" && value);
+  if (entries.length === 0) {
+    return suggestDataDirIfMissing
+      ? `\`${baseCommand}\` (pass your original \`--data-dir\` if you used one)`
+      : `\`${baseCommand}\``;
+  }
+  const hasControl = entries.some(([, value]) => hasControlChars(value));
+  const flags = hasControl ? "" : pathOverrideFlags(Object.fromEntries(entries), { platform });
+  if (flags) {
+    const hasDataDir = entries.some(([field]) => field === "dataDir");
+    const suffix = suggestDataDirIfMissing && !hasDataDir
+      ? " (pass your original `--data-dir` if you used one)"
+      : "";
+    return `\`${baseCommand} ${flags}\`${suffix}`;
+  }
+  const configEntry = entries.find(([field]) => field !== "dataDir");
+  const hasDataDir = entries.some(([field]) => field === "dataDir");
+  if (configEntry && hasDataDir) {
+    return `\`${baseCommand}\` with your original \`${PATH_OVERRIDE_FLAGS[configEntry[0]]}\` and \`--data-dir\``;
+  }
+  if (configEntry) {
+    return `\`${baseCommand}\` with your original \`${PATH_OVERRIDE_FLAGS[configEntry[0]]}\` and, if used, \`--data-dir\``;
+  }
+  return `\`${baseCommand}\` with your original \`--data-dir\``;
+}
+
+function resolvedPathValue(paths, key) {
+  const value = paths?.[key];
+  return typeof value === "string" && value ? path.resolve(value) : "";
+}
+
+export function customHarnessPathOverrides(ctx, harnessId, resolvePaths) {
+  const overrides = harnessPathOverrides(ctx, harnessId);
+  if (Object.keys(overrides).length === 0 || !ctx.home) return overrides;
+  const defaultCtx = withoutPathOverrides(ctx, harnessId);
+  const resolved = resolvePaths(ctx);
+  const defaults = resolvePaths(defaultCtx);
+  const kept = {};
+  for (const [field, value] of Object.entries(overrides)) {
+    const isolated = resolvePaths({ ...defaultCtx, [field]: value });
+    const keys = new Set([...Object.keys(isolated ?? {}), ...Object.keys(defaults ?? {})]);
+    const changedKeys = [...keys].filter(
+      (key) => resolvedPathValue(isolated, key) !== resolvedPathValue(defaults, key),
+    );
+    if (
+      changedKeys.length > 0
+      && changedKeys.every((key) => resolvedPathValue(resolved, key) === resolvedPathValue(isolated, key))
+    ) {
+      kept[field] = value;
+    }
+  }
+  return kept;
+}
+
 export function codexModelSwitchTarget(ctx, model) {
   const flags = [];
   const defaultHome = process.env.HOME || "";
@@ -486,7 +557,7 @@ export function codexModelSwitchTarget(ctx, model) {
 
 /**
  * @param {HarnessContext} ctx
- * @param {"claude" | "opencode" | "codex" | "pi" | "cursor" | "vscode" | "copilot" | "deepseek" | "hermes" | "factory"} harnessId
+ * @param {"claude" | "opencode" | "codex" | "pi" | "pi-roam" | "cursor" | "vscode" | "copilot" | "deepseek" | "hermes" | "factory"} harnessId
  */
 export function ensureHomeForHarness(ctx, harnessId) {
   const req = HOME_VALIDATION[harnessId] ?? HOME_VALIDATION.claude;

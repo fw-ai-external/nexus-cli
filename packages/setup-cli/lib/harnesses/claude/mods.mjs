@@ -13,11 +13,13 @@
  * variable, so `on` doesn't add it there and no banner plays.
  */
 
-import { readFileSync } from "node:fs";
+import { Buffer } from "node:buffer";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { isWindowsUncPath } from "../../io/safe-read.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 
@@ -56,16 +58,72 @@ function normalizeEntry(entry) {
   return String(entry ?? "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
 }
 
+const MAX_PLUGIN_MANIFEST_BYTES = 64 * 1024;
+
+function isMissingPathError(error) {
+  return error?.code === "ENOENT" || error?.code === "ENOTDIR";
+}
+
 /**
- * The plugin name in an entry's `.claude-plugin/plugin.json`: a string, ""
- * when the file exists but names no plugin, or null when it can't be read.
+ * Inspect an entry's `.claude-plugin/plugin.json`, distinguishing genuinely
+ * missing paths from existing-but-symlinked, non-regular, oversized, or
+ * unreadable entries.
  */
 function pluginNameAt(entry) {
+  if (!entry || isWindowsUncPath(entry)) return { status: "unsafe", name: "" };
+  const pluginDir = path.join(entry, ".claude-plugin");
+  const manifestPath = path.join(pluginDir, "plugin.json");
+  let fd;
   try {
-    const manifest = JSON.parse(readFileSync(path.join(entry, ".claude-plugin", "plugin.json"), "utf8"));
-    return typeof manifest?.name === "string" ? manifest.name : "";
-  } catch {
-    return null;
+    const entryInfo = lstatSync(entry);
+    if (entryInfo.isSymbolicLink() || !entryInfo.isDirectory()) {
+      return { status: "unsafe", name: "" };
+    }
+    const pluginDirInfo = lstatSync(pluginDir);
+    if (pluginDirInfo.isSymbolicLink() || !pluginDirInfo.isDirectory()) {
+      return { status: "unsafe", name: "" };
+    }
+    if (!fsConstants.O_NOFOLLOW) {
+      const linkInfo = lstatSync(manifestPath);
+      if (linkInfo.isSymbolicLink() || !linkInfo.isFile()) {
+        return { status: "unsafe", name: "" };
+      }
+    }
+    fd = openSync(
+      manifestPath,
+      fsConstants.O_RDONLY
+        | (fsConstants.O_NONBLOCK ?? 0)
+        | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > MAX_PLUGIN_MANIFEST_BYTES) {
+      return { status: "unsafe", name: "" };
+    }
+    const buf = Buffer.allocUnsafe(MAX_PLUGIN_MANIFEST_BYTES + 1);
+    let total = 0;
+    while (total <= MAX_PLUGIN_MANIFEST_BYTES) {
+      const bytesRead = readSync(fd, buf, total, MAX_PLUGIN_MANIFEST_BYTES + 1 - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_PLUGIN_MANIFEST_BYTES) {
+      return { status: "unsafe", name: "" };
+    }
+    const manifest = JSON.parse(buf.subarray(0, total).toString("utf8"));
+    return { status: "found", name: typeof manifest?.name === "string" ? manifest.name : "" };
+  } catch (error) {
+    if (fd === undefined && isMissingPathError(error)) {
+      return { status: "missing", name: "" };
+    }
+    return { status: "unsafe", name: "" };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close.
+      }
+    }
   }
 }
 
@@ -78,9 +136,10 @@ function pluginNameAt(entry) {
 export function isNexusModEntry(entry) {
   const normalized = normalizeEntry(entry);
   if (!normalized.endsWith(`/${MOD_MARKER}`)) return false;
-  const name = pluginNameAt(normalized);
-  if (name !== null) return name === ULTRAFAST_MOD_PLUGIN_NAME;
-  return INSTALL_SIGNS.some((sign) => sign.test(normalized));
+  const manifest = pluginNameAt(normalized);
+  if (manifest.status === "found") return manifest.name === ULTRAFAST_MOD_PLUGIN_NAME;
+  if (manifest.status === "missing") return INSTALL_SIGNS.some((sign) => sign.test(normalized));
+  return false;
 }
 
 function splitDirs(value, delimiter) {

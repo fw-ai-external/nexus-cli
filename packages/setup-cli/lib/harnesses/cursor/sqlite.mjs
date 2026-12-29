@@ -7,20 +7,15 @@ import {
   readItemTableValue,
 } from "../vscode/vscdb-sqlite.mjs";
 
-/* -------------------------------------------------------------------------- */
-/* Cursor's `state.vscdb` is a VS Code `ItemTable` key/value store. The SQLite  */
-/* access is IDE-agnostic and lives in `vscdb-sqlite.mjs`; these aliases keep   */
-/* the historical Cursor-named API stable for callers.                          */
-/* -------------------------------------------------------------------------- */
+// Cursor's `state.vscdb` is a VS Code `ItemTable` store, so the SQLite access
+// lives in `vscdb-sqlite.mjs`; these aliases keep the Cursor-named API stable.
 
 export const readCursorValue = readItemTableValue;
 export const applyCursorWrites = applyItemTableWrites;
 export const ensureCursorTable = ensureItemTable;
 
-/* -------------------------------------------------------------------------- */
-/* Running-Cursor guard — writes while Cursor is open get clobbered by its    */
-/* WAL/in-memory state, so we refuse (with --force escape).                   */
-/* -------------------------------------------------------------------------- */
+// Writes while Cursor is open get clobbered by its WAL/in-memory state, so we
+// refuse (with --force escape).
 
 export const CURSOR_PROCESS_SPEC = {
   // Grok Build is a Cursor build shipped as `Grok Build.app`: same `Cursor`
@@ -28,9 +23,8 @@ export const CURSOR_PROCESS_SPEC = {
   // Built from CURSOR_APP_BUNDLES so the guard matches every detected name.
   darwinPattern: cursorBundlePattern(),
   // Unanchored + trailing boundary so it matches the real cmdline paths
-  // (`/opt/cursor/cursor`, `/usr/share/cursor/cursor`, …) — the previous
-  // `^cursor` anchor only matched a bare `cursor` at position 0 and never
-  // detected Cursor on Linux, so `off`/`on` silently wrote while it was open.
+  // (`/opt/cursor/cursor`, `/usr/share/cursor/cursor`, …): a `^cursor` anchor
+  // never detects Cursor on Linux.
   linuxPattern: "[/]cursor([[:space:]]|$)",
   // Ignore Electron helper/GPU/utility children (`--type=…`); only the main
   // process owns the on-disk store. Mirrors the VS Code spec.
@@ -45,10 +39,9 @@ export const CURSOR_BUNDLE_SPECS = Object.freeze(CURSOR_APP_BUNDLES.map((name) =
 ]));
 
 /**
- * The name to put in the "quit it first" prompt: the app that is open, so a
- * machine with both installed but only Grok Build running is told to quit
- * Grok Build. Falls back to the installed app's name when neither bundle can
- * be told apart (other platforms share one executable path).
+ * Names the app that is open, so a machine with both installed but only Grok
+ * Build running is told to quit Grok Build. Other platforms share one
+ * executable path, so they get the installed app's name.
  * @param {{ home?: string, platform?: string, isRunning?: (spec: object) => boolean }} [opts]
  * @returns {string}
  */
@@ -82,12 +75,9 @@ export function isCursorRunning() {
 }
 
 /**
- * Wait for Cursor to be quit before writing. Interactive: when Cursor is
- * running and stdin is a TTY, prints a "quit Cursor" message and re-prompts
- * (waiting for Enter) until Cursor is no longer running, then returns so the
- * caller's write proceeds. `force` skips the wait (warns instead).
- * Non-interactive throws `cursorRunningMessage()`. nexus does not close
- * or reopen Cursor — the user does.
+ * `force` skips the wait (warns instead); non-interactive throws
+ * `cursorRunningMessage()`. Nexus does not close or reopen Cursor: the user
+ * does.
  * @param {{ force?: boolean, home?: string }} [opts]
  */
 export async function ensureCursorStopped({ force = false, home } = {}) {

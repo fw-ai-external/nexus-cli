@@ -24,6 +24,8 @@ import {
   stripCustomHeaderLines,
 } from "../../firerouter/core.mjs";
 import { claudeCodeModelId } from "./code-context.mjs";
+import { installedClaudeCodeVersion } from "./claude-code-version.mjs";
+import { claudeModsEnabled, withClaudeMods } from "./mods.mjs";
 import { fireworksModelDisplayFields } from "./picker-labels.mjs";
 import { resolveFireworksApiKeyValue } from "../../keys/api-key.mjs";
 import { disableWebsearchMcp } from "../../system/websearch-mcp.mjs";
@@ -105,6 +107,89 @@ async function backfillClaudeBehaviorKey(home, key) {
  */
 export async function migrateClaudeToolSearchOnUpgrade(home) {
   return backfillClaudeBehaviorKey(home, "ENABLE_TOOL_SEARCH");
+}
+
+export async function migrateClaudeModsOnUpgrade(
+  home,
+  { probeVersion = installedClaudeCodeVersion, env = process.env } = {},
+) {
+  if (!home || isWindowsUncPath(home) || env.NEXUS_CLAUDE_MODS === "0") {
+    return false;
+  }
+  const config = await readGlobalConfig(home).catch(() => null);
+  const harnesses = config?.harnesses ?? {};
+  const entry = harnesses[HARNESS.CLAUDE];
+  const rawDefaultPath = userSettingsPath(home);
+  const defaultPath = rawDefaultPath && !isWindowsUncPath(rawDefaultPath) ? path.resolve(rawDefaultPath) : "";
+  const candidates = new Set();
+  if (defaultPath && !isWindowsUncPath(defaultPath) && isEnabledFireworksHarness(harnesses, HARNESS.CLAUDE)) {
+    candidates.add(defaultPath);
+  }
+  for (const overrides of entry?.customPaths ?? []) {
+    const filePath = overrides?.settingsPath;
+    if (typeof filePath !== "string" || !filePath.trim() || isWindowsUncPath(filePath)) {
+      continue;
+    }
+    const resolved = path.resolve(filePath);
+    if (!isWindowsUncPath(resolved)) {
+      candidates.add(resolved);
+    }
+  }
+  if (candidates.size === 0) {
+    return false;
+  }
+  /** @type {string[]} */
+  const pending = [];
+  let failed = false;
+  for (const settingsPath of candidates) {
+    if (isWindowsUncPath(settingsPath)) {
+      continue;
+    }
+    try {
+      const settings = await readSmallRegularJsonIfExists(settingsPath);
+      if (!isNexusRoutedClaudeSettings(settings)) {
+        continue;
+      }
+      const next = withClaudeMods(settings, { enabled: true });
+      if (next !== settings) {
+        pending.push(settingsPath);
+      }
+    } catch {
+      failed = true;
+    }
+  }
+  if (pending.length === 0) {
+    if (failed) {
+      throw new Error("Could not update the Nexus plugin for every Claude Code profile");
+    }
+    return false;
+  }
+  if (!claudeModsEnabled(probeVersion({ home, env }), env)) {
+    if (failed) {
+      throw new Error("Could not update the Nexus plugin for every Claude Code profile");
+    }
+    return false;
+  }
+  let changed = false;
+  for (const settingsPath of pending) {
+    try {
+      const fresh = await readSmallRegularJsonIfExists(settingsPath);
+      if (!isNexusRoutedClaudeSettings(fresh)) {
+        continue;
+      }
+      const next = withClaudeMods(fresh, { enabled: true });
+      if (next !== fresh) {
+        await writeJson(settingsPath, next, { mode: 0o600 });
+        changed = true;
+      }
+    } catch {
+      failed = true;
+    }
+  }
+  if (failed) {
+    throw new Error("Could not update the Nexus plugin for every Claude Code profile");
+  }
+  return changed;
 }
 
 /**

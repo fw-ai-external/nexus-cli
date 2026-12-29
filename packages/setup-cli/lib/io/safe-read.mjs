@@ -1,10 +1,11 @@
 import { Buffer } from "node:buffer";
 import { constants as fsConstants } from "node:fs";
-import { lstat, open, readlink } from "node:fs/promises";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
 const DEFAULT_SMALL_JSON_MAX_BYTES = 512 * 1024;
+const MAX_SYMLINK_HOPS = 40;
 export const WINDOWS_LOCAL_DEVICE_DRIVE_RE = /^[\\/]{2}[.?][\\/][A-Za-z]:(?:[\\/]|$)/;
 
 /**
@@ -17,6 +18,72 @@ export function isWindowsUncPath(value, platform = process.platform) {
   const trimmed = value.trimStart();
   if (!/^[\\/]{2}/.test(trimmed)) return false;
   return !WINDOWS_LOCAL_DEVICE_DRIVE_RE.test(trimmed);
+}
+
+async function canonicalMissingPath(missing) {
+  const resolved = path.resolve(missing);
+  const rest = [];
+  let folder = resolved;
+  for (;;) {
+    const parent = path.dirname(folder);
+    rest.unshift(path.basename(folder));
+    if (parent === folder) return resolved;
+    folder = parent;
+    try {
+      return path.join(await realpath(folder), ...rest);
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR" && error?.code !== "ELOOP") {
+        return resolved;
+      }
+    }
+  }
+}
+
+export async function resolveCanonicalPath(file) {
+  const resolved = path.resolve(file);
+  if (isWindowsUncPath(file) || isWindowsUncPath(resolved)) {
+    return resolved;
+  }
+  let current = resolved;
+  const seen = new Set();
+  for (let depth = 0; depth < MAX_SYMLINK_HOPS; depth += 1) {
+    try {
+      return await realpath(current);
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR" && error?.code !== "ELOOP") {
+        return current;
+      }
+    }
+    const info = await lstat(current).catch(() => null);
+    if (!info?.isSymbolicLink()) {
+      return canonicalMissingPath(current);
+    }
+    // Relative symlink targets resolve against the link's real parent dir, not its lexical one.
+    const linkParent = await realpath(path.dirname(current))
+      .catch(() => canonicalMissingPath(path.dirname(current)));
+    const linkKey = path.join(linkParent, path.basename(current));
+    if (seen.has(linkKey)) {
+      return linkKey;
+    }
+    seen.add(linkKey);
+    let linkTarget;
+    try {
+      linkTarget = await readlink(current);
+    } catch {
+      return linkKey;
+    }
+    const next = path.resolve(linkParent, linkTarget);
+    if (isWindowsUncPath(linkTarget) || isWindowsUncPath(next)) {
+      return next;
+    }
+    current = next;
+  }
+  return canonicalMissingPath(current);
+}
+
+export async function canonicalConfigPath(file) {
+  const canonical = await resolveCanonicalPath(file);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 /**

@@ -150,4 +150,41 @@ describe("harnessStatusKeySource", () => {
       "X-Fireworks-Api-Key header in settings.json",
     );
   });
+
+  test("Factory Droid and Pi Roam helper auth use the export hook label while keeping literal labels intact", () => {
+    assert.equal(
+      harnessStatusKeySource("factory", "fireworks", { authMode: "helper" }),
+      "nexus key export hook",
+    );
+    assert.equal(
+      harnessStatusKeySource("pi-roam", "fireworks", { authMode: "helper" }),
+      "nexus key export hook",
+    );
+    assert.equal(
+      harnessStatusKeySource("factory", "fireworks", { authMode: "helper", usesNexusHelper: false }),
+      "custom key helper command",
+    );
+    assert.equal(
+      harnessStatusKeySource("pi-roam", "fireworks", { authMode: "helper", usesNexusHelper: false }),
+      "custom key helper command",
+    );
+    assert.equal(
+      harnessStatusKeySource("factory", "fireworks", { authMode: "literal" }),
+      "literal apiKey on the Nexus rows in ~/.factory/settings.json",
+    );
+    assert.equal(
+      harnessStatusKeySource("pi-roam", "fireworks", { authMode: "literal" }),
+      "the Fireworks (Nexus) provider's apiKey in Pi Roam's models.json",
+    );
+  });
+
+  test("env-reference auth defers to the generic env-reference label instead of a literal key location", () => {
+    assert.equal(harnessStatusKeySource("factory", "fireworks", { authMode: "env-reference" }), "");
+    assert.equal(harnessStatusKeySource("pi-roam", "fireworks", { authMode: "env-reference" }), "");
+    assert.equal(harnessStatusKeySource("hermes", "fireworks", { authMode: "env-reference" }), "");
+    assert.equal(
+      harnessStatusKeySource("hermes", "fireworks", { authMode: "literal" }),
+      "FIREWORKS_API_KEY in ~/.hermes/.env",
+    );
+  });
 });

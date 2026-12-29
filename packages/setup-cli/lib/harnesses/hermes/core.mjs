@@ -1,4 +1,5 @@
-import { ensurePrivateParent } from "../../io/private-files.mjs";
+import { ensurePrivateParent, withValidatedPrivateFile } from "../../io/private-files.mjs";
+import { canonicalConfigPath, resolveCanonicalPath } from "../../io/safe-read.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, readdir, rmdir, stat, unlink } from "node:fs/promises";
@@ -244,14 +245,15 @@ export function hermesProviderStatus(config) {
   return selectsFireworksProvider(config) ? "fireworks" : null;
 }
 
-/** Fireworks selected and carrying Nexus's own request attribution. */
-export function isNexusManagedHermes(config) {
-  if (!selectsFireworksProvider(config)) {
-    return false;
-  }
+function hasNexusFireworksProvider(config) {
   return Object.entries(stringHeaders(fireworksProviderEntry(config)?.extra_headers)).some(
     ([name, value]) => name.toLowerCase() === "http-referer" && value.startsWith("nexus/"),
   );
+}
+
+/** Fireworks selected and carrying Nexus's own request attribution. */
+export function isNexusManagedHermes(config) {
+  return selectsFireworksProvider(config) && hasNexusFireworksProvider(config);
 }
 
 /**
@@ -260,6 +262,36 @@ export function isNexusManagedHermes(config) {
  * after `on` doesn't hide a route that `off` and `uninstall` must undo.
  * @param {{ configPath: string, dataDir: string }} paths
  */
+async function configTarget(configPath) {
+  return resolveCanonicalPath(configPath);
+}
+
+function sameTargetPath(left, right) {
+  return process.platform === "win32"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+// Legacy Hermes backups omit `target` (`undefined`) and still pass for
+// backwards compatibility, so target-identity checks only protect backups
+// written going forward.
+function hasMatchingTarget(backup, target) {
+  return backup.target === undefined
+    || (typeof backup.target === "string" && sameTargetPath(backup.target, target));
+}
+
+function assertSameTarget(backup, target, configPath) {
+  if (!hasMatchingTarget(backup, target)) {
+    const recorded = typeof backup.target === "string" ? backup.target : "another target";
+    throw new Error(
+      `${configPath} now points at ${target}, but Nexus connected ${recorded}. `
+      + (typeof backup.target === "string"
+        ? `Point it back at ${backup.target} and run this again; Nexus kept its backup.`
+        : "Move the backup aside and run this again; Nexus kept its backup."),
+    );
+  }
+}
+
 export async function hermesRoutedByNexus({ configPath, dataDir }, config) {
   if (isNexusManagedHermes(config)) {
     return true;
@@ -269,9 +301,109 @@ export async function hermesRoutedByNexus({ configPath, dataDir }, config) {
   }
   try {
     const backup = await readJsonIfExists(hermesBackupPath(dataDir, configPath));
-    return backup.configPath === path.resolve(configPath);
+    if (backup.configPath !== path.resolve(configPath)) {
+      return false;
+    }
+    if (backup.target !== undefined) {
+      return hasMatchingTarget(backup, await configTarget(configPath));
+    }
+    return true;
   } catch {
     // An unreadable backup can't vouch for the route; `off` reports it.
+    return false;
+  }
+}
+
+export async function hermesHasBackup({ configPath, dataDir }) {
+  if (!dataDir || !configPath) return false;
+  const backupPath = hermesBackupPath(dataDir, configPath);
+  const info = await stat(backupPath).catch((error) => (error?.code === "ENOENT" ? null : "error"));
+  if (info === null) return false;
+  if (info === "error" || !info.isFile()) return true;
+  try {
+    return (await readJsonIfExists(backupPath)).configPath !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+export async function readHermesBackup({ configPath, dataDir }) {
+  if (!dataDir || !configPath) return null;
+  const backupPath = hermesBackupPath(dataDir, configPath);
+  const info = await stat(backupPath).catch(() => null);
+  if (!info?.isFile()) return null;
+  const backup = await readJsonIfExists(backupPath);
+  if (!asPlainObject(backup) || backup.configPath !== path.resolve(configPath)) {
+    return null;
+  }
+  if (backup.target !== undefined && !hasMatchingTarget(backup, await configTarget(configPath))) {
+    return null;
+  }
+  return backup;
+}
+
+export async function inspectHermesBackup({ configPath, dataDir }) {
+  if (!dataDir) return "none";
+  const backupPath = hermesBackupPath(dataDir, configPath);
+  const info = await stat(backupPath).catch((error) => (error?.code === "ENOENT" ? null : "error"));
+  if (info === null) return "none";
+  if (info === "error" || !info.isFile()) return "unusable";
+  let backup;
+  try {
+    backup = await readJsonIfExists(backupPath);
+  } catch {
+    return "unusable";
+  }
+  if (!asPlainObject(backup) || backup.configPath === undefined) return "none";
+  if (backup.configPath !== path.resolve(configPath)) return "unusable";
+  const target = await configTarget(configPath);
+  if (!hasMatchingTarget(backup, target)) return "unusable";
+  const configSnapshot = asPlainObject(backup.configSnapshot);
+  const hasSnapshot = Boolean(
+    configSnapshot
+    || asPlainObject(backup.envSnapshot)
+    || asPlainObject(backup.pluginSnapshot),
+  );
+  try {
+    const written = asPlainObject(backup.written) ?? {};
+    if (configSnapshot) {
+      const cfgInfo = await stat(target).catch(() => null);
+      if (cfgInfo?.isFile()) {
+        const configNow = await readRawIfExists(target);
+        if (configNow.existed && sha256(configNow.raw) === written.config) {
+          return "exact";
+        }
+      }
+    }
+  } catch {
+    // Config unreadable; the backup itself is verified for this path.
+  }
+  return hasSnapshot ? "snapshot" : "matching";
+}
+
+export async function retireHermesBackup({ configPath, dataDir }) {
+  if (!dataDir || !configPath) return false;
+  const resolvedConfigPath = path.resolve(configPath);
+  const backupPath = hermesBackupPath(dataDir, resolvedConfigPath);
+  try {
+    const target = await configTarget(resolvedConfigPath);
+    return await withValidatedPrivateFile(backupPath, async ({ entryPath, content }) => {
+      let backup;
+      try {
+        backup = asPlainObject(JSON.parse(content));
+      } catch {
+        return false;
+      }
+      if (!backup || backup.configPath !== resolvedConfigPath) {
+        return false;
+      }
+      if (!hasMatchingTarget(backup, target)) {
+        return false;
+      }
+      await unlinkIfExists(entryPath);
+      return true;
+    }, { root: path.resolve(dataDir) });
+  } catch {
     return false;
   }
 }
@@ -852,8 +984,47 @@ async function writeBackup(backupPath, backup) {
   await writeJson(backupPath, backup, { mode: 0o600 });
 }
 
+function isNexusManagedPlugin(pluginSnap) {
+  const init = pluginSnap?.files?.[HERMES_PLUGIN_INIT_FILENAME];
+  return Boolean(init?.existed && init.raw.includes(HERMES_PLUGIN_MARKER));
+}
+
+function fileMatchesSnapshot(currentSnap, snapshot) {
+  if (!snapshot) return false;
+  if (!currentSnap.existed && !snapshot.existed) return true;
+  return Boolean(currentSnap.existed && snapshot.existed && currentSnap.raw === snapshot.raw);
+}
+
+function hasManagedConfigArtifacts(config, managedHeaderNames = []) {
+  if (fireworksProviderEntry(config) !== null) return true;
+  if (asPlainObject(config?.model_aliases)?.[HERMES_NEXUS_AUTO_ALIAS] !== undefined) return true;
+  const modelHeaders = asPlainObject(modelSection(config)?.extra_headers);
+  if (modelHeaders) {
+    const cleaned = withoutNexusHeaders(modelHeaders, managedHeaderNames);
+    if (Object.keys(cleaned).length !== Object.keys(modelHeaders).length) return true;
+  }
+  return false;
+}
+
+function snapshotWithoutManagedConfigArtifacts(configSnap, current, { original, managedHeaderNames = [] }) {
+  if (!configSnap.existed || !hasManagedConfigArtifacts(current, managedHeaderNames)) {
+    return configSnap;
+  }
+  const doc = parseHermesDocument(configSnap.raw);
+  stripHermesDocument(doc, { original, managedHeaderNames });
+  const emptied = Object.keys(asPlainObject(doc.toJS()) ?? {}).length === 0;
+  if (emptied && !original) {
+    return { existed: false, raw: "" };
+  }
+  return {
+    existed: true,
+    raw: serializeHermesDocument(doc),
+    ...(configSnap.mode !== undefined ? { mode: configSnap.mode } : {}),
+  };
+}
+
 /** Record what Nexus last wrote so `off` can tell an untouched file apart. */
-async function recordWritten(dataDir, configPath, written) {
+async function recordWritten(dataDir, configPath, written, { expected } = {}) {
   if (!dataDir) {
     return;
   }
@@ -862,7 +1033,20 @@ async function recordWritten(dataDir, configPath, written) {
   if (backup.configPath === undefined) {
     return;
   }
-  await writeBackup(backupPath, { ...backup, written: { ...backup.written, ...written } });
+  const priorWritten = asPlainObject(backup.written) ?? {};
+  const nextWritten = { ...priorWritten };
+  let changed = false;
+  for (const [key, value] of Object.entries(written)) {
+    if (expected && Object.hasOwn(expected, key) && priorWritten[key] !== expected[key]) {
+      continue;
+    }
+    nextWritten[key] = value;
+    changed = true;
+  }
+  if (!changed) {
+    return;
+  }
+  await writeBackup(backupPath, { ...backup, written: nextWritten });
 }
 
 /**
@@ -874,6 +1058,8 @@ async function recordWritten(dataDir, configPath, written) {
  *   headers?: Record<string, string>,
  *   catalogModelIds?: string[],
  *   catalogAvailable?: boolean,
+ *   alreadyRouted?: boolean,
+ *   carriedBackup?: object | null,
  * }} args
  */
 export async function enableHermesFireworks({
@@ -884,13 +1070,16 @@ export async function enableHermesFireworks({
   headers = {},
   catalogModelIds = [],
   catalogAvailable = catalogModelIds.length > 0,
+  alreadyRouted = false,
+  carriedBackup = null,
 }) {
   const effectiveApiKey = effectiveApiKeyInput.trim();
   if (!effectiveApiKey) {
     throw new Error(MISSING_FIREWORKS_API_KEY_MESSAGE);
   }
+  const target = await configTarget(configPath);
   const envPath = hermesEnvPath(configPath);
-  const [configSnap, envSnap] = await Promise.all([snapshotFile(configPath), snapshotFile(envPath)]);
+  const [configSnap, envSnap] = await Promise.all([snapshotFile(target), snapshotFile(envPath)]);
   // Parse before writing anything: a config Hermes can't read either is left alone.
   const doc = parseHermesDocument(configSnap.raw);
   const current = asPlainObject(doc.toJS()) ?? {};
@@ -907,15 +1096,96 @@ export async function enableHermesFireworks({
   if (existingBackup.configPath !== undefined && existingBackup.configPath !== path.resolve(configPath)) {
     throw new Error(`Backup at ${backupPath} was taken for ${existingBackup.configPath}, not ${configPath}.`);
   }
+  assertSameTarget(existingBackup, target, configPath);
   // Snapshot once, before the first edit. A config already routed by Nexus
-  // with no backup (deleted data dir) has no original left to capture.
-  const hasSnapshot = existingBackup.configSnapshot !== undefined;
-  const takeSnapshot = !hasSnapshot && !isNexusManagedHermes(current);
-  // The plugin directory is snapshotted with the config, so `off` can put
-  // back a plugin the user had at that path.
-  const pluginSnapshot = hasSnapshot
-    ? existingBackup.pluginSnapshot
-    : takeSnapshot ? await snapshotPlugin(configPath) : undefined;
+  // with no backup (deleted data dir, or backup in another data dir) has no
+  // original left to capture here. Plugin and `.env` ownership are tracked
+  // independently of `model.provider` so switching providers preserves them.
+  const hasExistingSnapshot = existingBackup.configSnapshot !== undefined
+    || existingBackup.envSnapshot !== undefined
+    || existingBackup.pluginSnapshot !== undefined;
+  const carried = !hasExistingSnapshot ? asPlainObject(carriedBackup) : null;
+  const targetKey = carried ? await canonicalConfigPath(target) : "";
+  const carriedTargetKey = carried
+    && typeof carried.configPath === "string"
+    && (carried.target === undefined || typeof carried.target === "string")
+    ? await canonicalConfigPath(typeof carried.target === "string" ? carried.target : carried.configPath)
+    : "";
+  const sameCarriedHome = carried && typeof carried.configPath === "string"
+    ? await canonicalConfigPath(path.dirname(carried.configPath)) === await canonicalConfigPath(path.dirname(configPath))
+    : false;
+  const validCarried = carried
+    && typeof carried.configPath === "string"
+    && carriedTargetKey !== ""
+    && carriedTargetKey === targetKey
+    && (carried.configSnapshot !== undefined
+      || (sameCarriedHome && (carried.envSnapshot !== undefined || carried.pluginSnapshot !== undefined)))
+    ? (sameCarriedHome
+      ? carried
+      : {
+        ...carried,
+        envSnapshot: undefined,
+        pluginSnapshot: undefined,
+        written: typeof asPlainObject(carried.written)?.config === "string"
+          ? { config: carried.written.config }
+          : {},
+      })
+    : null;
+  const sourceBackup = hasExistingSnapshot ? existingBackup : (validCarried ?? existingBackup);
+  const sourceWritten = asPlainObject(sourceBackup.written) ?? {};
+  const sourceHeaderNames = Array.isArray(sourceBackup.managedHeaderNames)
+    ? sourceBackup.managedHeaderNames
+    : (Array.isArray(existingBackup.managedHeaderNames) ? existingBackup.managedHeaderNames : []);
+
+  const switchedProvider = configSnap.existed && !selectsFireworksProvider(current);
+  const needsPluginProbe = sourceBackup.pluginSnapshot === undefined
+    || sourceBackup.envSnapshot === undefined
+    || (switchedProvider && sourceBackup.configSnapshot === undefined);
+  const currentPluginSnap = needsPluginProbe ? await snapshotPlugin(configPath) : null;
+  const pluginManagedByNexus = isNexusManagedPlugin(currentPluginSnap);
+  const nexusOwnsCompanions = hasNexusFireworksProvider(current) || pluginManagedByNexus;
+
+  const hasPluginSnapshot = sourceBackup.pluginSnapshot !== undefined;
+  const takePluginSnapshot = !hasPluginSnapshot && !alreadyRouted && !isNexusManagedHermes(current) && !pluginManagedByNexus;
+  const pluginSnapshot = hasPluginSnapshot
+    ? sourceBackup.pluginSnapshot
+    : (takePluginSnapshot ? currentPluginSnap : undefined);
+
+  const hasEnvSnapshot = sourceBackup.envSnapshot !== undefined;
+  const takeEnvSnapshot = !hasEnvSnapshot && !alreadyRouted && !isNexusManagedHermes(current) && !nexusOwnsCompanions;
+  const envSnapshot = hasEnvSnapshot
+    ? sourceBackup.envSnapshot
+    : (takeEnvSnapshot ? envSnap : undefined);
+  const envClean = takeEnvSnapshot
+    || !hasEnvSnapshot
+    || (envSnap.existed && typeof sourceWritten.env === "string" && sha256(envSnap.raw) === sourceWritten.env)
+    || fileMatchesSnapshot(envSnap, envSnapshot);
+
+  const hasConfigSnapshot = sourceBackup.configSnapshot !== undefined;
+  const takeConfigSnapshot = !hasConfigSnapshot && !alreadyRouted && !isNexusManagedHermes(current);
+  let configSnapshot;
+  let configClean;
+  if (switchedProvider && (hasConfigSnapshot || nexusOwnsCompanions)) {
+    const priorOriginal = sourceBackup.configSnapshot?.existed
+      ? asPlainObject(parseHermesDocument(sourceBackup.configSnapshot.raw).toJS()) ?? {}
+      : undefined;
+    configSnapshot = snapshotWithoutManagedConfigArtifacts(configSnap, current, {
+      original: priorOriginal,
+      managedHeaderNames: sourceHeaderNames,
+    });
+    configClean = true;
+  } else if (hasConfigSnapshot) {
+    configSnapshot = sourceBackup.configSnapshot;
+    configClean = !configSnap.existed
+      || (typeof sourceWritten.config === "string" && sha256(configSnap.raw) === sourceWritten.config)
+      || fileMatchesSnapshot(configSnap, configSnapshot);
+  } else if (takeConfigSnapshot) {
+    configSnapshot = configSnap;
+    configClean = true;
+  } else {
+    configSnapshot = undefined;
+    configClean = true;
+  }
 
   const modelIds = hermesModelList({
     currentIds: registeredHermesModelIds(asPlainObject(current.providers)?.[HERMES_FIREWORKS_PROVIDER_ID]),
@@ -927,25 +1197,29 @@ export async function enableHermesFireworks({
     modelId: storedModel,
     modelIds,
     headers,
-    previousHeaderNames: existingBackup.managedHeaderNames ?? [],
+    previousHeaderNames: sourceHeaderNames,
   });
   const nextConfigRaw = serializeHermesDocument(doc);
   const nextEnvRaw = upsertEnvAssignment(envSnap.raw, HERMES_API_KEY_ENV, effectiveApiKey);
 
   await writeBackup(backupPath, {
     configPath: path.resolve(configPath),
-    ...(hasSnapshot
-      ? { configSnapshot: existingBackup.configSnapshot, envSnapshot: existingBackup.envSnapshot }
-      : takeSnapshot ? { configSnapshot: configSnap, envSnapshot: envSnap } : {}),
+    target,
+    ...(configSnapshot !== undefined ? { configSnapshot } : {}),
+    ...(envSnapshot !== undefined ? { envSnapshot } : {}),
     ...(pluginSnapshot ? { pluginSnapshot } : {}),
     managedHeaderNames: Object.keys(headers),
-    written: { config: sha256(nextConfigRaw), env: sha256(nextEnvRaw) },
+    written: {
+      ...(configClean ? { config: sha256(nextConfigRaw) } : {}),
+      ...(envClean ? { env: sha256(nextEnvRaw) } : {}),
+    },
   });
 
   await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
+  await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
   // The plugin first: a config naming `nexus-auto` without it can't route.
   await writePlugin(configPath, modelIds);
-  await writeFileAtomic(configPath, nextConfigRaw, { mode: configSnap.mode ?? 0o600 });
+  await writeFileAtomic(target, nextConfigRaw, { mode: configSnap.mode ?? 0o600 });
   await writeFileAtomic(envPath, nextEnvRaw, { mode: 0o600 });
 
   return {
@@ -958,14 +1232,15 @@ export async function enableHermesFireworks({
 }
 
 /**
- * @param {{ configPath: string, dataDir: string, wasEnabled?: boolean }} args
+ * @param {{ configPath: string, dataDir: string, wasEnabled?: boolean, recreatedBackup?: object }} args
  * @returns {Promise<"restored" | "stripped" | "unchanged">}
  */
-export async function disableHermesFireworks({ configPath, dataDir, wasEnabled = false }) {
+export async function disableHermesFireworks({ configPath, dataDir, wasEnabled = false, recreatedBackup }) {
   const backupPath = hermesBackupPath(dataDir, configPath);
   const backup = await readJsonIfExists(backupPath);
+  const target = await configTarget(configPath);
   const envPath = hermesEnvPath(configPath);
-  const [configNow, envNow] = await Promise.all([readRawIfExists(configPath), readRawIfExists(envPath)]);
+  const [configNow, envNow] = await Promise.all([readRawIfExists(target), readRawIfExists(envPath)]);
   const hasBackup = backup.configPath !== undefined;
 
   // With no backup, only a config carrying Nexus's attribution is Nexus's to
@@ -985,14 +1260,22 @@ export async function disableHermesFireworks({ configPath, dataDir, wasEnabled =
   if (hasBackup && backup.configPath !== path.resolve(configPath)) {
     throw new Error(`Backup at ${backupPath} was taken for ${backup.configPath}, not ${configPath}; refusing to restore.`);
   }
+  if (hasBackup) {
+    assertSameTarget(backup, target, configPath);
+  }
 
   const written = asPlainObject(backup.written) ?? {};
   const configSnapshot = backup.configSnapshot;
   const envSnapshot = backup.envSnapshot;
   let outcome = /** @type {"restored" | "stripped"} */ ("restored");
 
-  if (configSnapshot && configNow.existed && sha256(configNow.raw) === written.config) {
-    await restoreSnapshot(configSnapshot, configPath);
+  const configHash = configNow.existed ? sha256(configNow.raw) : null;
+  const clean = configNow.existed && (configHash === written.config || configHash === recreatedBackup?.written?.config);
+  if (recreatedBackup && (!configSnapshot || (configNow.existed && !clean))) {
+    throw new Error("Hermes backups disagree and the config changed. Nexus kept all backups. Review the config before retrying.");
+  }
+  if (configSnapshot && clean) {
+    await restoreSnapshot(configSnapshot, target);
   } else if (configNow.existed) {
     // Rewritten since `on` (Hermes's `/model`, `hermes config set`, an edit):
     // keep those changes and take back only what Nexus set.
@@ -1004,14 +1287,14 @@ export async function disableHermesFireworks({ configPath, dataDir, wasEnabled =
     const nextRaw = serializeHermesDocument(doc);
     const emptied = Object.keys(asPlainObject(doc.toJS()) ?? {}).length === 0;
     if (emptied && !configSnapshot?.existed) {
-      await unlinkIfExists(configPath);
+      await unlinkIfExists(target);
     } else {
-      await writeFileAtomic(configPath, nextRaw, { mode: configSnapshot?.mode ?? 0o600 });
+      await writeFileAtomic(target, nextRaw, { mode: configSnapshot?.mode ?? 0o600 });
     }
     outcome = "stripped";
   } else if (configSnapshot?.existed) {
     // Deleted while connected: the original is the only config left.
-    await restoreSnapshot(configSnapshot, configPath);
+    await restoreSnapshot(configSnapshot, target);
   }
 
   if (envSnapshot && envNow.existed && sha256(envNow.raw) === written.env) {
@@ -1065,7 +1348,9 @@ export async function refreshHermesGatewayKey({ configPath, dataDir = "", firewo
   const nextRaw = upsertEnvAssignment(envSnap.raw, HERMES_API_KEY_ENV, key);
   await mkdir(path.dirname(envPath), { recursive: true, mode: 0o700 });
   await writeFileAtomic(envPath, nextRaw, { mode: 0o600 });
-  await recordWritten(dataDir, configPath, { env: sha256(nextRaw) });
+  await recordWritten(dataDir, configPath, { env: sha256(nextRaw) }, {
+    expected: { env: envSnap.existed ? sha256(envSnap.raw) : undefined },
+  });
   return true;
 }
 
@@ -1076,7 +1361,8 @@ export async function refreshHermesGatewayKey({ configPath, dataDir = "", firewo
  * @returns {Promise<boolean>}
  */
 export async function removeHermesSavedProviderKeys({ configPath, dataDir = "", headerNames }) {
-  const { existed, raw } = await readRawIfExists(configPath);
+  const target = await configTarget(configPath);
+  const { existed, raw } = await readRawIfExists(target);
   if (!existed) {
     return false;
   }
@@ -1091,9 +1377,17 @@ export async function removeHermesSavedProviderKeys({ configPath, dataDir = "", 
   if (Object.keys(kept).length === Object.keys(headers).length) {
     return false;
   }
+  if (dataDir) {
+    const backup = await readJsonIfExists(hermesBackupPath(dataDir, configPath));
+    if (backup.configPath !== undefined) {
+      assertSameTarget(backup, target, configPath);
+    }
+  }
   setExtraHeaders(doc, providerNode, kept);
   const nextRaw = serializeHermesDocument(doc);
-  await writeFileAtomic(configPath, nextRaw, { mode: 0o600 });
-  await recordWritten(dataDir, configPath, { config: sha256(nextRaw) });
+  await writeFileAtomic(target, nextRaw, { mode: 0o600 });
+  await recordWritten(dataDir, configPath, { config: sha256(nextRaw) }, {
+    expected: { config: sha256(raw) },
+  });
   return true;
 }

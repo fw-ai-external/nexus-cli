@@ -29,6 +29,7 @@ import {
 } from "../../keys/mint-api-key.mjs";
 import { deleteSecret } from "../../keys/secret-store.mjs";
 import { verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
+import { loadAccountFeedback } from "../../fireworks/account-policy.mjs";
 import { accent, link, withSpinner } from "../../ui/term.mjs";
 import {
   fail,
@@ -278,6 +279,7 @@ async function completeMintedSignIn(home, {
   await writeGlobalConfig(home, { ssoAccountId: rememberSsoAccountId });
   done.signedIn = true;
   const identity = outcome.verify.ok ? outcome.verify : { email, accountId: fallbackAccountId };
+  if (outcome.verify.ok) await loadAccountFeedback(home, key, { accountId: identity.accountId });
   if (report) {
     report.error = null;
     report.signedIn = {

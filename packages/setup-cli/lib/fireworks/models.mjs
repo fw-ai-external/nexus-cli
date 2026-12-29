@@ -10,6 +10,7 @@ import { fetchNexusPlan, planTierLimitsCatalogToAuto } from "./account-plan.mjs"
 import { fetchBoundThirdPartyModels, isThirdPartyCatalogEntry } from "./third-party-models.mjs";
 import {
   FIREWORKS_PRICING_DOCS_URL,
+  isFlexEntry,
   isUltrafastEntry,
   lookupModelSpec,
   pricingMatchesModelRefTier,
@@ -400,6 +401,9 @@ function addApiAliasRouters(snapshot, baseModelId, aliases, entries, pricingById
     if (targetTier && servedTiers && !servedTiers.has(targetTier)) {
       continue;
     }
+    if (FLEX_TIERS.has(targetTier) && snapshot.routerBaseModelById.has(aliasRouterId)) {
+      continue;
+    }
     entries.push({
       id: aliasRouterId,
       shortId,
@@ -446,9 +450,17 @@ function addApiAliasRouters(snapshot, baseModelId, aliases, entries, pricingById
  * standard for a plain `-latest`; null for any other alias.
  * @param {string} shortId
  */
+const FLEX_TIERS = new Set(["flex", "flex-spot"]);
+
 function aliasTargetTier(shortId) {
   if (shortId.endsWith("-fast-latest")) {
     return "fast";
+  }
+  if (shortId.endsWith("-flex-spot")) {
+    return "flex-spot";
+  }
+  if (shortId.endsWith("-flex")) {
+    return "flex";
   }
   return shortId.endsWith("-latest") ? "standard" : null;
 }
@@ -508,7 +520,9 @@ export function buildServerlessCatalogSnapshot(apiModels) {
       continue;
     }
     const modelId = model.name ?? model.id ?? "";
-    const tier = flatModeTier(model);
+    // A `-flex` router row that omits its mode is still a Flex row: its rate
+    // must not land on the bare model, nor its listing offer the bare id.
+    const tier = pickerTier(model);
     const usageId = usageIdOf(model);
     // Under US data residency the API lists a model the account can call
     // only in-region through its `-us` router. Its bare id is rejected there,
@@ -652,7 +666,7 @@ function autoIdOfRouterRow(model) {
 // Tier recorded for a row the API serves through a `-us` router.
 const US_ROUTER_TIER = "us";
 // Tiers whose rows offer a model through a router only, never by its bare id.
-const ROUTER_ONLY_TIERS = new Set(["fast", "ultrafast", US_ROUTER_TIER]);
+const ROUTER_ONLY_TIERS = new Set(["fast", "ultrafast", "flex", "flex-spot", US_ROUTER_TIER]);
 
 /** Whether a usage identifier names a Fireworks US-only router (`…/routers/glm-5p3-us`). */
 function isUsRouterId(usageId) {
@@ -716,27 +730,56 @@ function hasCodingUseCase(model) {
 }
 
 /**
+ * A row's tier for the picker's Flex rules. A row without a serving mode is
+ * read by its router slug, so a `-flex` or `-flex-spot` router is gated either way.
+ */
+function pickerTier(model) {
+  const tier = flatModeTier(model);
+  if (model.serverless_mode ?? model.serverlessMode) {
+    return tier;
+  }
+  const usageId = model.usage_identifier ?? model.usageIdentifier ?? "";
+  if (usageId.endsWith("-flex-spot")) {
+    return "flex-spot";
+  }
+  return usageId.endsWith("-flex") ? "flex" : tier;
+}
+
+/**
  * Filter flat `/v1/serverless/models` rows for the coding picker when the
  * catalog carries `use_cases` tags. Keeps rows tagged `coding`, auto router
  * rows, and untagged `ultrafast` mode rows whose base model is tagged `coding`.
+ * Flex rows are held to the same base-model rule, tagged or not, and are
+ * listed only when `allowFlex` is true. Flex Spot rows are never listed.
+ * Both Flex rules hold for a catalog without tags too.
  * @param {object[]} models
+ * @param {{ allowFlex?: boolean }} [options]
  */
-export function selectCodingPickerModels(models) {
+export function selectCodingPickerModels(models, { allowFlex = false } = {}) {
+  const offered = models.filter((model) => {
+    const tier = pickerTier(model);
+    return tier !== "flex-spot" && (tier !== "flex" || allowFlex === true);
+  });
   if (!models.some((model) => modelUseCases(model) !== null)) {
-    return models;
+    return offered;
   }
+  // A gated Flex row's tag still marks its base model as a coding model.
   const codingBaseModelIds = new Set(
     models
       .filter((model) => hasCodingUseCase(model))
       .map((model) => model.name ?? model.id ?? "")
       .filter(Boolean),
   );
-  return models.filter((model) => {
+  return offered.filter((model) => {
+    const modelId = model.name ?? model.id ?? "";
+    const tier = pickerTier(model);
+    if (tier === "flex") {
+      return codingBaseModelIds.has(modelId);
+    }
     if (hasCodingUseCase(model) || Boolean(autoIdOfRouterRow(model))) {
       return true;
     }
-    const modelId = model.name ?? model.id ?? "";
-    return flatModeTier(model) === "ultrafast"
+    return tier === "ultrafast"
       && !modelUseCases(model)?.length
       && codingBaseModelIds.has(modelId);
   });
@@ -879,10 +922,15 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     { allowModelChoice: Boolean(plan?.allowModelChoice) },
   );
   const hasUseCaseTags = models.some((model) => modelUseCases(model) !== null);
-  const pickerModels = selectCodingPickerModels(models);
+  // Flex is offered only on a plan that answered and lets the account choose
+  // its model. No answer, no plan and a skipped lookup all leave it out.
+  const pickerModels = selectCodingPickerModels(models, { allowFlex: plan?.allowModelChoice === true });
   const built = buildServerlessCatalogSnapshot(pickerModels);
-  const fullSnapshot = hasUseCaseTags ? buildServerlessCatalogSnapshot(models) : built;
-  if (hasUseCaseTags) {
+  // A row left out of the picker stays callable by a typed id, so it keeps
+  // its own rates.
+  const pickerIsFiltered = hasUseCaseTags || pickerModels.length !== models.length;
+  const fullSnapshot = pickerIsFiltered ? buildServerlessCatalogSnapshot(models) : built;
+  if (pickerIsFiltered) {
     // Price and record capabilities for every published serverless model without widening the coding picker.
     mergeMissingPricing(built, fullSnapshot, { includeCapabilities: true });
   }
@@ -1239,7 +1287,10 @@ export function preferLatestAliases(fullCatalog) {
   // Provider models keep every version: each is a separate model people pin,
   // not one family's old and new release.
   const thirdParty = fullCatalog.filter(isThirdPartyCatalogEntry);
-  const catalog = fullCatalog.filter((entry) => !isThirdPartyCatalogEntry(entry));
+  // Flex routers keep every version too: none has a `-latest` alias, and an
+  // older model's Flex router is priced and served apart from a newer one's.
+  const flex = fullCatalog.filter((entry) => !isThirdPartyCatalogEntry(entry) && isFlexEntry(entry));
+  const catalog = fullCatalog.filter((entry) => !isThirdPartyCatalogEntry(entry) && !isFlexEntry(entry));
   const aliasFamilies = catalogAliasFamilies(catalog);
   const parsed = parseCatalogFamilies(catalog, aliasFamilies);
   const aliasTargets = new Map();
@@ -1266,7 +1317,7 @@ export function preferLatestAliases(fullCatalog) {
       return !newest || compareVersions(version, newest) === 0;
     })
     .map(({ entry }) => entry)
-    .concat(thirdParty);
+    .concat(flex, thirdParty);
 }
 
 /**
@@ -1494,10 +1545,15 @@ export async function loadServerlessCatalog({ apiKey, refresh = false, bounded =
   } catch (error) {
     const reason = catalogFetchFailureReason(error);
     if (fallback?.snapshot) {
-      setServerlessCatalogSnapshot(fallback.snapshot);
+      // The cache may hold Flex from when the plan last allowed it. A plan
+      // that gave no answer this time offers none; rates and typed ids stay.
+      const snapshot = error instanceof PlanLookupError
+        ? { ...fallback.snapshot, entries: fallback.snapshot.entries.filter((entry) => !isFlexEntry(entry)) }
+        : fallback.snapshot;
+      setServerlessCatalogSnapshot(snapshot);
       return {
         apiKey: resolvedKey,
-        catalog: catalogWithAutomaticAuto(fallback.snapshot.entries),
+        catalog: catalogWithAutomaticAuto(snapshot.entries),
         rawModels: [],
         accountModelIds: fallback.snapshot.accountModelIds ?? [],
         routersUnavailable: false,

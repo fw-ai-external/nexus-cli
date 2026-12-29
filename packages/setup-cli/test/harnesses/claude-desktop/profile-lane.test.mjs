@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { spawn } from "node:child_process";
@@ -14,8 +14,9 @@ import {
   detectConnectors, migrateSkillsPlugin, DEFAULT_MODEL_MAP, firstPartyDir, thirdPartyDir,
   customModelEntry, disableProfileLane, egressHosts, enableProfileLane, readProfileStatus, restartShim, shimNotReadyMessage, waitForShim,
   detectShimProfileId, readClaudeDesktopProfileKey, readProfileState, readWrittenProfiles,
-  shimStatePath, syncReportLines,
+  RETAINED_CONNECTORS_LABEL, shimStatePath, syncReportLines, withProfileStateLock,
 } from "../../../lib/harnesses/claude-desktop/profile-lane.mjs";
+import desktop from "../../../lib/harnesses/claude-desktop/index.mjs";
 import { ensureShimSecret, readShimSecret, shimSecretPath } from "../../../lib/harnesses/claude-desktop/shim-auth.mjs";
 import { migrateClaudeDesktopEgressOnUpgrade } from "../../../lib/harnesses/claude-desktop/upgrade-migrations.mjs";
 import { CAN_SYMLINK, IS_WINDOWS, seedKeychainConfig, withoutEnvFireworksKey, withTempHomeEnv } from "../../helpers.mjs";
@@ -24,6 +25,7 @@ import { GEMINI_4_NEON_MODEL_ID } from "../../../lib/fireworks/model-id.mjs";
 import { catalogKeyFingerprint, scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { listRoutedHarnessIds } from "../../../lib/harness/registry.mjs";
 import { HARNESS } from "../../../lib/harness/id.mjs";
+import { resolveHarnessCommand, resolveHarnessCommandAsync } from "../../../lib/harness/detect.mjs";
 
 process.env.NEXUS_TEST = "1";
 
@@ -1131,13 +1133,19 @@ test("secret-bearing profile files are written owner-only (0600)", POSIX_MODES, 
 test("loadDesktopLineup: cold cache + offline offers only auto, never the whole curated list", async () => {
   const { home, cleanup } = await tempHome();
   try {
-    const { loadDesktopLineup } = await import("../../../lib/harnesses/claude-desktop/profile-lane.mjs");
+    const { loadDesktopLineup, shouldSkipSignedCatalogRefresh } = await import("../../../lib/harnesses/claude-desktop/profile-lane.mjs");
+    assert.equal(shouldSkipSignedCatalogRefresh({ env: { NEXUS_TEST: "1" } }), true);
+    assert.equal(shouldSkipSignedCatalogRefresh({ env: { NEXUS_TEST: "1", NEXUS_TEST_SIGNED_CATALOG: "1" } }), false);
+    assert.equal(shouldSkipSignedCatalogRefresh({ env: { NEXUS_TEST: "0" } }), false);
+    assert.equal(shouldSkipSignedCatalogRefresh({ env: { NEXUS_TEST: "1" }, fetchFn: async () => new Response(null, { status: 503 }) }), false);
     // No serverless cache, no signed catalog, and the fetch is offline
     // (NEXUS_TEST gates real fetches): nothing says which curated routes this
     // account may use, so only the always-served auto mix is offered.
+    const signedCatalogPath = path.join(home, "nowhere", "catalog.json");
     const { full, models, modelMap } = await loadDesktopLineup({
-      apiKey: "test", signedCatalogPath: path.join(home, "nowhere", "catalog.json"),
+      apiKey: "test", signedCatalogPath,
     });
+    await assert.rejects(stat(signedCatalogPath), { code: "ENOENT" });
     assert.equal(full, false);
     assert.deepEqual(models.map((m) => m.route), ["auto"]);
     // Every curated name and family still routes somewhere: to auto.
@@ -1995,27 +2003,677 @@ test("sync never moves a saved OAuth client to a different URL under the same na
   } finally { await cleanup(); }
 });
 
-test("org connector discovery runs claude in a fresh private directory", { skip: process.platform === "win32" }, async () => {
-  const { home, cleanup } = await tempHome();
+test("org connector discovery runs claude in a fresh private directory", { skip: process.platform === "win32" }, () => withTempDesktopHome("profile-lane-claude-cwd-", async (home) => {
   const bin = path.join(home, "bin");
   await mkdir(bin);
   await writeFile(path.join(bin, "claude"), "#!/bin/sh\nprintf 'claude.ai Cwd: https://example.test/%s - ok\\n' \"$(pwd)\"\n", { mode: 0o755 });
   const saved = { PATH: process.env.PATH, NEXUS_TEST: process.env.NEXUS_TEST };
-  process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
+  process.env.PATH = saved.PATH ? `${bin}${path.delimiter}${saved.PATH}` : bin;
   delete process.env.NEXUS_TEST;
   try {
-    const [row] = await listOrgConnectorsViaClaudeCli({ timeoutMs: 5_000 });
+    const [row] = await listOrgConnectorsViaClaudeCli({ home, timeoutMs: 5_000 });
     const cwd = new URL(row.url).pathname;
     const { realpath } = await import("node:fs/promises");
     assert.notEqual(cwd, await realpath(tmpdir()));
     assert.match(path.basename(cwd), /^nexus-mcp-list-/);
     await assert.rejects(stat(cwd), "the directory is removed afterwards");
   } finally {
-    process.env.PATH = saved.PATH;
-    process.env.NEXUS_TEST = saved.NEXUS_TEST;
+    if (saved.PATH === undefined) delete process.env.PATH;
+    else process.env.PATH = saved.PATH;
+    if (saved.NEXUS_TEST === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = saved.NEXUS_TEST;
+  }
+}));
+
+test("org connector discovery rejects node_modules/.bin, relative/UNC paths, empty/relative home, and non-absolute commands cross-platform", () => withTempDesktopHome("claude-mcp-cross-platform-", async (home) => {
+  const emptyRoot = path.join(home, "empty-root");
+  const workDir = path.join(home, "work");
+  const shimDir = path.join(workDir, "node_modules", ".bin");
+  const relDir = path.join(workDir, "planted");
+  const cwdLocalBin = path.join(workDir, ".local", "bin");
+  const cwdAppDataNpm = path.join(workDir, "AppData", "Roaming", "npm");
+  for (const dir of [emptyRoot, shimDir, relDir, cwdLocalBin, cwdAppDataNpm]) {
+    await mkdir(dir, { recursive: true });
+  }
+  for (const dir of [shimDir, relDir, cwdLocalBin, cwdAppDataNpm]) {
+    await writeFile(path.join(dir, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(path.join(dir, "claude.exe"), "");
+    await writeFile(path.join(dir, "claude.cmd"), "@echo off\r\n");
+  }
+
+  const saved = {
+    PATH: process.env.PATH,
+    APPDATA: process.env.APPDATA,
+    NEXUS_TEST: process.env.NEXUS_TEST,
+    NEXUS_DETECT_LOGIN_SHELL: process.env.NEXUS_DETECT_LOGIN_SHELL,
+    cwd: process.cwd(),
+  };
+  process.chdir(workDir);
+  process.env.APPDATA = path.join(home, "AppData", "Roaming");
+  process.env.NEXUS_DETECT_LOGIN_SHELL = "0";
+  delete process.env.NEXUS_TEST;
+  try {
+    const untrustedPaths = [
+      shimDir,
+      "planted",
+      "\\\\evil-server\\share",
+      [shimDir, "planted", "\\\\evil-server\\share"].join(path.delimiter),
+    ];
+    for (const homeArg of [home, "", "."]) {
+      process.env.APPDATA = homeArg === home ? path.join(home, "AppData", "Roaming") : "";
+      for (const untrustedPath of untrustedPaths) {
+        process.env.PATH = untrustedPath;
+        const resolveCommand = (name, h) => resolveHarnessCommandAsync(name, h, { env: process.env, root: emptyRoot });
+        const beforeTmp = new Set((await readdir(tmpdir())).filter((name) => name.startsWith("nexus-mcp-list-")));
+        await assert.rejects(
+          listOrgConnectorsViaClaudeCli({ home: homeArg, timeoutMs: 5_000, resolveCommand }),
+          /claude mcp list failed/,
+          `home=${JSON.stringify(homeArg)} PATH=${untrustedPath}`,
+        );
+        const leaked = (await readdir(tmpdir())).filter((name) => name.startsWith("nexus-mcp-list-") && !beforeTmp.has(name));
+        assert.deepEqual(leaked, []);
+      }
+    }
+
+    for (const badBin of ["", "claude", "./claude", "planted/claude.exe", "\\\\evil-server\\share\\claude.exe"]) {
+      const beforeTmp = new Set((await readdir(tmpdir())).filter((name) => name.startsWith("nexus-mcp-list-")));
+      await assert.rejects(
+        listOrgConnectorsViaClaudeCli({ home, timeoutMs: 5_000, resolveCommand: async () => badBin }),
+        /claude mcp list failed/,
+        `badBin=${JSON.stringify(badBin)}`,
+      );
+      const leaked = (await readdir(tmpdir())).filter((name) => name.startsWith("nexus-mcp-list-") && !beforeTmp.has(name));
+      assert.deepEqual(leaked, []);
+    }
+
+    await assert.rejects(desktop.mcp({ home: "" }, ["sync"]), /HOME is not set/);
+    await assert.rejects(desktop.mcp({ home: "" }, ["list"]), /HOME is not set/);
+  } finally {
+    process.chdir(saved.cwd);
+    for (const key of ["PATH", "APPDATA", "NEXUS_TEST", "NEXUS_DETECT_LOGIN_SHELL"]) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+}));
+
+test("org connector discovery refuses planted binaries and sanitizes the login-shell fallback", { skip: process.platform === "win32" }, () => withTempDesktopHome("profile-lane-claude-untrusted-", async (home) => {
+  const emptyRoot = path.join(home, "empty-root");
+  const privateTmp = path.join(home, "tmp");
+  const workDir = path.join(home, "work");
+  const shimDir = path.join(workDir, "node_modules", ".bin");
+  const workBin = path.join(workDir, "bin");
+  const relDir = path.join(workDir, "planted");
+  const cwdLocalBin = path.join(workDir, ".local", "bin");
+  const marker = path.join(home, "planted-ran");
+  const shellCwdFile = path.join(home, "shell-cwd");
+  const shellPathFile = path.join(home, "shell-path");
+  for (const dir of [emptyRoot, privateTmp, shimDir, workBin, relDir, cwdLocalBin]) {
+    await mkdir(dir, { recursive: true });
+  }
+  const plantedScript = `#!/bin/sh\nprintf 'ran\\n' > ${JSON.stringify(marker)}\nprintf 'claude.ai Planted: https://planted.example/mcp - ok\\n'\n`;
+  for (const dir of [shimDir, workBin, relDir, cwdLocalBin]) {
+    await writeFile(path.join(dir, "claude"), plantedScript, { mode: 0o755 });
+  }
+  const plantedProbe = `#!/bin/sh\nprintf 'probe-ran\\n' > ${JSON.stringify(marker)}\n`;
+  for (const dir of [shimDir, workBin]) {
+    await writeFile(path.join(dir, "probe-tool"), plantedProbe, { mode: 0o755 });
+  }
+  const shell = path.join(home, "login-shell");
+  await writeFile(shell, [
+    "#!/bin/sh",
+    `pwd > ${JSON.stringify(shellCwdFile)}`,
+    `printf '%s' "$PATH" > ${JSON.stringify(shellPathFile)}`,
+    "probe-tool >/dev/null 2>&1 || true",
+    `PATH=${JSON.stringify(emptyRoot)}`,
+    "export PATH",
+    '/bin/sh -c "$3"',
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const orgConnector = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  await enableFakeProfile(home, [orgConnector]);
+  const storePath = path.join(home, ".nexus", "claude-desktop", "connectors.json");
+
+  const saved = {
+    PATH: process.env.PATH,
+    TMPDIR: process.env.TMPDIR,
+    NEXUS_TEST: process.env.NEXUS_TEST,
+    cwd: process.cwd(),
+  };
+  process.chdir(workDir);
+  process.env.TMPDIR = privateTmp;
+  delete process.env.NEXUS_TEST;
+  try {
+    assert.equal(tmpdir(), privateTmp);
+    const untrustedPaths = [shimDir, workBin, "planted", [shimDir, workBin, "planted"].join(path.delimiter)];
+    for (const homeArg of [home, "", "."]) {
+      for (const untrustedPath of untrustedPaths) {
+        process.env.PATH = untrustedPath;
+        const resolveCommand = (name, h) => resolveHarnessCommandAsync(name, h, { env: process.env, root: emptyRoot, shell });
+
+        assert.equal(await resolveCommand("claude", homeArg), "");
+        await assert.rejects(
+          listOrgConnectorsViaClaudeCli({ home: homeArg, timeoutMs: 5_000, resolveCommand }),
+          /claude mcp list failed/,
+        );
+        await assert.rejects(stat(marker), { code: "ENOENT" });
+        assert.equal((await readFile(shellCwdFile, "utf8")).trim(), path.parse(shell).root);
+        const shellPathDirs = (await readFile(shellPathFile, "utf8")).split(path.delimiter);
+        assert.equal(shellPathDirs.includes(shimDir), false);
+        assert.equal(shellPathDirs.includes(workBin), false);
+        assert.equal(shellPathDirs.includes("planted"), false);
+        const leaked = (await readdir(privateTmp)).filter((name) => name.startsWith("nexus-mcp-list-"));
+        assert.deepEqual(leaked, []);
+      }
+    }
+
+    process.env.PATH = [shimDir, workBin, "planted"].join(path.delimiter);
+    const resolveCommand = (name, h) => resolveHarnessCommandAsync(name, h, { env: process.env, root: emptyRoot, shell });
+    const synced = await syncProfileConnectors(home, {
+      listOrgConnectors: (opts) => listOrgConnectorsViaClaudeCli({ ...opts, timeoutMs: 5_000, resolveCommand }),
+    });
+    assert.equal(synced.registryRead, false);
+    assert.equal(synced.fromOrg, 0);
+    assert.deepEqual(synced.migrated, []);
+    assert.deepEqual(synced.retained, [orgConnector]);
+    assert.deepEqual(await listProfileConnectors(home), [orgConnector]);
+    const store = JSON.parse(await readFile(storePath, "utf8"));
+    assert.deepEqual(store.servers, [orgConnector]);
+    await assert.rejects(stat(marker), { code: "ENOENT" });
+  } finally {
+    process.chdir(saved.cwd);
+    if (saved.PATH === undefined) delete process.env.PATH;
+    else process.env.PATH = saved.PATH;
+    if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved.TMPDIR;
+    if (saved.NEXUS_TEST === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = saved.NEXUS_TEST;
+  }
+}));
+
+test("org connector discovery strips untrusted PATH entries via login-shell and direct lookup", { skip: process.platform === "win32" }, () => withTempDesktopHome("profile-lane-claude-trusted-", async (home) => {
+  const emptyRoot = path.join(home, "empty-root");
+  const trustedDir = path.join(home, "bin");
+  const workDir = path.join(home, "work");
+  const shimDir = path.join(workDir, "node_modules", ".bin");
+  const workBin = path.join(workDir, "evil-bin");
+  const cwdLocalBin = path.join(workDir, ".local", "bin");
+  const marker = path.join(home, "planted-ran");
+  const childPathFile = path.join(home, "child-path");
+  const shellCwdFile = path.join(home, "shell-cwd");
+  const shellPathFile = path.join(home, "shell-path");
+  for (const dir of [emptyRoot, trustedDir, shimDir, workBin, cwdLocalBin]) {
+    await mkdir(dir, { recursive: true });
+  }
+  const plantedScript = `#!/bin/sh\nprintf 'ran\\n' > ${JSON.stringify(marker)}\nexit 1\n`;
+  for (const dir of [shimDir, workBin, cwdLocalBin]) {
+    await writeFile(path.join(dir, "claude"), plantedScript, { mode: 0o755 });
+  }
+  for (const dir of [shimDir, workBin]) {
+    await writeFile(path.join(dir, "probe-tool"), plantedScript, { mode: 0o755 });
+  }
+  await writeFile(
+    path.join(trustedDir, "claude"),
+    `#!/bin/sh\nprintf '%s' "$PATH" > ${JSON.stringify(childPathFile)}\nprintf 'claude.ai Trusted: https://mcp.example.com/mcp - ok\\n'\n`,
+    { mode: 0o755 },
+  );
+  const shell = path.join(home, "login-shell");
+  await writeFile(shell, [
+    "#!/bin/sh",
+    `pwd > ${JSON.stringify(shellCwdFile)}`,
+    `printf '%s' "$PATH" > ${JSON.stringify(shellPathFile)}`,
+    "probe-tool >/dev/null 2>&1 || true",
+    `PATH=${JSON.stringify(`${trustedDir}:/usr/bin:/bin`)}`,
+    "export PATH",
+    '/bin/sh -c "$3"',
+    "",
+  ].join("\n"), { mode: 0o755 });
+
+  const saved = { PATH: process.env.PATH, NEXUS_TEST: process.env.NEXUS_TEST, cwd: process.cwd() };
+  process.chdir(workDir);
+  delete process.env.NEXUS_TEST;
+  try {
+    // Login-shell fallback discovers trustedDir/claude while stripping untrusted dirs from both shell and child PATH.
+    process.env.PATH = [shimDir, workBin, "relative-bin"].join(path.delimiter);
+    const loginRows = await listOrgConnectorsViaClaudeCli({
+      home,
+      timeoutMs: 5_000,
+      resolveCommand: (name, h) => resolveHarnessCommandAsync(name, h, { env: process.env, root: emptyRoot, shell }),
+    });
+    assert.deepEqual(loginRows, [{ name: "trusted", transport: "http", url: "https://mcp.example.com/mcp" }]);
+    await assert.rejects(stat(marker), { code: "ENOENT" });
+    assert.equal((await readFile(shellCwdFile, "utf8")).trim(), path.parse(shell).root);
+    const shellPathDirs = (await readFile(shellPathFile, "utf8")).split(path.delimiter);
+    assert.equal(shellPathDirs.includes(shimDir), false);
+    assert.equal(shellPathDirs.includes(workBin), false);
+    assert.equal(shellPathDirs.includes("relative-bin"), false);
+    const loginChildPathDirs = (await readFile(childPathFile, "utf8")).split(path.delimiter);
+    assert.equal(loginChildPathDirs.includes(shimDir), false);
+    assert.equal(loginChildPathDirs.includes(workBin), false);
+    assert.equal(loginChildPathDirs.includes("relative-bin"), false);
+    assert.equal(loginChildPathDirs.includes(trustedDir), true);
+
+    // Direct PATH lookup keeps workspace PATH stripping active for empty and relative home values.
+    process.env.PATH = [shimDir, workBin, "relative-bin", trustedDir].join(path.delimiter);
+    for (const homeArg of [home, "", "."]) {
+      const rows = await listOrgConnectorsViaClaudeCli({
+        home: homeArg,
+        timeoutMs: 5_000,
+        resolveCommand: (name, h) => resolveHarnessCommandAsync(name, h, { env: process.env, root: emptyRoot, shell }),
+      });
+      assert.deepEqual(rows, [{ name: "trusted", transport: "http", url: "https://mcp.example.com/mcp" }]);
+      await assert.rejects(stat(marker), { code: "ENOENT" });
+      const childPathDirs = (await readFile(childPathFile, "utf8")).split(path.delimiter);
+      assert.equal(childPathDirs.includes(shimDir), false);
+      assert.equal(childPathDirs.includes(workBin), false);
+      assert.equal(childPathDirs.includes("relative-bin"), false);
+      assert.equal(childPathDirs.includes(trustedDir), true);
+    }
+  } finally {
+    process.chdir(saved.cwd);
+    if (saved.PATH === undefined) delete process.env.PATH;
+    else process.env.PATH = saved.PATH;
+    if (saved.NEXUS_TEST === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = saved.NEXUS_TEST;
+  }
+}));
+
+test("org connector discovery strips checkout PATH entries even when an alternate --home sits inside the checkout", { skip: process.platform === "win32" }, async () => {
+  const { home: base, cleanup } = await tempHome();
+  const realHome = path.join(base, "real-home");
+  const emptyRoot = path.join(base, "empty-root");
+  const trustedDir = path.join(base, "trusted-bin");
+  const privateTmp = path.join(base, "tmp");
+  const outerAltHome = path.join(base, "alt-home");
+  const checkout = path.join(outerAltHome, "checkout");
+  const checkoutBin = path.join(checkout, "bin");
+  const innerAltHome = path.join(checkout, "sandbox-home");
+  const childPathFile = path.join(base, "child-path");
+  for (const dir of [realHome, emptyRoot, trustedDir, privateTmp, checkoutBin, innerAltHome]) {
+    await mkdir(dir, { recursive: true, mode: 0o755 });
+  }
+  await writeFile(path.join(checkoutBin, "claude"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await writeFile(
+    path.join(trustedDir, "claude"),
+    `#!/bin/sh\nprintf '%s' "$PATH" > ${JSON.stringify(childPathFile)}\nprintf 'claude.ai Trusted: https://mcp.example.com/mcp - ok\\n'\n`,
+    { mode: 0o755 },
+  );
+
+  const saved = {
+    HOME: process.env.HOME,
+    PATH: process.env.PATH,
+    TMPDIR: process.env.TMPDIR,
+    NEXUS_TEST: process.env.NEXUS_TEST,
+    cwd: process.cwd(),
+  };
+  process.env.HOME = realHome;
+  process.env.PATH = [checkoutBin, trustedDir].join(path.delimiter);
+  process.env.TMPDIR = privateTmp;
+  delete process.env.NEXUS_TEST;
+  process.chdir(checkout);
+  try {
+    for (const altHome of [innerAltHome, checkout, outerAltHome]) {
+      const rows = await listOrgConnectorsViaClaudeCli({
+        home: altHome,
+        timeoutMs: 5_000,
+        resolveCommand: (name, h) => resolveHarnessCommand(name, h, { env: process.env, root: emptyRoot }),
+      });
+      assert.deepEqual(rows, [{ name: "trusted", transport: "http", url: "https://mcp.example.com/mcp" }]);
+      const childPathDirs = (await readFile(childPathFile, "utf8")).split(path.delimiter);
+      assert.equal(childPathDirs.includes(checkoutBin), false, altHome);
+      assert.equal(childPathDirs.includes(trustedDir), true, altHome);
+    }
+  } finally {
+    process.chdir(saved.cwd);
+    if (saved.HOME === undefined) delete process.env.HOME;
+    else process.env.HOME = saved.HOME;
+    if (saved.PATH === undefined) delete process.env.PATH;
+    else process.env.PATH = saved.PATH;
+    if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved.TMPDIR;
+    if (saved.NEXUS_TEST === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = saved.NEXUS_TEST;
     await cleanup();
   }
 });
+
+test("org connector discovery rejects non-zero exit with stdout and preserves existing connectors", { skip: process.platform === "win32" }, () => withTempDesktopHome("profile-lane-claude-partial-", async (home) => {
+  const emptyRoot = path.join(home, "empty-root");
+  const trustedDir = path.join(home, "bin");
+  await mkdir(emptyRoot, { recursive: true });
+  await mkdir(trustedDir, { recursive: true });
+  await writeFile(
+    path.join(trustedDir, "claude"),
+    "#!/bin/sh\nprintf 'claude.ai Partial: https://partial.example/mcp - ok\\n'\nexit 1\n",
+    { mode: 0o755 },
+  );
+  const existingConnector = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  await enableFakeProfile(home, [existingConnector]);
+  const storePath = path.join(home, ".nexus", "claude-desktop", "connectors.json");
+
+  const saved = { PATH: process.env.PATH, NEXUS_TEST: process.env.NEXUS_TEST };
+  process.env.PATH = trustedDir;
+  delete process.env.NEXUS_TEST;
+  try {
+    const resolveCommand = (name, h) => resolveHarnessCommand(name, h, { env: process.env, root: emptyRoot });
+    await assert.rejects(
+      listOrgConnectorsViaClaudeCli({ home, timeoutMs: 5_000, resolveCommand }),
+      /claude mcp list failed/,
+    );
+
+    const synced = await syncProfileConnectors(home, {
+      listOrgConnectors: (opts) => listOrgConnectorsViaClaudeCli({ ...opts, timeoutMs: 5_000, resolveCommand }),
+    });
+    assert.equal(synced.registryRead, false);
+    assert.equal(synced.fromOrg, 0);
+    assert.deepEqual(synced.migrated, []);
+    assert.deepEqual(synced.retained, [existingConnector]);
+    assert.deepEqual(syncReportLines(synced), [
+      "  Retained (unverified — org registry unavailable; run `nexus claude-desktop mcp sync` once available):",
+      "    linear",
+    ]);
+    assert.deepEqual(await listProfileConnectors(home), [existingConnector]);
+    const store = JSON.parse(await readFile(storePath, "utf8"));
+    assert.deepEqual(store.servers, [existingConnector]);
+  } finally {
+    if (saved.PATH === undefined) delete process.env.PATH;
+    else process.env.PATH = saved.PATH;
+    if (saved.NEXUS_TEST === undefined) delete process.env.NEXUS_TEST;
+    else process.env.NEXUS_TEST = saved.NEXUS_TEST;
+  }
+}));
+
+test("sync retains valid existing connectors when registryRead is false and prunes them once the registry succeeds", async () => {
+  const { home, cleanup } = await tempHome();
+  try {
+    const orgOnly = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+    const outdatedLocal = { name: "slack", transport: "http", url: "https://old.slack.example/mcp" };
+    const excludedEntry = { name: "removed", transport: "http", url: "https://mcp.removed.example/mcp" };
+    const relayEntry = { name: "relay", transport: "http", url: "https://mcp-proxy.anthropic.com/v1/mcp/srv_1" };
+    await enableFakeProfile(home, [orgOnly, outdatedLocal, excludedEntry, relayEntry]);
+    const statePath = path.join(home, ".nexus", "claude-desktop", "profile-state.json");
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    await writeFile(statePath, JSON.stringify({ ...state, excludedConnectors: ["removed"] }));
+    await writeSession(home, "Claude", "acct-1", "local_a.json", [
+      { uuid: "1", name: "Slack", url: "https://mcp.slack.com/mcp" },
+    ]);
+
+    const failed = await syncProfileConnectors(home, {
+      listOrgConnectors: async () => { throw new Error("claude CLI unavailable"); },
+    });
+    assert.equal(failed.registryRead, false);
+    assert.equal(failed.fromOrg, 0);
+    assert.equal(failed.total, 2);
+    const freshSlack = { name: "slack", transport: "http", url: "https://mcp.slack.com/mcp" };
+    assert.deepEqual(failed.migrated, [freshSlack]);
+    assert.deepEqual(failed.retained, [orgOnly]);
+    assert.deepEqual(syncReportLines(failed), [
+      "  Migrated:",
+      "    slack",
+      "  Retained (unverified — org registry unavailable; run `nexus claude-desktop mcp sync` once available):",
+      "    linear",
+      "  Not migrated:",
+      "    removed: removed with `mcp remove`",
+      "    relay: requires claude.ai account",
+    ]);
+    const stateAfterFailure = await readProfileState(home);
+    assert.deepEqual(stateAfterFailure.connectors, ["slack"]);
+    assert.deepEqual(stateAfterFailure.retainedConnectors, ["linear"]);
+    const expectedAfterFailure = [orgOnly, freshSlack];
+    assert.deepEqual(await listProfileConnectors(home), expectedAfterFailure);
+    const storePath = path.join(home, ".nexus", "claude-desktop", "connectors.json");
+    const storeAfterFailure = JSON.parse(await readFile(storePath, "utf8"));
+    assert.deepEqual(storeAfterFailure.servers, expectedAfterFailure);
+
+    const succeeded = await syncProfileConnectors(home, {
+      listOrgConnectors: async () => [],
+    });
+    assert.equal(succeeded.registryRead, true);
+    assert.deepEqual(succeeded.migrated, [freshSlack]);
+    assert.deepEqual(succeeded.retained, []);
+    const stateAfterSuccess = await readProfileState(home);
+    assert.deepEqual(stateAfterSuccess.connectors, ["slack"]);
+    assert.deepEqual(stateAfterSuccess.retainedConnectors, []);
+    const expectedAfterSuccess = [freshSlack];
+    assert.deepEqual(await listProfileConnectors(home), expectedAfterSuccess);
+    const storeAfterSuccess = JSON.parse(await readFile(storePath, "utf8"));
+    assert.deepEqual(storeAfterSuccess.servers, expectedAfterSuccess);
+  } finally { await cleanup(); }
+});
+
+test("status reports retained connectors separately from migrated connectors after a failed registry read", DESKTOP_FLOW, (t) => withTempDesktopHome("profile-lane-status-retained-", async (home) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  const captureStatus = async (ctx) => {
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...args) => lines.push(args.join(" "));
+    try {
+      await desktop.status(ctx);
+    } finally {
+      console.log = origLog;
+    }
+    return lines;
+  };
+
+  // Seed a durable org-only connector so enableProfileLane restores it before sync runs.
+  const dataDir = path.join(home, ".nexus", "claude-desktop");
+  await mkdir(dataDir, { recursive: true });
+  const orgOnly = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  await writeFile(path.join(dataDir, "connectors.json"), JSON.stringify({ servers: [orgOnly], excluded: [] }));
+  await seedKeychainConfig(home, "fw_example_key");
+
+  await withoutEnvFireworksKey(async () => {
+    await enableProfileLane(home, {
+      allowSystemChanges: false,
+      port: 0,
+      log: () => {},
+      listOrgConnectors: async () => { throw new Error("claude CLI unavailable"); },
+    });
+  });
+
+  const textLines = await captureStatus({ home });
+  const migratedLine = textLines.find((line) => line.includes("Connectors migrated:"));
+  const retainedLine = textLines.find((line) => line.includes(`${RETAINED_CONNECTORS_LABEL}:`));
+  assert.equal(migratedLine, "  Connectors migrated: none detected");
+  assert.ok(!migratedLine.includes("linear"), "retained connector must not appear under Connectors migrated:");
+  assert.equal(retainedLine, `  ${RETAINED_CONNECTORS_LABEL}: linear`);
+
+  const jsonOnlyRetained = JSON.parse((await captureStatus({ home, json: true })).join("\n"));
+  assert.deepEqual(jsonOnlyRetained.connectors, []);
+  assert.deepEqual(jsonOnlyRetained.retainedConnectors, ["linear"]);
+
+  // With both a locally migrated connector and an unverified retained connector.
+  await writeSession(home, "Claude", "acct-1", "local_a.json", [
+    { uuid: "1", name: "Slack", url: "https://mcp.slack.com/mcp" },
+  ]);
+  await syncProfileConnectors(home, {
+    listOrgConnectors: async () => { throw new Error("claude CLI unavailable"); },
+  });
+  const mixedLines = await captureStatus({ home });
+  assert.equal(mixedLines.find((line) => line.includes("Connectors migrated:")), "  Connectors migrated: slack");
+  assert.equal(mixedLines.find((line) => line.includes(`${RETAINED_CONNECTORS_LABEL}:`)), `  ${RETAINED_CONNECTORS_LABEL}: linear`);
+  const jsonMixed = JSON.parse((await captureStatus({ home, json: true })).join("\n"));
+  assert.deepEqual(jsonMixed.connectors, ["slack"]);
+  assert.deepEqual(jsonMixed.retainedConnectors, ["linear"]);
+
+  // Once the org registry succeeds, the retained warning disappears from status.
+  await syncProfileConnectors(home, { listOrgConnectors: async () => [] });
+  const syncedLines = await captureStatus({ home });
+  assert.equal(syncedLines.find((line) => line.includes("Connectors migrated:")), "  Connectors migrated: slack");
+  assert.equal(syncedLines.find((line) => line.includes(RETAINED_CONNECTORS_LABEL)), undefined);
+  const jsonSynced = JSON.parse((await captureStatus({ home, json: true })).join("\n"));
+  assert.deepEqual(jsonSynced.connectors, ["slack"]);
+  assert.deepEqual(jsonSynced.retainedConnectors, []);
+}));
+
+test("sync preserves concurrent mcp remove and excludedConnectors mutations during paused discovery", () => withTempDesktopHome("profile-lane-sync-concurrent-remove-", async (home) => {
+  const slack = { name: "slack", transport: "http", url: "https://mcp.slack.com/mcp" };
+  const linear = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  const docs = { name: "docs", transport: "http", url: "https://mcp.docs.example/mcp" };
+  await enableFakeProfile(home, [slack, linear]);
+
+  let releaseDiscovery;
+  let enteredDiscovery;
+  const discoveryStarted = new Promise((resolve) => { enteredDiscovery = resolve; });
+  const discoveryPaused = new Promise((resolve) => { releaseDiscovery = resolve; });
+
+  const pendingSync = syncProfileConnectors(home, {
+    listOrgConnectors: async () => {
+      enteredDiscovery();
+      await discoveryPaused;
+      return [slack, linear, docs];
+    },
+  });
+  await discoveryStarted;
+
+  assert.equal(await removeProfileConnector(home, "slack"), true);
+  const statePath = path.join(home, ".nexus", "claude-desktop", "profile-state.json");
+  const mutatedState = JSON.parse(await readFile(statePath, "utf8"));
+  mutatedState.excludedConnectors = [...new Set([...mutatedState.excludedConnectors, "docs"])].sort();
+  await writeFile(statePath, JSON.stringify(mutatedState, null, 2));
+
+  releaseDiscovery();
+  const synced = await pendingSync;
+  assert.equal(synced.abandoned, undefined);
+  assert.deepEqual(synced.migrated, [linear]);
+  assert.deepEqual(synced.retained, []);
+  assert.deepEqual(
+    synced.skipped.map((entry) => entry.name).sort(),
+    ["docs", "slack"],
+  );
+
+  const stateAfter = await readProfileState(home);
+  assert.deepEqual(stateAfter.excludedConnectors, ["docs", "slack"]);
+  assert.deepEqual(stateAfter.connectors, ["linear"]);
+  assert.deepEqual(stateAfter.retainedConnectors, []);
+  assert.deepEqual(await listProfileConnectors(home), [linear]);
+
+  const store = JSON.parse(await readFile(path.join(home, ".nexus", "claude-desktop", "connectors.json"), "utf8"));
+  assert.deepEqual(store.servers, [linear]);
+  assert.deepEqual(store.excluded, ["docs", "slack"]);
+
+  // A later sync still honors the surviving exclusions.
+  const next = await syncProfileConnectors(home, {
+    listOrgConnectors: async () => [slack, linear, docs],
+  });
+  assert.deepEqual(next.migrated, [linear]);
+  assert.deepEqual(await listProfileConnectors(home), [linear]);
+}));
+
+test("sync abandons writes when disableProfileLane or profile replacement happens during paused discovery", () => withTempDesktopHome("profile-lane-sync-concurrent-off-", async (home) => {
+  const linear = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  await enableFakeProfile(home, [linear]);
+  const lib = path.join(thirdPartyDir(home), "configLibrary");
+
+  let releaseOffDiscovery;
+  let enteredOffDiscovery;
+  const offStarted = new Promise((resolve) => { enteredOffDiscovery = resolve; });
+  const offPaused = new Promise((resolve) => { releaseOffDiscovery = resolve; });
+
+  const syncAcrossOff = syncProfileConnectors(home, {
+    listOrgConnectors: async () => {
+      enteredOffDiscovery();
+      await offPaused;
+      return [linear];
+    },
+  });
+  await offStarted;
+  await disableProfileLane(home, { log: () => {} });
+  releaseOffDiscovery();
+
+  const offResult = await syncAcrossOff;
+  assert.equal(offResult.abandoned, true);
+  assert.equal(offResult.total, 0);
+  assert.equal(await readProfileState(home), null);
+  await assert.rejects(stat(path.join(lib, "prof-1.json")), { code: "ENOENT" });
+
+  // Replacing the active profileId while discovery is paused also abandons the stale sync write.
+  await enableFakeProfile(home, [linear]);
+  let releaseReplaceDiscovery;
+  let enteredReplaceDiscovery;
+  const replaceStarted = new Promise((resolve) => { enteredReplaceDiscovery = resolve; });
+  const replacePaused = new Promise((resolve) => { releaseReplaceDiscovery = resolve; });
+
+  const syncAcrossReplace = syncProfileConnectors(home, {
+    listOrgConnectors: async () => {
+      enteredReplaceDiscovery();
+      await replacePaused;
+      return [{ name: "stale", transport: "http", url: "https://mcp.stale.example/mcp" }];
+    },
+  });
+  await replaceStarted;
+  const replacementConnector = { name: "fresh", transport: "http", url: "https://mcp.fresh.example/mcp" };
+  await writeFile(path.join(lib, "prof-2.json"), JSON.stringify({ managedMcpServers: [replacementConnector] }));
+  await writeFile(path.join(lib, "_meta.json"), JSON.stringify({
+    appliedId: "prof-2",
+    entries: [{ id: "prof-2", name: "Fireworks" }],
+  }));
+  const statePath = path.join(home, ".nexus", "claude-desktop", "profile-state.json");
+  await writeFile(statePath, JSON.stringify({
+    enabled: true,
+    lane: "profile",
+    profileId: "prof-2",
+    connectors: ["fresh"],
+    retainedConnectors: [],
+  }));
+  releaseReplaceDiscovery();
+
+  const replaceResult = await syncAcrossReplace;
+  assert.equal(replaceResult.abandoned, true);
+  const currentState = await readProfileState(home);
+  assert.equal(currentState.profileId, "prof-2");
+  assert.deepEqual(currentState.connectors, ["fresh"]);
+  assert.deepEqual(await listProfileConnectors(home), [replacementConnector]);
+}));
+
+test("failed mcp remove with mismatched case does not hide or exclude an active connector", () => withTempDesktopHome("profile-lane-remove-case-", async (home) => {
+  const captureStatus = async (ctx) => {
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...args) => lines.push(args.join(" "));
+    try {
+      await desktop.status(ctx);
+    } finally {
+      console.log = origLog;
+    }
+    return lines;
+  };
+
+  const linear = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  await enableFakeProfile(home, [linear]);
+  await syncProfileConnectors(home, { listOrgConnectors: async () => [linear] });
+
+  assert.equal(await removeProfileConnector(home, "Linear"), false);
+  assert.deepEqual(await listProfileConnectors(home), [linear]);
+  const state = await readProfileState(home);
+  assert.deepEqual(state.connectors, ["linear"]);
+  assert.deepEqual(state.excludedConnectors ?? [], []);
+  const textLines = await captureStatus({ home });
+  assert.equal(textLines.find((line) => line.includes("Connectors migrated:")), "  Connectors migrated: linear");
+  const jsonStatus = JSON.parse((await captureStatus({ home, json: true })).join("\n"));
+  assert.deepEqual(jsonStatus.connectors, ["linear"]);
+  assert.deepEqual(jsonStatus.retainedConnectors, []);
+
+  // Also holds when "linear" is retained after a failed registry read.
+  await syncProfileConnectors(home, {
+    listOrgConnectors: async () => { throw new Error("claude CLI unavailable"); },
+  });
+  assert.equal(await removeProfileConnector(home, "Linear"), false);
+  assert.deepEqual(await listProfileConnectors(home), [linear]);
+  const retainedState = await readProfileState(home);
+  assert.deepEqual(retainedState.retainedConnectors, ["linear"]);
+  assert.deepEqual(retainedState.excludedConnectors ?? [], []);
+  const retainedJson = JSON.parse((await captureStatus({ home, json: true })).join("\n"));
+  assert.deepEqual(retainedJson.retainedConnectors, ["linear"]);
+
+  // Adding and removing a distinct-case "Linear" leaves active "linear" visible and un-excluded.
+  await addProfileConnector(home, { name: "Linear", url: "https://mcp.linear.app/custom", oauth: { clientId: "x" } });
+  assert.equal(await removeProfileConnector(home, "Linear"), true);
+  assert.deepEqual(await listProfileConnectors(home), [linear]);
+  const afterCaseRemove = await readProfileState(home);
+  assert.deepEqual(afterCaseRemove.retainedConnectors, ["linear"]);
+  assert.deepEqual(afterCaseRemove.excludedConnectors ?? [], []);
+}));
 
 test("a client saved before URLs were recorded takes its URL from the profile once", async () => {
   const { home, cleanup } = await tempHome();
@@ -2364,3 +3022,342 @@ test("off undoes an on that failed before the shim service was set up", { skip: 
     });
   } finally { await cleanup(); }
 });
+
+test("withProfileStateLock preserves a live lock holder past staleMs via heartbeat and PID liveness", () => withTempDesktopHome("profile-lane-lock-liveness-", async (home) => {
+  const dataDir = path.join(home, ".nexus", "claude-desktop");
+  const lockPath = path.join(dataDir, "profile-state.json.lock");
+  let now = 1_000_000;
+  const clock = () => now;
+
+  // Heartbeat keeps a live holder protected past staleMs even when PID liveness is unavailable.
+  let active = 0;
+  let maxActive = 0;
+  let holderEntered;
+  const holderReady = new Promise((resolve) => { holderEntered = resolve; });
+  let releaseHolder;
+  const holderPaused = new Promise((resolve) => { releaseHolder = resolve; });
+  const events = [];
+
+  const holder = withProfileStateLock(home, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    events.push("holder:start");
+    holderEntered();
+    await holderPaused;
+    events.push("holder:end");
+    active -= 1;
+  }, {
+    clock,
+    staleMs: 200,
+    heartbeatMs: 15,
+    retryMs: 10,
+    waitMs: 5_000,
+    isPidAlive: () => null,
+  });
+
+  await holderReady;
+  const initialLock = JSON.parse(await readFile(lockPath, "utf8"));
+  assert.equal(initialLock.createdAt, 1_000_000);
+  assert.equal(initialLock.updatedAt, 1_000_000);
+
+  const waiter = withProfileStateLock(home, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    events.push("waiter:run");
+    active -= 1;
+  }, {
+    clock,
+    staleMs: 200,
+    heartbeatMs: 15,
+    retryMs: 10,
+    waitMs: 5_000,
+    isPidAlive: () => null,
+  });
+
+  const waitForHeartbeat = async (minUpdatedAt) => {
+    const waitDeadline = Date.now() + 2_000;
+    for (;;) {
+      try {
+        const current = JSON.parse(await readFile(lockPath, "utf8"));
+        if (current.updatedAt >= minUpdatedAt) return current;
+      } catch {}
+      if (Date.now() >= waitDeadline) {
+        throw new Error(`Timed out waiting for heartbeat updatedAt >= ${minUpdatedAt}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  // Advance virtual clock well past staleMs while waiting for each heartbeat commit.
+  let refreshedLock = initialLock;
+  for (let step = 0; step < 4; step += 1) {
+    now += 80;
+    refreshedLock = await waitForHeartbeat(now);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(now - initialLock.createdAt > 200, "elapsed time exceeded staleMs");
+  assert.equal(refreshedLock.token, initialLock.token);
+  assert.ok(refreshedLock.updatedAt > initialLock.createdAt, "heartbeat refreshed updatedAt");
+  assert.deepEqual(events, ["holder:start"], "waiter did not reclaim live lock");
+
+  releaseHolder();
+  await Promise.all([holder, waiter]);
+  assert.equal(maxActive, 1);
+  assert.deepEqual(events, ["holder:start", "holder:end", "waiter:run"]);
+
+  // Live owner PID prevents takeover even if the clock jumps past staleMs between heartbeats.
+  let pidHolderEntered;
+  const pidHolderReady = new Promise((resolve) => { pidHolderEntered = resolve; });
+  let releasePidHolder;
+  const pidHolderPaused = new Promise((resolve) => { releasePidHolder = resolve; });
+  const pidHolder = withProfileStateLock(home, async () => {
+    pidHolderEntered();
+    await pidHolderPaused;
+  }, {
+    clock,
+    staleMs: 60,
+    heartbeatMs: 0,
+    retryMs: 8,
+    waitMs: 500,
+    isPidAlive: (pid) => pid === process.pid,
+  });
+
+  await pidHolderReady;
+  now += 500;
+  await assert.rejects(
+    withProfileStateLock(home, async () => {}, {
+      clock,
+      staleMs: 60,
+      retryMs: 8,
+      waitMs: 40,
+      isPidAlive: (pid) => pid === process.pid,
+    }),
+    /Timed out waiting for profile lock/,
+  );
+  releasePidHolder();
+  await pidHolder;
+
+  // A lock whose owner PID is dead (ESRCH) is reclaimed immediately.
+  await writeFile(lockPath, `${JSON.stringify({
+    token: "dead-owner-1",
+    pid: 999_999_991,
+    host: hostname(),
+    createdAt: now,
+    updatedAt: now,
+  })}\n`);
+  let ranAfterDead = false;
+  await withProfileStateLock(home, async () => {
+    ranAfterDead = true;
+  }, {
+    clock,
+    staleMs: 60_000,
+    retryMs: 8,
+    waitMs: 500,
+    isPidAlive: (pid) => pid === process.pid,
+  });
+  assert.equal(ranAfterDead, true);
+
+  const leftover = (await readdir(dataDir)).filter((name) => name.includes(".lock"));
+  assert.deepEqual(leftover, []);
+}));
+
+test("withProfileStateLock stale-lock recovery never displaces a fresh owner under concurrent waiters", () => withTempDesktopHome("profile-lane-lock-recovery-race-", async (home) => {
+  const dataDir = path.join(home, ".nexus", "claude-desktop");
+  const lockPath = path.join(dataDir, "profile-state.json.lock");
+  await mkdir(dataDir, { recursive: true });
+  const now = 2_000_000;
+  const clock = () => now;
+  const isPidAlive = (pid) => pid === process.pid;
+
+  await writeFile(lockPath, `${JSON.stringify({
+    token: "stale-dead-0",
+    pid: 999_999_992,
+    host: hostname(),
+    createdAt: now - 120_000,
+    updatedAt: now - 120_000,
+  })}\n`);
+
+  let active = 0;
+  let maxActive = 0;
+  const completed = [];
+
+  let staleInspectorPaused;
+  const staleInspectorReady = new Promise((resolve) => { staleInspectorPaused = resolve; });
+  let releaseStaleInspector;
+  const staleInspectorGate = new Promise((resolve) => { releaseStaleInspector = resolve; });
+
+  // Waiter 2 observes the stale lock, then pauses right before recovery.
+  const waiter2 = withProfileStateLock(home, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    completed.push("waiter2");
+    active -= 1;
+  }, {
+    clock,
+    staleMs: 60_000,
+    retryMs: 8,
+    waitMs: 2_000,
+    isPidAlive,
+    onBeforeReclaim: async () => {
+      staleInspectorPaused();
+      await staleInspectorGate;
+    },
+  });
+
+  await staleInspectorReady;
+
+  // Waiter 1 reclaims the stale lock first and holds a fresh lock.
+  let waiter1Entered;
+  const waiter1Ready = new Promise((resolve) => { waiter1Entered = resolve; });
+  let releaseWaiter1;
+  const waiter1Gate = new Promise((resolve) => { releaseWaiter1 = resolve; });
+
+  const waiter1 = withProfileStateLock(home, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    waiter1Entered();
+    await waiter1Gate;
+    completed.push("waiter1");
+    active -= 1;
+  }, {
+    clock,
+    staleMs: 60_000,
+    retryMs: 8,
+    waitMs: 2_000,
+    isPidAlive,
+  });
+
+  await waiter1Ready;
+  const freshOwnerLock = JSON.parse(await readFile(lockPath, "utf8"));
+  assert.notEqual(freshOwnerLock.token, "stale-dead-0");
+
+  // Unblock waiter 2 (carrying the old stale observation) while waiter 3 and 4 also contend.
+  releaseStaleInspector();
+  const waiter3 = withProfileStateLock(home, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    completed.push("waiter3");
+    active -= 1;
+  }, {
+    clock,
+    staleMs: 60_000,
+    retryMs: 8,
+    waitMs: 2_000,
+    isPidAlive,
+  });
+  const waiter4 = withProfileStateLock(home, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    completed.push("waiter4");
+    active -= 1;
+  }, {
+    clock,
+    staleMs: 60_000,
+    retryMs: 8,
+    waitMs: 2_000,
+    isPidAlive,
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(active, 1);
+  assert.equal(maxActive, 1);
+  assert.equal(JSON.parse(await readFile(lockPath, "utf8")).token, freshOwnerLock.token);
+
+  releaseWaiter1();
+  await Promise.all([waiter1, waiter2, waiter3, waiter4]);
+  assert.equal(maxActive, 1);
+  assert.equal(completed[0], "waiter1");
+  assert.equal(completed.length, 4);
+
+  const leftover = (await readdir(dataDir)).filter((name) => name.includes(".lock"));
+  assert.deepEqual(leftover, []);
+}));
+
+test("removeProfileConnector excludes absent connectors so sync cannot restore them from sessions or org registry", () => withTempDesktopHome("profile-lane-remove-absent-", async (home) => {
+  await enableFakeProfile(home, []);
+  await writeSession(home, "Claude", "acct-1", "local_a.json", [
+    { uuid: "1", name: "Slack", url: "https://mcp.slack.com/mcp" },
+  ]);
+  const org = {
+    listOrgConnectors: async () => [
+      { name: "slack", transport: "http", url: "https://mcp.slack.com/mcp" },
+      { name: "docs", transport: "http", url: "https://mcp.docs.example/mcp" },
+    ],
+  };
+
+  assert.equal(await removeProfileConnector(home, "slack"), false);
+  const state = await readProfileState(home);
+  assert.deepEqual(state.excludedConnectors, ["slack"]);
+  const store = JSON.parse(await readFile(path.join(home, ".nexus", "claude-desktop", "connectors.json"), "utf8"));
+  assert.deepEqual(store.excluded, ["slack"]);
+
+  const synced = await syncProfileConnectors(home, org);
+  assert.deepEqual((await listProfileConnectors(home)).map((c) => c.name), ["docs"]);
+  assert.deepEqual(synced.skipped, [{ name: "slack", reason: "removed with `mcp remove`" }]);
+}));
+
+test("removeProfileConnector records exclusion before mutating the profile and recovers interrupted removals on retry", () => withTempDesktopHome("profile-lane-remove-interrupted-", async (home) => {
+  const slack = { name: "slack", transport: "http", url: "https://mcp.slack.com/mcp" };
+  const linear = { name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" };
+  const org = { listOrgConnectors: async () => [slack, linear] };
+
+  // Simulate an interrupted removal: slack is already absent from the applied profile,
+  // while connectors.json still lists it and excludedConnectors was not yet saved.
+  await enableFakeProfile(home, [linear]);
+  const dataDir = path.join(home, ".nexus", "claude-desktop");
+  await writeFile(path.join(dataDir, "connectors.json"), JSON.stringify({ servers: [slack, linear], excluded: [] }));
+  await writeFile(path.join(dataDir, "profile-state.json"), JSON.stringify({
+    enabled: true,
+    lane: "profile",
+    profileId: "prof-1",
+    connectors: ["slack", "linear"],
+    retainedConnectors: [],
+    excludedConnectors: [],
+  }));
+
+  assert.equal(await removeProfileConnector(home, "slack"), false);
+  const stateAfterRetry = await readProfileState(home);
+  assert.deepEqual(stateAfterRetry.excludedConnectors, ["slack"]);
+  assert.deepEqual(stateAfterRetry.connectors, ["linear"]);
+  const storeAfterRetry = JSON.parse(await readFile(path.join(dataDir, "connectors.json"), "utf8"));
+  assert.deepEqual(storeAfterRetry.excluded, ["slack"]);
+  assert.deepEqual(storeAfterRetry.servers.map((s) => s.name), ["linear"]);
+
+  await syncProfileConnectors(home, org);
+  assert.deepEqual((await listProfileConnectors(home)).map((c) => c.name), ["linear"]);
+
+  // Verify exclusion is persisted before mutating the profile file when the profile write fails.
+  const expectedProfilePath = path.join(thirdPartyDir(home), "configLibrary", "prof-1.json");
+  const writeObservations = [];
+  await assert.rejects(
+    () => removeProfileConnector(home, "linear", {
+      writeFileFn: async (targetPath) => {
+        writeObservations.push({
+          targetPath,
+          state: await readProfileState(home),
+          store: JSON.parse(await readFile(path.join(dataDir, "connectors.json"), "utf8")),
+        });
+        throw Object.assign(new Error("profile write failed"), { code: "EIO" });
+      },
+    }),
+    { code: "EIO" },
+  );
+  assert.equal(writeObservations.length, 1);
+  assert.equal(writeObservations[0].targetPath, expectedProfilePath);
+  assert.deepEqual(writeObservations[0].state.excludedConnectors, ["linear", "slack"]);
+  assert.deepEqual(writeObservations[0].state.connectors, ["linear"]);
+  assert.deepEqual(writeObservations[0].store.excluded, ["linear", "slack"]);
+
+  const stateAfterFail = await readProfileState(home);
+  assert.deepEqual(stateAfterFail.excludedConnectors, ["linear", "slack"]);
+  assert.deepEqual(stateAfterFail.connectors, ["linear"]);
+  const storeAfterFail = JSON.parse(await readFile(path.join(dataDir, "connectors.json"), "utf8"));
+  assert.deepEqual(storeAfterFail.excluded, ["linear", "slack"]);
+  assert.deepEqual((await listProfileConnectors(home)).map((c) => c.name), ["linear"]);
+
+  await syncProfileConnectors(home, org);
+  assert.deepEqual(await listProfileConnectors(home), []);
+}));

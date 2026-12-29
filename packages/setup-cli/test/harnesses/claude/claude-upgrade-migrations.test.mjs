@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -18,9 +18,15 @@ import {
   userSettingsPath,
 } from "../../../lib/harnesses/claude/core.mjs";
 import {
+  CLAUDE_CODE_MODS_MIN_VERSION,
+  CLAUDE_PLUGIN_DIRS_ENV,
+  ultrafastModDir,
+} from "../../../lib/harnesses/claude/mods.mjs";
+import {
   migrateClaudeExploreInheritCapOnUpgrade,
   migrateClaudeFirerouterOnUpgrade,
   migrateClaudeModelPickerOnUpgrade,
+  migrateClaudeModsOnUpgrade,
   migrateClaudeNativeWebSearchOnUpgrade,
   migrateClaudeRetiredAutoModeServerPinOnUpgrade,
   migrateClaudeRetiredAutoUpdatePinOnUpgrade,
@@ -871,6 +877,216 @@ describe("migrateClaudeFirerouterOnUpgrade", () => {
       }, { enabled: false });
       assert.equal(await migrateClaudeFirerouterOnUpgrade(home), false);
       assert.equal(await readFile(disabled.settingsPath, "utf8"), disabled.raw);
+    });
+  });
+});
+
+describe("migrateClaudeModsOnUpgrade", () => {
+  it("updates a connected custom --settings-path profile even when default Claude is not enabled", async () => {
+    await withTempHome("claude-mods-custom-only-", async (home) => {
+      const customPath = path.join(home, "profiles", "work", "settings.json");
+      await mkdir(path.dirname(customPath), { recursive: true });
+      await writeFile(customPath, `${JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL,
+          [CLAUDE_PLUGIN_DIRS_ENV]: "/opt/my-plugins",
+          KEEP_ME: "1",
+        },
+        theme: "dark",
+      }, null, 2)}\n`, { mode: 0o600 });
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: false,
+            customPaths: [{ settingsPath: customPath }],
+          },
+        },
+      });
+
+      let probeCalls = 0;
+      const probeVersion = () => {
+        probeCalls += 1;
+        return CLAUDE_CODE_MODS_MIN_VERSION;
+      };
+      const env = { NEXUS_CLAUDE_MODS: "" };
+
+      assert.equal(await migrateClaudeModsOnUpgrade(home, { probeVersion, env }), true);
+      assert.equal(probeCalls, 1);
+      assert.equal(existsSync(userSettingsPath(home)), false, "default settings file must not be created");
+
+      const updated = JSON.parse(await readFile(customPath, "utf8"));
+      assert.equal(
+        updated.env[CLAUDE_PLUGIN_DIRS_ENV],
+        ["/opt/my-plugins", ultrafastModDir()].join(path.delimiter),
+      );
+      assert.equal(updated.env.KEEP_ME, "1");
+      assert.equal(updated.theme, "dark");
+      if (!IS_WINDOWS) assert.equal((await stat(customPath)).mode & 0o077, 0);
+
+      // Second run is a no-op and must skip probing the Claude binary.
+      assert.equal(await migrateClaudeModsOnUpgrade(home, { probeVersion, env }), false);
+      assert.equal(probeCalls, 1);
+    });
+  });
+
+  it("updates both default and custom connected profiles, deduplicates paths, and leaves unrouted profiles alone", async () => {
+    await withTempHome("claude-mods-multi-", async (home) => {
+      const { settingsPath: defaultPath } = await seedSettings(home, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      });
+      const customRouted = path.join(home, "custom", "routed.json");
+      const customNative = path.join(home, "custom", "native.json");
+      await mkdir(path.dirname(customRouted), { recursive: true });
+      await writeFile(customRouted, `${JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      }, null, 2)}\n`, { mode: 0o600 });
+      const nativeRaw = `${JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+      }, null, 2)}\n`;
+      await writeFile(customNative, nativeRaw, { mode: 0o600 });
+
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [
+              { settingsPath: defaultPath },
+              { settingsPath: customRouted },
+              { settingsPath: customNative },
+            ],
+          },
+        },
+      });
+
+      let probeCalls = 0;
+      const changed = await migrateClaudeModsOnUpgrade(home, {
+        probeVersion: () => {
+          probeCalls += 1;
+          return CLAUDE_CODE_MODS_MIN_VERSION;
+        },
+        env: { NEXUS_CLAUDE_MODS: "" },
+      });
+      assert.equal(changed, true);
+      assert.equal(probeCalls, 1);
+      assert.equal(
+        JSON.parse(await readFile(defaultPath, "utf8")).env[CLAUDE_PLUGIN_DIRS_ENV],
+        ultrafastModDir(),
+      );
+      assert.equal(
+        JSON.parse(await readFile(customRouted, "utf8")).env[CLAUDE_PLUGIN_DIRS_ENV],
+        ultrafastModDir(),
+      );
+      assert.equal(await readFile(customNative, "utf8"), nativeRaw);
+    });
+  });
+
+  it("skips the Claude version probe when NEXUS_CLAUDE_MODS=0 or every eligible profile already has the mod", async () => {
+    await withTempHome("claude-mods-skip-probe-", async (home) => {
+      const { settingsPath, raw } = await seedSettings(home, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      });
+
+      let probeCalls = 0;
+      const probeVersion = () => {
+        probeCalls += 1;
+        return CLAUDE_CODE_MODS_MIN_VERSION;
+      };
+
+      assert.equal(
+        await migrateClaudeModsOnUpgrade(home, { probeVersion, env: { NEXUS_CLAUDE_MODS: "0" } }),
+        false,
+      );
+      assert.equal(probeCalls, 0);
+      assert.equal(await readFile(settingsPath, "utf8"), raw);
+
+      if (!IS_WINDOWS) {
+        const binDir = path.join(home, ".local", "bin");
+        const marker = path.join(home, "probe-ran");
+        await mkdir(binDir, { recursive: true, mode: 0o755 });
+        await writeFile(
+          path.join(binDir, "claude"),
+          `#!/bin/sh\nprintf 'ran' > ${JSON.stringify(marker)}\nprintf '2.1.330 (Claude Code)\\n'\n`,
+          { mode: 0o755 },
+        );
+        const liveEnv = { HOME: home, PATH: binDir, NEXUS_TEST: "", NEXUS_CLAUDE_MODS: "0" };
+        assert.equal(await migrateClaudeModsOnUpgrade(home, { env: liveEnv }), false);
+        assert.equal(existsSync(marker), false, "NEXUS_CLAUDE_MODS=0 must not spawn claude");
+
+        // Already-configured profile must also avoid spawning claude.
+        await seedSettings(home, {
+          env: {
+            ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL,
+            [CLAUDE_PLUGIN_DIRS_ENV]: ultrafastModDir(),
+          },
+        });
+        assert.equal(
+          await migrateClaudeModsOnUpgrade(home, { env: { ...liveEnv, NEXUS_CLAUDE_MODS: "" } }),
+          false,
+        );
+        assert.equal(existsSync(marker), false, "already-configured profile must not spawn claude");
+      }
+
+      // Already-configured check via injected probe works on every platform.
+      await seedSettings(home, {
+        env: {
+          ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL,
+          [CLAUDE_PLUGIN_DIRS_ENV]: ultrafastModDir(),
+        },
+      });
+      assert.equal(
+        await migrateClaudeModsOnUpgrade(home, { probeVersion, env: { NEXUS_CLAUDE_MODS: "" } }),
+        false,
+      );
+      assert.equal(probeCalls, 0);
+    });
+  });
+
+  it("re-reads settings after probing claude so concurrent edits are not clobbered", async () => {
+    await withTempHome("claude-mods-reread-", async (home) => {
+      const { settingsPath: defaultPath } = await seedSettings(home, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+        theme: "dark",
+      });
+      const customPath = path.join(home, "custom", "settings.json");
+      await mkdir(path.dirname(customPath), { recursive: true });
+      await writeFile(customPath, `${JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      }, null, 2)}\n`, { mode: 0o600 });
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [{ settingsPath: customPath }],
+          },
+        },
+      });
+
+      const probeVersion = () => {
+        // Simulate a concurrent writer updating default settings and disconnecting the custom profile.
+        writeFileSync(defaultPath, `${JSON.stringify({
+          env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL, CONCURRENT_EDIT: "1" },
+          theme: "light",
+        }, null, 2)}\n`, { mode: 0o600 });
+        writeFileSync(customPath, `${JSON.stringify({
+          env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+        }, null, 2)}\n`, { mode: 0o600 });
+        return CLAUDE_CODE_MODS_MIN_VERSION;
+      };
+
+      assert.equal(
+        await migrateClaudeModsOnUpgrade(home, { probeVersion, env: { NEXUS_CLAUDE_MODS: "" } }),
+        true,
+      );
+      const updatedDefault = JSON.parse(await readFile(defaultPath, "utf8"));
+      assert.equal(updatedDefault.theme, "light");
+      assert.equal(updatedDefault.env.CONCURRENT_EDIT, "1");
+      assert.equal(updatedDefault.env[CLAUDE_PLUGIN_DIRS_ENV], ultrafastModDir());
+
+      const updatedCustom = JSON.parse(await readFile(customPath, "utf8"));
+      assert.equal(updatedCustom.env[CLAUDE_PLUGIN_DIRS_ENV], undefined);
+      assert.equal(updatedCustom.env.ANTHROPIC_BASE_URL, "https://api.anthropic.com");
     });
   });
 });

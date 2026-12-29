@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import process from "node:process";
 import os from "node:os";
+import path from "node:path";
+import process from "node:process";
 
 import { harnessCommandEnv, resolveHarnessCommand } from "../../harness/detect.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
@@ -41,8 +42,9 @@ export function installedClaudeCodeVersion({ env = process.env, platform = proce
       return "";
     }
     const result = spawnSync(bin, ["--version"], {
+      cwd: path.parse(bin).root,
       encoding: "utf8",
-      env: harnessCommandEnv(bin, env),
+      env: harnessCommandEnv(bin, env, platform, { home, root }),
       stdio: ["ignore", "pipe", "ignore"],
       timeout: VERSION_PROBE_TIMEOUT_MS,
     });

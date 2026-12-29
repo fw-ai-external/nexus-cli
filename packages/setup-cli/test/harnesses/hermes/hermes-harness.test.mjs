@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, readdir, readFile, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parse } from "yaml";
+import { parse, parseDocument } from "yaml";
 import {
   disableHermesFireworks,
   enableHermesFireworks,
@@ -16,10 +16,13 @@ import {
   hermesGatewayRunning,
   hermesModelId,
   hermesPluginSource,
+  inspectHermesBackup,
   readHermesConfigIfExists,
   refreshHermesGatewayKey,
   removeHermesSavedProviderKeys,
+  retireHermesBackup,
 } from "../../../lib/harnesses/hermes/core.mjs";
+import { readGlobalConfig } from "../../../lib/config/global-config.mjs";
 import hermesAdapter from "../../../lib/harnesses/hermes/index.mjs";
 import { IS_WINDOWS, itIfSymlinks, runFireconnect, withIsolatedProfileEnv, withTempHomeEnv, withTempHome as withBareTempHome } from "../../helpers.mjs";
 
@@ -545,6 +548,232 @@ describe("Hermes Agent core", () => {
       assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
     });
   });
+
+  it("inspectHermesBackup returns exact for a backup and config over 8 MiB", async () => {
+    await withTempHome("hermes-large-backup-", async (home) => {
+      const largeConfig = `# ${"x".repeat(8 * 1024 * 1024 + 1024)}\n${ORIGINAL_CONFIG}`;
+      const paths = await seed(home, { config: largeConfig });
+      await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
+
+      const backupPath = hermesBackupPath(paths.dataDir, paths.configPath);
+      assert.ok((await stat(paths.configPath)).size > 8 * 1024 * 1024);
+      assert.ok((await stat(backupPath)).size > 8 * 1024 * 1024);
+      assert.equal(await inspectHermesBackup(paths), "exact");
+    });
+  });
+
+  it("inspectHermesBackup distinguishes exact, snapshot after edit, and snapshot-free matching backups", async () => {
+    await withTempHomeEnv("hermes-inspect-backup-ranks-", (home) => withIsolatedProfileEnv(home, async () => {
+      const paths = await seed(home);
+      const custom = { ...paths, dataDir: path.join(home, "fresh-hermes-backups") };
+      assert.equal(await inspectHermesBackup(paths), "none");
+
+      await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
+      await enableHermesFireworks({ ...custom, effectiveApiKey: KEY, headers: TELEMETRY });
+      assert.equal(await inspectHermesBackup(paths), "exact");
+      assert.equal(await inspectHermesBackup(custom), "matching");
+
+      const edited = (await readFile(paths.configPath, "utf8")).replace("backend: local", "backend: docker");
+      await writeFile(paths.configPath, edited);
+
+      assert.equal(await inspectHermesBackup(paths), "snapshot");
+      assert.equal(await inspectHermesBackup(custom), "matching");
+    }));
+  });
+
+  it("retireHermesBackup removes only a backup matching configPath and leaves absent or foreign backups alone", async () => {
+    await withTempHome("hermes-retire-backup-", async (home) => {
+      const sharedDataDir = path.join(home, "shared-hermes");
+      const first = await seed(home);
+      const firstPaths = { configPath: first.configPath, dataDir: sharedDataDir };
+      const secondConfig = path.join(home, "second-hermes", "config.yaml");
+      await mkdir(path.dirname(secondConfig), { recursive: true });
+      await writeFile(secondConfig, ORIGINAL_CONFIG);
+      await writeFile(hermesEnvPath(secondConfig), ORIGINAL_ENV);
+      const secondPaths = { configPath: secondConfig, dataDir: sharedDataDir };
+
+      await enableHermesFireworks({ ...firstPaths, effectiveApiKey: KEY, headers: TELEMETRY });
+      await enableHermesFireworks({ ...secondPaths, effectiveApiKey: KEY, headers: TELEMETRY });
+
+      assert.equal(await retireHermesBackup(firstPaths), true);
+      assert.equal(await inspectHermesBackup(firstPaths), "none");
+      assert.equal(await retireHermesBackup(firstPaths), false);
+      assert.equal(await inspectHermesBackup(secondPaths), "exact");
+
+      const firstBackup = hermesBackupPath(sharedDataDir, firstPaths.configPath);
+      await writeFile(firstBackup, JSON.stringify({ configPath: path.join(home, "other", "config.yaml") }), { mode: 0o600 });
+      assert.equal(await retireHermesBackup(firstPaths), false);
+      assert.ok((await stat(firstBackup)).isFile());
+
+      await writeFile(firstBackup, "{not valid json", { mode: 0o600 });
+      assert.equal(await retireHermesBackup(firstPaths), false);
+      assert.ok((await stat(firstBackup)).isFile());
+    });
+  });
+
+  itIfSymlinks("retireHermesBackup refuses to unlink a symlinked backup or symlinked dataDir", async () => {
+    await withTempHome("hermes-retire-backup-symlink-", async (home) => {
+      const paths = await seed(home);
+      const realDataDir = path.join(home, "real-data");
+      const linkedDataDir = path.join(home, "linked-data");
+      await enableHermesFireworks({ configPath: paths.configPath, dataDir: realDataDir, effectiveApiKey: KEY, headers: TELEMETRY });
+      await symlink(realDataDir, linkedDataDir);
+
+      assert.equal(await retireHermesBackup({ configPath: paths.configPath, dataDir: linkedDataDir }), false);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: realDataDir }), "exact");
+
+      const backupFile = hermesBackupPath(realDataDir, paths.configPath);
+      const outside = path.join(home, "outside.json");
+      await writeFile(outside, await readFile(backupFile, "utf8"), { mode: 0o600 });
+      await unlink(backupFile);
+      await symlink(outside, backupFile);
+
+      assert.equal(await retireHermesBackup({ configPath: paths.configPath, dataDir: realDataDir }), false);
+      assert.ok((await stat(outside)).isFile());
+    });
+  });
+
+  itIfSymlinks("retireHermesBackup refuses a symlinked backup parent subdirectory and backup paths resolving outside dataDir", async () => {
+    await withTempHome("hermes-retire-backup-subdir-symlink-", async (home) => {
+      const paths = await seed(home);
+      const outsideDataDir = path.join(home, "outside-data");
+      await enableHermesFireworks({
+        configPath: paths.configPath,
+        dataDir: outsideDataDir,
+        effectiveApiKey: KEY,
+        headers: TELEMETRY,
+      });
+      const outsideBackup = hermesBackupPath(outsideDataDir, paths.configPath);
+      const backupName = path.basename(outsideBackup);
+
+      const realDataDir = path.join(home, "real-data");
+      await mkdir(realDataDir, { recursive: true, mode: 0o700 });
+      const linkedSubdir = path.join(realDataDir, "linked-sub");
+      await symlink(outsideDataDir, linkedSubdir, "dir");
+
+      assert.equal(await retireHermesBackup({ configPath: paths.configPath, dataDir: linkedSubdir }), false);
+      assert.ok((await stat(outsideBackup)).isFile());
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: outsideDataDir }), "exact");
+
+      const backupFile = hermesBackupPath(realDataDir, paths.configPath);
+      await symlink(path.join("linked-sub", backupName), backupFile, "file");
+      assert.equal(await retireHermesBackup({ configPath: paths.configPath, dataDir: realDataDir }), false);
+      assert.ok((await stat(outsideBackup)).isFile());
+      assert.equal((await lstat(backupFile)).isSymbolicLink(), true);
+
+      await unlink(backupFile);
+      await symlink(path.join("..", "outside-data", backupName), backupFile, "file");
+      assert.equal(await retireHermesBackup({ configPath: paths.configPath, dataDir: realDataDir }), false);
+      assert.ok((await stat(outsideBackup)).isFile());
+      assert.equal((await lstat(backupFile)).isSymbolicLink(), true);
+
+      await unlink(backupFile);
+      await symlink(linkedSubdir, backupFile, "dir");
+      assert.equal(await retireHermesBackup({ configPath: paths.configPath, dataDir: realDataDir }), false);
+      assert.ok((await stat(outsideBackup)).isFile());
+      assert.equal((await lstat(backupFile)).isSymbolicLink(), true);
+    });
+  });
+
+  itIfSymlinks("tracks config target across file and parent-dir symlinks, refusing retire/enable/disable after repoint", async () => {
+    await withTempHome("hermes-target-identity-", async (home) => {
+      const targetA = path.join(home, "dotfiles", "a-config.yaml");
+      const targetB = path.join(home, "dotfiles", "b-config.yaml");
+      const linkConfig = hermesConfigPath(home);
+      const dataDir = path.join(home, "hermes-data");
+      await mkdir(path.dirname(targetA), { recursive: true });
+      await mkdir(path.dirname(linkConfig), { recursive: true });
+      await writeFile(targetA, ORIGINAL_CONFIG);
+      await writeFile(targetB, "model:\n  provider: anthropic\n  default: claude-sonnet-4\n");
+      await symlink(targetA, linkConfig);
+
+      await enableHermesFireworks({ configPath: linkConfig, dataDir, effectiveApiKey: KEY, headers: TELEMETRY });
+      assert.equal((await lstat(linkConfig)).isSymbolicLink(), true);
+      const backupFile = hermesBackupPath(dataDir, linkConfig);
+
+      await unlink(linkConfig);
+      await symlink(targetB, linkConfig);
+      assert.equal(await inspectHermesBackup({ configPath: linkConfig, dataDir }), "unusable");
+      assert.equal(await retireHermesBackup({ configPath: linkConfig, dataDir }), false);
+      assert.ok((await stat(backupFile)).isFile());
+      await assert.rejects(
+        disableHermesFireworks({ configPath: linkConfig, dataDir }),
+        /now points at/,
+      );
+      await assert.rejects(
+        enableHermesFireworks({ configPath: linkConfig, dataDir, effectiveApiKey: KEY, headers: TELEMETRY }),
+        /now points at/,
+      );
+      assert.equal(await readFile(targetB, "utf8"), "model:\n  provider: anthropic\n  default: claude-sonnet-4\n");
+
+      await unlink(linkConfig);
+      await symlink(targetA, linkConfig);
+      assert.equal(await inspectHermesBackup({ configPath: linkConfig, dataDir }), "exact");
+
+      const parsedBackup = JSON.parse(await readFile(backupFile, "utf8"));
+      await writeFile(backupFile, JSON.stringify({ ...parsedBackup, target: 123 }), { mode: 0o600 });
+      assert.equal(await inspectHermesBackup({ configPath: linkConfig, dataDir }), "unusable");
+      assert.equal(await retireHermesBackup({ configPath: linkConfig, dataDir }), false);
+      await writeFile(backupFile, JSON.stringify(parsedBackup), { mode: 0o600 });
+
+      assert.equal(await disableHermesFireworks({ configPath: linkConfig, dataDir }), "restored");
+      assert.equal((await lstat(linkConfig)).isSymbolicLink(), true);
+      assert.equal(await readFile(targetA, "utf8"), ORIGINAL_CONFIG);
+
+      // Parent directory symlink repoint is caught too.
+      const dirA = path.join(home, "profile-a");
+      const dirB = path.join(home, "profile-b");
+      const dirLink = path.join(home, "profile-link");
+      await mkdir(dirA, { recursive: true });
+      await mkdir(dirB, { recursive: true });
+      await writeFile(path.join(dirA, "config.yaml"), ORIGINAL_CONFIG);
+      await writeFile(path.join(dirB, "config.yaml"), ORIGINAL_CONFIG);
+      await symlink(dirA, dirLink, "dir");
+
+      const dirConfig = path.join(dirLink, "config.yaml");
+      await enableHermesFireworks({ configPath: dirConfig, dataDir, effectiveApiKey: KEY, headers: TELEMETRY });
+      const dirBackup = hermesBackupPath(dataDir, dirConfig);
+      await unlink(dirLink);
+      await symlink(dirB, dirLink, "dir");
+      assert.equal(await inspectHermesBackup({ configPath: dirConfig, dataDir }), "unusable");
+      assert.equal(await retireHermesBackup({ configPath: dirConfig, dataDir }), false);
+      assert.ok((await stat(dirBackup)).isFile());
+
+      await unlink(dirLink);
+      await symlink(dirA, dirLink, "dir");
+      assert.equal(await retireHermesBackup({ configPath: dirConfig, dataDir }), true);
+      assert.equal(await inspectHermesBackup({ configPath: dirConfig, dataDir }), "none");
+    });
+  });
+
+  itIfSymlinks("carries Hermes backup across a symlinked Hermes directory alias when config.yaml was deleted", async () => {
+    await withTempHome("hermes-carry-dir-symlink-", async (home) => {
+      const realDir = path.join(home, "real-hermes");
+      const linkDir = path.join(home, "link-hermes");
+      const dataDir = path.join(home, "hermes-data");
+      await mkdir(realDir, { recursive: true });
+      await writeFile(path.join(realDir, "config.yaml"), ORIGINAL_CONFIG);
+      await writeFile(path.join(realDir, ".env"), ORIGINAL_ENV);
+      await symlink(realDir, linkDir, "dir");
+
+      const linkConfig = path.join(linkDir, "config.yaml");
+      const realConfig = path.join(realDir, "config.yaml");
+      await enableHermesFireworks({ configPath: linkConfig, dataDir, effectiveApiKey: KEY, headers: TELEMETRY });
+      const carried = JSON.parse(await readFile(hermesBackupPath(dataDir, linkConfig), "utf8"));
+      await unlink(realConfig);
+
+      await enableHermesFireworks({
+        configPath: realConfig,
+        dataDir,
+        effectiveApiKey: KEY,
+        headers: TELEMETRY,
+        carriedBackup: carried,
+      });
+      assert.equal(await disableHermesFireworks({ configPath: realConfig, dataDir }), "restored");
+      assert.equal(await readFile(realConfig, "utf8"), ORIGINAL_CONFIG);
+      assert.equal(await readFile(path.join(realDir, ".env"), "utf8"), ORIGINAL_ENV);
+    });
+  });
 });
 
 /**
@@ -806,11 +1035,566 @@ describe("nexus hermes CLI", () => {
       assert.equal(payload.provider, "fireworks");
       assert.equal(payload.current.main, "nexus-auto");
       assert.equal(payload.apiKeyMode, "literal");
+      assert.equal(payload.hasAuthToken, true);
 
       const off = await runFireconnect(["hermes", "off"], env);
       assert.equal(off.code, 0, off.stderr);
       assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
       assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
+    });
+  });
+
+  it("disconnected status reports missing auth even when logged into Nexus or FIREWORKS_API_KEY is set", async () => {
+    await withTempHome("hermes-cli-disconnected-", async (home) => {
+      await seed(home);
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      for (const statusEnv of [env, { ...env, FIREWORKS_API_KEY: KEY }]) {
+        const jsonRun = await runFireconnect(["hermes", "status", "--json"], statusEnv);
+        assert.equal(jsonRun.code, 0, jsonRun.stderr);
+        const payload = JSON.parse(jsonRun.stdout);
+        assert.equal(payload.provider, null);
+        assert.equal(payload.apiKeyMode, "missing");
+        assert.equal(payload.hasAuthToken, false);
+
+        const humanRun = await runFireconnect(["hermes", "status"], statusEnv);
+        assert.equal(humanRun.code, 0, humanRun.stderr);
+        assert.match(humanRun.stdout, /Auth: missing/);
+        assert.doesNotMatch(humanRun.stdout, /shell environment variable/);
+      }
+    });
+  });
+
+  it("env-reference status reflects FIREWORKS_API_KEY without claiming a literal .env copy", async () => {
+    await withTempHome("hermes-cli-envref-", async (home) => {
+      const paths = await seed(home);
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+      assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check"], env)).code, 0);
+      await writeFile(paths.envPath, "OPENROUTER_API_KEY=sk-or\n");
+
+      const unsetRun = await runFireconnect(["hermes", "status", "--json"], env);
+      assert.equal(unsetRun.code, 0, unsetRun.stderr);
+      const unsetJson = JSON.parse(unsetRun.stdout);
+      assert.equal(unsetJson.apiKeyMode, "env-reference");
+      assert.equal(unsetJson.hasAuthToken, false);
+
+      const setEnv = { ...env, FIREWORKS_API_KEY: KEY };
+      const setRun = await runFireconnect(["hermes", "status", "--json"], setEnv);
+      assert.equal(setRun.code, 0, setRun.stderr);
+      const setJson = JSON.parse(setRun.stdout);
+      assert.equal(setJson.apiKeyMode, "env-reference");
+      assert.equal(setJson.hasAuthToken, true);
+
+      const paddedRun = await runFireconnect(["hermes", "status", "--json"], { ...env, FIREWORKS_API_KEY: `  ${KEY}  ` });
+      assert.equal(paddedRun.code, 0, paddedRun.stderr);
+      const paddedJson = JSON.parse(paddedRun.stdout);
+      assert.equal(paddedJson.apiKeyMode, "env-reference");
+      assert.equal(paddedJson.hasAuthToken, true);
+
+      const human = await runFireconnect(["hermes", "status"], setEnv);
+      assert.equal(human.code, 0, human.stderr);
+      assert.match(human.stdout, /Auth: environment reference in config/);
+      assert.doesNotMatch(human.stdout, /~\/\.hermes\/\.env/);
+
+      for (const nonFwKey of ["fpk_retired_firepass_key", "$FIREWORKS_API_KEY"]) {
+        await writeFile(paths.envPath, `FIREWORKS_API_KEY=${nonFwKey}\n`);
+        const invalidRun = await runFireconnect(["hermes", "status", "--json"], env);
+        assert.equal(invalidRun.code, 0, invalidRun.stderr);
+        const invalidPayload = JSON.parse(invalidRun.stdout);
+        assert.equal(invalidPayload.apiKeyMode, "literal", nonFwKey);
+        assert.equal(invalidPayload.hasAuthToken, false, nonFwKey);
+        const invalidHuman = await runFireconnect(["hermes", "status"], env);
+        assert.equal(invalidHuman.code, 0, invalidHuman.stderr);
+        assert.match(invalidHuman.stdout, /Auth: missing/, nonFwKey);
+      }
+    });
+  });
+
+  it("restores pre-existing Hermes plugin bytes immediately on off in both data-dir orders and with an empty alternate --data-dir", async () => {
+    const userPlugin = "# user's own fireworks provider plugin\nCUSTOM_PLUGIN = True\n";
+
+    // Order 1: on --data-dir custom, then plain off (default data dir has no backup).
+    await withTempHome("hermes-cli-off-custom-then-default-", async (home) => {
+      const paths = await seed(home);
+      const plugin = pluginPaths(paths.configPath);
+      const customDataDir = path.join(home, "custom");
+      await mkdir(plugin.dir, { recursive: true });
+      await writeFile(plugin.init, userPlugin);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+      const on = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(on.code, 0, on.stderr);
+      assert.notEqual(await readFile(plugin.init, "utf8"), userPlugin);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "exact");
+
+      const off = await runFireconnect(["hermes", "off"], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+      assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
+      assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+      assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+    });
+
+    // Order 2: on (default), then on --data-dir custom (snapshot-free), then off --data-dir custom.
+    await withTempHome("hermes-cli-off-default-then-custom-", async (home) => {
+      const paths = await seed(home);
+      const plugin = pluginPaths(paths.configPath);
+      const customDataDir = path.join(home, "custom");
+      await mkdir(plugin.dir, { recursive: true });
+      await writeFile(plugin.init, userPlugin);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+      const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+      const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "exact");
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "matching");
+
+      const off = await runFireconnect(["hermes", "off", "--data-dir", customDataDir], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+      assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
+      assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+      assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+    });
+
+    // Empty alternate --data-dir passed to off while another recorded data dir holds the snapshot.
+    await withTempHome("hermes-cli-off-empty-alt-datadir-", async (home) => {
+      const paths = await seed(home);
+      const plugin = pluginPaths(paths.configPath);
+      const customDataDir = path.join(home, "custom");
+      const emptyDataDir = path.join(home, "empty");
+      await mkdir(plugin.dir, { recursive: true });
+      await writeFile(plugin.init, userPlugin);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+      const on = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(on.code, 0, on.stderr);
+
+      const off = await runFireconnect(["hermes", "off", "--data-dir", emptyDataDir], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+      assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
+      assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+      assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+    });
+  });
+
+  it("restores pre-existing Hermes plugin bytes and preserves config edits on off after edit in both data-dir orders", async () => {
+    const userPlugin = "# user's own fireworks provider plugin after edit\nCUSTOM_PLUGIN = 2\n";
+
+    for (const order of ["custom-first", "default-first"]) {
+      await withTempHome(`hermes-cli-off-edited-${order}-`, async (home) => {
+        const paths = await seed(home);
+        const plugin = pluginPaths(paths.configPath);
+        const customDataDir = path.join(home, "custom");
+        await mkdir(plugin.dir, { recursive: true });
+        await writeFile(plugin.init, userPlugin);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+        if (order === "custom-first") {
+          assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+        } else {
+          assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check"], env)).code, 0);
+          assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+        }
+
+        const edited = (await readFile(paths.configPath, "utf8")).replace("backend: local", "backend: docker");
+        await writeFile(paths.configPath, edited);
+
+        const offArgs = order === "custom-first"
+          ? ["hermes", "off"]
+          : ["hermes", "off", "--data-dir", customDataDir];
+        const off = await runFireconnect(offArgs, env);
+        assert.equal(off.code, 0, off.stderr);
+        assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+        const restoredConfig = await readFile(paths.configPath, "utf8");
+        assert.match(restoredConfig, /backend:\s*docker/);
+        assert.match(restoredConfig, /provider:\s*openrouter/);
+        assert.match(restoredConfig, /default:\s*anthropic\/claude-sonnet-4/);
+        assert.equal(await readFile(paths.envPath, "utf8"), ORIGINAL_ENV);
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+        assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+      });
+    }
+  });
+
+  it("restores original Hermes plugin, provider, and .env on off after HTTP-Referer removal and switching backup dirs in both orders", async () => {
+    const userPlugin = "# user's own fireworks provider plugin before header edit\nCUSTOM_PLUGIN = 3\n";
+    const originalEnv = "OPENROUTER_API_KEY=sk-or\n";
+    const stripReferer = async (configPath, { editBackend = false } = {}) => {
+      const doc = parseDocument(await readFile(configPath, "utf8"));
+      assert.equal(doc.hasIn(["providers", "fireworks", "extra_headers", "HTTP-Referer"]), true);
+      doc.deleteIn(["providers", "fireworks", "extra_headers", "HTTP-Referer"]);
+      if (editBackend) {
+        doc.setIn(["terminal", "backend"], "docker");
+      }
+      await writeFile(configPath, doc.toString({ flowCollectionPadding: false }));
+    };
+
+    for (const order of ["default-then-custom", "custom-then-default"]) {
+      await withTempHome(`hermes-cli-off-strip-referer-${order}-`, async (home) => {
+        const paths = await seed(home, { env: originalEnv });
+        const plugin = pluginPaths(paths.configPath);
+        const customDataDir = path.join(home, "other");
+        await mkdir(plugin.dir, { recursive: true });
+        await writeFile(plugin.init, userPlugin);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+        const firstArgs = order === "default-then-custom"
+          ? ["hermes", "on", "--skip-install-check"]
+          : ["hermes", "on", "--skip-install-check", "--data-dir", customDataDir];
+        const secondArgs = order === "default-then-custom"
+          ? ["hermes", "on", "--skip-install-check", "--data-dir", customDataDir]
+          : ["hermes", "on", "--skip-install-check"];
+
+        const firstOn = await runFireconnect(firstArgs, env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+        assert.notEqual(await readFile(plugin.init, "utf8"), userPlugin);
+        assert.match(await readFile(paths.envPath, "utf8"), /FIREWORKS_API_KEY=/);
+
+        await stripReferer(paths.configPath);
+
+        const secondOn = await runFireconnect(secondArgs, env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+
+        const originalDir = order === "default-then-custom" ? paths.dataDir : customDataDir;
+        const switchedDir = order === "default-then-custom" ? customDataDir : paths.dataDir;
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: originalDir }), "exact");
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: switchedDir }), "matching");
+
+        const off = await runFireconnect(["hermes", "off"], env);
+        assert.equal(off.code, 0, off.stderr);
+        assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+        assert.equal(await exists(plugin.manifest), false);
+        const restoredConfig = await readFile(paths.configPath, "utf8");
+        assert.equal(restoredConfig, ORIGINAL_CONFIG);
+        const parsed = parse(restoredConfig);
+        assert.equal(parsed.model.provider, "openrouter");
+        assert.equal(parsed.model.default, "anthropic/claude-sonnet-4");
+        assert.equal(parsed.providers, undefined);
+        assert.equal(await readFile(paths.envPath, "utf8"), originalEnv);
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+        assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+      });
+    }
+
+    await withTempHome("hermes-cli-off-strip-referer-with-edit-", async (home) => {
+      const paths = await seed(home, { env: originalEnv });
+      const plugin = pluginPaths(paths.configPath);
+      const customDataDir = path.join(home, "other");
+      await mkdir(plugin.dir, { recursive: true });
+      await writeFile(plugin.init, userPlugin);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+      assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check"], env)).code, 0);
+
+      await stripReferer(paths.configPath, { editBackend: true });
+
+      const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "snapshot");
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "matching");
+
+      const off = await runFireconnect(["hermes", "off", "--data-dir", customDataDir], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+      assert.equal(await exists(plugin.manifest), false);
+      const parsed = parse(await readFile(paths.configPath, "utf8"));
+      assert.equal(parsed.terminal.backend, "docker");
+      assert.equal(parsed.model.provider, "openrouter");
+      assert.equal(parsed.model.default, "anthropic/claude-sonnet-4");
+      assert.equal(parsed.providers, undefined);
+      assert.equal(await readFile(paths.envPath, "utf8"), originalEnv);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+      assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+    });
+  });
+
+  it("preserves original Hermes plugin, removes Nexus .env key, and keeps provider edit after switching model.provider and backup dir", async () => {
+    const userPlugin = "# user's own fireworks provider plugin before provider switch\nCUSTOM_PLUGIN = 4\n";
+    const initialConfig = [
+      "# initial provider before switch",
+      "model:",
+      "  provider: anthropic",
+      "  default: claude-sonnet-4",
+      "terminal:",
+      "  backend: local",
+      "",
+    ].join("\n");
+
+    for (const order of ["default-then-custom", "custom-then-default"]) {
+      for (const initialEnv of [null, "OPENROUTER_API_KEY=sk-or\n"]) {
+        await withTempHome(`hermes-cli-provider-switch-${order}-${initialEnv ? "env" : "noenv"}-`, async (home) => {
+          const paths = await seed(home, { config: initialConfig, env: initialEnv });
+          const plugin = pluginPaths(paths.configPath);
+          const customDataDir = path.join(home, "other");
+          await mkdir(plugin.dir, { recursive: true });
+          await writeFile(plugin.init, userPlugin);
+
+          const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+          assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+          const firstArgs = order === "default-then-custom"
+            ? ["hermes", "on", "--skip-install-check"]
+            : ["hermes", "on", "--skip-install-check", "--data-dir", customDataDir];
+          const secondArgs = order === "default-then-custom"
+            ? ["hermes", "on", "--skip-install-check", "--data-dir", customDataDir]
+            : ["hermes", "on", "--skip-install-check"];
+
+          const firstOn = await runFireconnect(firstArgs, env);
+          assert.equal(firstOn.code, 0, firstOn.stderr);
+          assert.notEqual(await readFile(plugin.init, "utf8"), userPlugin);
+          assert.match(await readFile(paths.envPath, "utf8"), /FIREWORKS_API_KEY=/);
+
+          const switched = (await readFile(paths.configPath, "utf8")).replace(/^  provider: fireworks$/m, "  provider: openrouter");
+          assert.notEqual(switched, await readFile(paths.configPath, "utf8"));
+          await writeFile(paths.configPath, switched);
+
+          const secondOn = await runFireconnect(secondArgs, env);
+          assert.equal(secondOn.code, 0, secondOn.stderr);
+
+          const off = await runFireconnect(["hermes", "off"], env);
+          assert.equal(off.code, 0, off.stderr);
+          assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+          assert.equal(await exists(plugin.manifest), false);
+
+          const restored = parse(await readFile(paths.configPath, "utf8"));
+          assert.equal(restored.model.provider, "openrouter");
+          assert.equal(restored.providers, undefined);
+          assert.equal(restored.model_aliases, undefined);
+
+          if (initialEnv === null) {
+            assert.equal(await exists(paths.envPath), false);
+          } else {
+            assert.equal(await readFile(paths.envPath, "utf8"), initialEnv);
+          }
+          assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+          assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+          assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+        });
+      }
+    }
+  });
+
+  it("does not snapshot Nexus-managed plugin or .env after provider switch even if the prior backup is gone", async () => {
+    await withTempHome("hermes-provider-switch-no-backup-", async (home) => {
+      const paths = await seed(home, { env: "OPENROUTER_API_KEY=sk-or\n" });
+      await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
+
+      const switched = (await readFile(paths.configPath, "utf8")).replace(/^  provider: fireworks$/m, "  provider: openrouter");
+      await writeFile(paths.configPath, switched);
+      await unlink(hermesBackupPath(paths.dataDir, paths.configPath));
+
+      await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
+      await disableHermesFireworks(paths);
+
+      const restored = parse(await readFile(paths.configPath, "utf8"));
+      assert.equal(restored.model.provider, "openrouter");
+      assert.equal(restored.providers, undefined);
+      assert.equal(restored.model_aliases, undefined);
+      assert.equal(await exists(pluginPaths(paths.configPath).init), false);
+      assert.equal(await readFile(paths.envPath, "utf8"), "OPENROUTER_API_KEY=sk-or\n");
+    });
+  });
+
+  it("preserves unrelated .env edits on off when carrying a Hermes snapshot after deleting config.yaml", async () => {
+    for (const initialEnv of [null, "OPENROUTER_API_KEY=sk-or\n", ORIGINAL_ENV]) {
+      await withTempHome(`hermes-cli-carry-env-edit-${initialEnv ? "with-env" : "no-env"}-`, async (home) => {
+        const paths = await seed(home, { env: initialEnv });
+        const customDataDir = path.join(home, "other");
+        const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+        const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+
+        await writeFile(paths.envPath, `${await readFile(paths.envPath, "utf8")}NEW_SETTING=on\n`);
+        await unlink(paths.configPath);
+
+        const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+
+        const carriedBackup = JSON.parse(await readFile(hermesBackupPath(customDataDir, paths.configPath), "utf8"));
+        assert.equal(carriedBackup.written.env, undefined);
+
+        const off = await runFireconnect(["hermes", "off"], env);
+        assert.equal(off.code, 0, off.stderr);
+        assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
+
+        const finalEnv = await readFile(paths.envPath, "utf8");
+        assert.match(finalEnv, /^NEW_SETTING=on$/m);
+        if (initialEnv === ORIGINAL_ENV) {
+          assert.match(finalEnv, /^FIREWORKS_API_KEY=fw_original$/m);
+          assert.doesNotMatch(finalEnv, new RegExp(KEY));
+        } else {
+          assert.doesNotMatch(finalEnv, /^FIREWORKS_API_KEY=/m);
+        }
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: customDataDir }), "none");
+      });
+    }
+  });
+
+  it("omits written.env when carriedBackup lacks written.env and .env differs from envSnapshot", async () => {
+    await withTempHome("hermes-carry-missing-written-env-", async (home) => {
+      const paths = await seed(home, { env: "OPENROUTER_API_KEY=sk-or\n" });
+      const customDataDir = path.join(home, "other");
+      await enableHermesFireworks({ ...paths, effectiveApiKey: KEY, headers: TELEMETRY });
+      const sourceBackup = JSON.parse(await readFile(hermesBackupPath(paths.dataDir, paths.configPath), "utf8"));
+      delete sourceBackup.written.env;
+
+      await writeFile(paths.envPath, `${await readFile(paths.envPath, "utf8")}NEW_SETTING=on\n`);
+      await unlink(paths.configPath);
+
+      await enableHermesFireworks({
+        configPath: paths.configPath,
+        dataDir: customDataDir,
+        effectiveApiKey: KEY,
+        headers: TELEMETRY,
+        carriedBackup: sourceBackup,
+      });
+
+      const writtenBackup = JSON.parse(await readFile(hermesBackupPath(customDataDir, paths.configPath), "utf8"));
+      assert.equal(writtenBackup.written.env, undefined);
+
+      await disableHermesFireworks({ configPath: paths.configPath, dataDir: customDataDir });
+      assert.equal(await readFile(paths.configPath, "utf8"), ORIGINAL_CONFIG);
+      const finalEnv = await readFile(paths.envPath, "utf8");
+      assert.match(finalEnv, /^OPENROUTER_API_KEY=sk-or$/m);
+      assert.match(finalEnv, /^NEW_SETTING=on$/m);
+      assert.doesNotMatch(finalEnv, /^FIREWORKS_API_KEY=/m);
+    });
+  });
+
+  it("blocks plain hermes on without writing or snapshotting when config.yaml is present and a same-config backup in an old --data-dir is unreadable", async () => {
+    const canChmodUnreadable = !IS_WINDOWS && process.getuid?.() !== 0;
+    const failureMode = canChmodUnreadable ? "chmod" : "truncate";
+    const userPlugin = "# user's own fireworks provider plugin before unreadable backup\nCUSTOM_PLUGIN = 5\n";
+    const originalEnv = "OPENROUTER_API_KEY=sk-or\n";
+
+    await withTempHome("hermes-cli-config-present-unreadable-backup-", async (home) => {
+      const paths = await seed(home, { env: originalEnv });
+      const plugin = pluginPaths(paths.configPath);
+      const oldDataDir = path.join(home, "old-data-dir");
+      await mkdir(plugin.dir, { recursive: true });
+      await writeFile(plugin.init, userPlugin);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", oldDataDir], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+
+      const switchedConfig = (await readFile(paths.configPath, "utf8"))
+        .replace(/^  provider: fireworks$/m, "  provider: openrouter");
+      assert.notEqual(switchedConfig, await readFile(paths.configPath, "utf8"));
+      await writeFile(paths.configPath, switchedConfig);
+      const envBefore = await readFile(paths.envPath, "utf8");
+      const pluginBefore = await readFile(plugin.init, "utf8");
+
+      const oldBackupFile = hermesBackupPath(oldDataDir, paths.configPath);
+      const defaultBackupFile = hermesBackupPath(paths.dataDir, paths.configPath);
+      const originalBackupRaw = await readFile(oldBackupFile, "utf8");
+
+      try {
+        if (failureMode === "chmod") {
+          await chmod(oldBackupFile, 0o000);
+        } else {
+          await writeFile(oldBackupFile, "{", { mode: 0o600 });
+        }
+
+        const blockedOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+        assert.notEqual(blockedOn.code, 0);
+        assert.match(blockedOn.stderr, /Couldn't verify Hermes Agent's existing backup.*has an existing Nexus backup/);
+        assert.equal(await readFile(paths.configPath, "utf8"), switchedConfig);
+        assert.equal(await readFile(paths.envPath, "utf8"), envBefore);
+        assert.equal(await readFile(plugin.init, "utf8"), pluginBefore);
+        assert.equal(await exists(defaultBackupFile), false);
+        assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "none");
+        assert.equal(await exists(oldBackupFile), true);
+        assert.deepEqual((await readGlobalConfig(home)).harnesses.hermes.customPaths, [{ dataDir: oldDataDir }]);
+      } finally {
+        if (failureMode === "chmod") {
+          await chmod(oldBackupFile, 0o600).catch(() => {});
+        } else {
+          await writeFile(oldBackupFile, originalBackupRaw, { mode: 0o600 }).catch(() => {});
+        }
+      }
+
+      const recoveredOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+      assert.equal(recoveredOn.code, 0, recoveredOn.stderr);
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: paths.dataDir }), "exact");
+      assert.equal(await inspectHermesBackup({ configPath: paths.configPath, dataDir: oldDataDir }), "none");
+
+      const off = await runFireconnect(["hermes", "off"], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(plugin.init, "utf8"), userPlugin);
+      assert.equal(await exists(plugin.manifest), false);
+      assert.equal(await readFile(paths.envPath, "utf8"), originalEnv);
+      const restored = parse(await readFile(paths.configPath, "utf8"));
+      assert.equal(restored.model.provider, "openrouter");
+      assert.equal(restored.providers, undefined);
+      assert.equal(restored.model_aliases, undefined);
+    });
+  });
+
+  it("does not block plain hermes on when an unreadable backup belongs to a different config.yaml", async () => {
+    const canChmodUnreadable = !IS_WINDOWS && process.getuid?.() !== 0;
+    const failureMode = canChmodUnreadable ? "chmod" : "truncate";
+
+    await withTempHome("hermes-cli-unrelated-config-unreadable-backup-", async (home) => {
+      await seed(home);
+      const otherConfigPath = path.join(home, "other-hermes", "config.yaml");
+      const otherDataDir = path.join(home, "other-data-dir");
+      await mkdir(path.dirname(otherConfigPath), { recursive: true });
+      await writeFile(otherConfigPath, ORIGINAL_CONFIG);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      const otherOn = await runFireconnect(
+        ["hermes", "on", "--skip-install-check", "--config-path", otherConfigPath, "--data-dir", otherDataDir],
+        env,
+      );
+      assert.equal(otherOn.code, 0, otherOn.stderr);
+
+      const otherBackupFile = hermesBackupPath(otherDataDir, otherConfigPath);
+      const originalBackupRaw = await readFile(otherBackupFile, "utf8");
+      try {
+        if (failureMode === "chmod") {
+          await chmod(otherBackupFile, 0o000);
+        } else {
+          await writeFile(otherBackupFile, "{", { mode: 0o600 });
+        }
+
+        const defaultOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+        assert.equal(defaultOn.code, 0, defaultOn.stderr);
+      } finally {
+        if (failureMode === "chmod") {
+          await chmod(otherBackupFile, 0o600).catch(() => {});
+        } else {
+          await writeFile(otherBackupFile, originalBackupRaw, { mode: 0o600 }).catch(() => {});
+        }
+      }
     });
   });
 });

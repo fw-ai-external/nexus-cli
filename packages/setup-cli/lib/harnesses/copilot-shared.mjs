@@ -10,10 +10,9 @@ import { autoDisplayName, prettyModelName } from "../fireworks/models.mjs";
 import { isAutoModelId, resolveFireworksCatalog } from "../fireworks/model-specs.mjs";
 
 /**
- * Model selection shared by the two GitHub Copilot harnesses. `copilot-app`
- * (desktop, ~/.copilot/data.db) and `copilot-cli` (~/.copilot/providers.json)
- * share no config format, but offer the same Fireworks models with the same
- * capabilities.
+ * `copilot-app` (desktop, ~/.copilot/data.db) and `copilot-cli`
+ * (~/.copilot/providers.json) share no config format, but offer the same
+ * Fireworks models with the same capabilities.
  */
 
 export const COPILOT_FIREWORKS_BASE_URL = FIREWORKS_OPENAI_BASE_URL;
@@ -33,17 +32,12 @@ export const COPILOT_FIREWORKS_BASE_URL = FIREWORKS_OPENAI_BASE_URL;
  */
 const COPILOT_REASONING_EFFORTS = ALL_REASONING_EFFORTS;
 
-/**
- * Default model id both harnesses register.
- * @returns {string}
- */
+/** @returns {string} */
 export function defaultCopilotModelId() {
   return fullFireworksResourceId(defaultMainModel());
 }
 
 /**
- * Resolve a user-supplied `--model` for `on`: normalize Fireworks refs,
- * falling back to the default.
  * @param {string | undefined} modelId
  * @returns {string}
  */
@@ -52,9 +46,8 @@ export function resolveCopilotModelId(modelId) {
 }
 
 /**
- * Describe each model once, from the serverless catalog, for whichever
- * harness is writing. Each consumer takes the fields its format supports:
- * the desktop schema has no vision column.
+ * Each consumer takes the fields its format supports: the desktop schema has
+ * no vision column.
  *
  * @param {string[]} modelIds  short Fireworks refs
  * @returns {Array<{ id: string, displayName: string, maxPromptTokens: number|null, maxOutputTokens: number|null, vision: boolean }>}
@@ -72,16 +65,13 @@ export function describeCopilotModels(modelIds) {
   });
 }
 
-/** Dedupe + normalize a model list to short refs, dropping empties. */
 export function copilotModelIds(ids) {
   return [...new Set(ids.map((id) => shortFireworksModelRef(id)).filter(Boolean))];
 }
 
 /**
- * Model rows for the desktop app's provider_models table: the shared
- * description plus the wire id and reasoning-effort menu the app schema
- * requires (without them the picker hides the context readout and the
- * effort control).
+ * The desktop app's schema requires the wire id and reasoning-effort menu:
+ * without them the picker hides the context readout and the effort control.
  *
  * @param {string[]} modelIds  short Fireworks refs
  */

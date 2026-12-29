@@ -19,12 +19,12 @@
  */
 import process from "node:process";
 import os from "node:os";
-import { harnessCommandEnv, resolveHarnessCommandAsync } from "../../harness/detect.mjs";
+import { harnessCommandEnv, isAbsoluteHarnessCommand, resolveHarnessCommandAsync } from "../../harness/detect.mjs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { constants } from "node:fs";
-import { cp, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import {
   assertResolvedKeyNotRejected,
   keyStoreUnreadableError,
@@ -52,12 +52,424 @@ import { isLoopbackHostname } from "../../system/loopback.mjs";
 const SHIM_DEFAULT_PORT = 8799;
 const SHIM_LABEL = SHIM_AGENT_LABEL;
 const MAX_DESKTOP_PROFILE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_FETCH = globalThis.fetch;
+const PROFILE_STATE_LOCK_STALE_MS = 60_000;
+const PROFILE_STATE_LOCK_HEARTBEAT_MS = 10_000;
+const PROFILE_STATE_LOCK_CLAIM_STALE_MS = 5_000;
+const PROFILE_STATE_LOCK_WAIT_MS = 25_000;
+const PROFILE_STATE_LOCK_RETRY_MS = 15;
+const PROFILE_STATE_LOCK_FUTURE_SKEW_MS = 60_000;
+const PROFILE_STATE_LOCK_MAX_BYTES = 2048;
 
 export function shimStatePath(home) {
   return path.join(claudeDesktopDataDir(home), "shim-state.json");
 }
 function profileStatePath(home) {
   return path.join(claudeDesktopDataDir(home), "profile-state.json");
+}
+function profileStateLockPath(home) {
+  return path.join(claudeDesktopDataDir(home), "profile-state.json.lock");
+}
+
+async function readBoundedProfileLockJson(lockPath) {
+  let handle;
+  try {
+    const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+    if (!noFollow) {
+      const info = await lstat(lockPath);
+      if (info.isSymbolicLink() || !info.isFile()) return null;
+    }
+    const flags = constants.O_RDONLY
+      | (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0))
+      | noFollow;
+    handle = await open(lockPath, flags);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > PROFILE_STATE_LOCK_MAX_BYTES) return null;
+    const buf = Buffer.allocUnsafe(PROFILE_STATE_LOCK_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buf, 0, PROFILE_STATE_LOCK_MAX_BYTES + 1, 0);
+    if (bytesRead > PROFILE_STATE_LOCK_MAX_BYTES) return null;
+    const parsed = JSON.parse(buf.subarray(0, bytesRead).toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+function defaultIsPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === "ESRCH") return false;
+    if (error?.code === "EPERM") return true;
+    return null;
+  }
+}
+
+function isProfileLockStale(
+  info,
+  parsed,
+  clockMs,
+  staleMs,
+  {
+    isPidAlive = defaultIsPidAlive,
+    hostname = os.hostname(),
+    clockIsWall = false,
+  } = {},
+) {
+  const updatedAt = typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && parsed.updatedAt > 0
+    ? parsed.updatedAt
+    : 0;
+  const createdAt = typeof parsed?.createdAt === "number" && Number.isFinite(parsed.createdAt) && parsed.createdAt > 0
+    ? parsed.createdAt
+    : 0;
+  const refTs = updatedAt || createdAt || info.mtimeMs;
+  const sameHost = !parsed?.host || parsed.host === hostname;
+  const pid = sameHost && Number.isInteger(parsed?.pid) && parsed.pid > 0 ? parsed.pid : null;
+  if (pid !== null) {
+    const alive = isPidAlive(pid);
+    if (alive === false) return true;
+    if (alive === true) {
+      // A lock written before the current boot can only match a recycled PID.
+      if (clockIsWall && refTs > 0) {
+        const bootAt = clockMs - os.uptime() * 1000;
+        if (refTs < bootAt - PROFILE_STATE_LOCK_FUTURE_SKEW_MS) return true;
+      }
+      return false;
+    }
+  }
+  if (!(refTs > 0)) return false;
+  return (clockMs - refTs >= staleMs) || (refTs - clockMs > PROFILE_STATE_LOCK_FUTURE_SKEW_MS);
+}
+
+function staleLockFingerprint(info, parsed) {
+  const token = typeof parsed?.token === "string" && parsed.token ? parsed.token : "";
+  const id = token
+    ? `t:${token}`
+    : `i:${info.dev}:${info.ino}:${Math.trunc(info.mtimeMs)}:${info.size}`;
+  return createHash("sha256").update(id).digest("hex").slice(0, 24);
+}
+
+function profileLockClaimPath(lockPath, fingerprint) {
+  return `${lockPath}.reclaim.${fingerprint}`;
+}
+
+async function createLockFileAtomic(filePath, payload) {
+  const body = `${JSON.stringify(payload)}\n`;
+  if (process.platform !== "win32") {
+    const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+    let handle;
+    try {
+      handle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      await handle.writeFile(body, "utf8");
+      await handle.close();
+      handle = null;
+      try {
+        await link(tmpPath, filePath);
+        return true;
+      } catch (error) {
+        if (error?.code === "EEXIST") return false;
+        if (error?.code !== "EPERM" && error?.code !== "EXDEV" && error?.code !== "ENOSYS" && error?.code !== "ENOTSUP") {
+          throw error;
+        }
+      }
+    } finally {
+      await handle?.close().catch(() => {});
+      await unlink(tmpPath).catch(() => {});
+    }
+  }
+  const openFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
+    | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW);
+  let handle;
+  let created = false;
+  try {
+    handle = await open(filePath, openFlags, 0o600);
+    created = true;
+    await handle.writeFile(body, "utf8");
+    await handle.close();
+    handle = null;
+    return true;
+  } catch (error) {
+    await handle?.close().catch(() => {});
+    if (created) {
+      await unlink(filePath).catch(() => {});
+      throw error;
+    }
+    if (error?.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+async function replaceLockFileAtomic(targetPath, payload) {
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  const openFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
+    | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW);
+  let handle;
+  let renamed = false;
+  try {
+    handle = await open(tmpPath, openFlags, 0o600);
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
+    await handle.close();
+    handle = null;
+    await rename(tmpPath, targetPath);
+    renamed = true;
+  } finally {
+    await handle?.close().catch(() => {});
+    if (!renamed) await unlink(tmpPath).catch(() => {});
+  }
+}
+
+async function releaseClaimLock(claimPath, claimToken) {
+  try {
+    const info = await lstat(claimPath);
+    if (info.isSymbolicLink() || !info.isFile()) return;
+    const parsed = await readBoundedProfileLockJson(claimPath);
+    if (parsed?.token !== claimToken) return;
+    await unlink(claimPath);
+  } catch {
+    // Claim may already have been removed.
+  }
+}
+
+async function acquireProfileLockClaim(lockPath, claimPath, ownerToken, opts, depth = 0) {
+  const now = opts.clock();
+  const claimPayload = {
+    token: `${ownerToken}-c${depth}-${randomBytes(4).toString("hex")}`,
+    pid: process.pid,
+    host: opts.hostname,
+    createdAt: now,
+    updatedAt: now,
+  };
+  if (await createLockFileAtomic(claimPath, claimPayload)) return claimPayload.token;
+  if (depth >= 2) return null;
+
+  const info = await lstat(claimPath).catch(() => null);
+  if (!info) {
+    return (await createLockFileAtomic(claimPath, claimPayload)) ? claimPayload.token : null;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error(`Refusing to use non-regular profile lockfile: ${claimPath}`);
+  }
+  const parsed = await readBoundedProfileLockJson(claimPath);
+  const claimStaleMs = Math.min(opts.staleMs, PROFILE_STATE_LOCK_CLAIM_STALE_MS);
+  if (!isProfileLockStale(info, parsed, opts.clock(), claimStaleMs, opts)) return null;
+
+  const expectedFp = staleLockFingerprint(info, parsed);
+  const subClaimPath = profileLockClaimPath(lockPath, expectedFp);
+  if (subClaimPath === claimPath) return null;
+  const subToken = await acquireProfileLockClaim(lockPath, subClaimPath, ownerToken, opts, depth + 1);
+  if (!subToken) return null;
+  try {
+    if (!isProfileLockStale(info, parsed, opts.clock(), claimStaleMs, opts)) return null;
+    const currentInfo = await lstat(claimPath).catch(() => null);
+    if (!currentInfo) {
+      return (await createLockFileAtomic(claimPath, claimPayload)) ? claimPayload.token : null;
+    }
+    if (currentInfo.isSymbolicLink() || !currentInfo.isFile()) {
+      throw new Error(`Refusing to use non-regular profile lockfile: ${claimPath}`);
+    }
+    const currentParsed = await readBoundedProfileLockJson(claimPath);
+    if (staleLockFingerprint(currentInfo, currentParsed) !== expectedFp) return null;
+    if (!isProfileLockStale(currentInfo, currentParsed, opts.clock(), claimStaleMs, opts)) return null;
+    await replaceLockFileAtomic(claimPath, claimPayload);
+    return claimPayload.token;
+  } catch (error) {
+    if (error?.message?.startsWith("Refusing to use non-regular profile lockfile:")) throw error;
+    return null;
+  } finally {
+    await releaseClaimLock(subClaimPath, subToken);
+  }
+}
+
+async function refreshProfileStateLock(lockPath, { token, pid, host, createdAt, isStopped }, opts) {
+  if (isStopped()) return;
+  const initialInfo = await lstat(lockPath).catch(() => null);
+  if (!initialInfo || initialInfo.isSymbolicLink() || !initialInfo.isFile()) return;
+  const initialParsed = await readBoundedProfileLockJson(lockPath);
+  if (initialParsed?.token !== token) return;
+
+  const claimPath = profileLockClaimPath(lockPath, staleLockFingerprint(initialInfo, initialParsed));
+  const claimToken = await acquireProfileLockClaim(lockPath, claimPath, token, opts);
+  if (!claimToken) return;
+  try {
+    if (isStopped()) return;
+    const info = await lstat(lockPath).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isFile()) return;
+    const parsed = await readBoundedProfileLockJson(lockPath);
+    if (parsed?.token !== token) return;
+    await replaceLockFileAtomic(lockPath, { token, pid, host, createdAt, updatedAt: opts.clock() });
+  } finally {
+    await releaseClaimLock(claimPath, claimToken);
+  }
+}
+
+async function releaseProfileStateLock(lockPath, token, opts) {
+  try {
+    const initialInfo = await lstat(lockPath).catch(() => null);
+    if (!initialInfo || initialInfo.isSymbolicLink() || !initialInfo.isFile()) return;
+    const initialParsed = await readBoundedProfileLockJson(lockPath);
+    if (initialParsed?.token !== token) return;
+
+    const claimPath = profileLockClaimPath(lockPath, staleLockFingerprint(initialInfo, initialParsed));
+    let claimToken = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      claimToken = await acquireProfileLockClaim(lockPath, claimPath, token, opts);
+      if (claimToken) break;
+      const check = await readBoundedProfileLockJson(lockPath);
+      if (check?.token !== token) return;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(5, opts.retryMs))));
+    }
+    if (!claimToken) return;
+    try {
+      const info = await lstat(lockPath).catch(() => null);
+      if (!info || info.isSymbolicLink() || !info.isFile()) return;
+      const parsed = await readBoundedProfileLockJson(lockPath);
+      if (parsed?.token !== token) return;
+      await unlink(lockPath);
+    } finally {
+      await releaseClaimLock(claimPath, claimToken);
+    }
+  } catch {
+    // Lock may already have been released or reclaimed after staleness.
+  }
+}
+
+async function tryReclaimStaleProfileLock(lockPath, observedInfo, observedParsed, myPayload, opts) {
+  const expectedFp = staleLockFingerprint(observedInfo, observedParsed);
+  const claimPath = profileLockClaimPath(lockPath, expectedFp);
+  const claimToken = await acquireProfileLockClaim(lockPath, claimPath, myPayload.token, opts);
+  if (!claimToken) return { acquired: false, retryImmediately: false };
+  try {
+    // Observe dead PID before re-reading lockPath so an exiting owner cannot
+    // unlink and let a third caller take lockPath between stat and replace.
+    if (!isProfileLockStale(observedInfo, observedParsed, opts.clock(), opts.staleMs, opts)) {
+      return { acquired: false, retryImmediately: false };
+    }
+    const currentInfo = await lstat(lockPath).catch(() => null);
+    if (!currentInfo) return { acquired: false, retryImmediately: true };
+    if (currentInfo.isSymbolicLink() || !currentInfo.isFile()) {
+      throw new Error(`Refusing to use non-regular profile lockfile: ${lockPath}`);
+    }
+    const currentParsed = await readBoundedProfileLockJson(lockPath);
+    if (staleLockFingerprint(currentInfo, currentParsed) !== expectedFp) {
+      return { acquired: false, retryImmediately: false };
+    }
+    if (!isProfileLockStale(currentInfo, currentParsed, opts.clock(), opts.staleMs, opts)) {
+      return { acquired: false, retryImmediately: false };
+    }
+    const acquiredAt = opts.clock();
+    await replaceLockFileAtomic(lockPath, { ...myPayload, createdAt: acquiredAt, updatedAt: acquiredAt });
+    return { acquired: true, acquiredAt };
+  } catch (error) {
+    if (error?.message?.startsWith("Refusing to use non-regular profile lockfile:")) throw error;
+    return { acquired: false, retryImmediately: false };
+  } finally {
+    await releaseClaimLock(claimPath, claimToken);
+  }
+}
+
+export async function withProfileStateLock(
+  home,
+  fn,
+  {
+    clock = Date.now,
+    staleMs = PROFILE_STATE_LOCK_STALE_MS,
+    heartbeatMs,
+    waitMs = PROFILE_STATE_LOCK_WAIT_MS,
+    retryMs = PROFILE_STATE_LOCK_RETRY_MS,
+    isPidAlive = defaultIsPidAlive,
+    hostname = os.hostname(),
+    onBeforeReclaim,
+  } = {},
+) {
+  const lockPath = profileStateLockPath(home);
+  const existing = await lstat(lockPath).catch(() => null);
+  if (existing?.isSymbolicLink() || (existing && !existing.isFile())) {
+    throw new Error(`Refusing to use non-regular profile lockfile: ${lockPath}`);
+  }
+  ensurePrivateParent(lockPath);
+
+  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  const lockOpts = {
+    clock,
+    staleMs,
+    retryMs,
+    isPidAlive,
+    hostname,
+    clockIsWall: clock === Date.now,
+  };
+  const deadline = clock() + Math.max(0, waitMs);
+  const maxAttempts = Math.max(1, Math.ceil(Math.max(1, waitMs) / Math.max(1, retryMs)) + 8);
+  let acquired = false;
+  let acquiredAt = 0;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const now = clock();
+    const payload = { token, pid: process.pid, host: hostname, createdAt: now, updatedAt: now };
+    if (await createLockFileAtomic(lockPath, payload)) {
+      acquired = true;
+      acquiredAt = now;
+      break;
+    }
+    const info = await lstat(lockPath).catch(() => null);
+    if (!info) continue;
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error(`Refusing to use non-regular profile lockfile: ${lockPath}`);
+    }
+    const parsed = await readBoundedProfileLockJson(lockPath);
+    if (isProfileLockStale(info, parsed, clock(), staleMs, lockOpts)) {
+      if (typeof onBeforeReclaim === "function") {
+        await onBeforeReclaim({ lockPath, info, parsed });
+      }
+      const reclaimed = await tryReclaimStaleProfileLock(lockPath, info, parsed, payload, lockOpts);
+      if (reclaimed.acquired) {
+        acquired = true;
+        acquiredAt = reclaimed.acquiredAt;
+        break;
+      }
+      if (reclaimed.retryImmediately) continue;
+    }
+    if (clock() >= deadline) {
+      throw new Error(`Timed out waiting for profile lock: ${lockPath}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryMs));
+  }
+  if (!acquired) {
+    throw new Error(`Timed out waiting for profile lock: ${lockPath}`);
+  }
+
+  const effectiveHeartbeatMs = heartbeatMs !== undefined
+    ? heartbeatMs
+    : (staleMs > 0 ? Math.max(5, Math.min(PROFILE_STATE_LOCK_HEARTBEAT_MS, Math.floor(staleMs / 3))) : 0);
+  let heartbeatStopped = false;
+  let heartbeatInFlight = null;
+  const heartbeatTimer = effectiveHeartbeatMs > 0
+    ? setInterval(() => {
+        if (heartbeatStopped || heartbeatInFlight) return;
+        heartbeatInFlight = refreshProfileStateLock(
+          lockPath,
+          { token, pid: process.pid, host: hostname, createdAt: acquiredAt, isStopped: () => heartbeatStopped },
+          lockOpts,
+        )
+          .catch(() => {})
+          .finally(() => {
+            heartbeatInFlight = null;
+          });
+      }, effectiveHeartbeatMs)
+    : null;
+  heartbeatTimer?.unref?.();
+
+  try {
+    return await fn();
+  } finally {
+    heartbeatStopped = true;
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (heartbeatInFlight) await heartbeatInFlight;
+    await releaseProfileStateLock(lockPath, token, lockOpts);
+  }
 }
 /** The owned shim service definition (launchd plist or systemd user unit). */
 export function shimServicePath(home) {
@@ -235,12 +647,19 @@ function skippedReason(entry, excluded) {
   return "requires claude.ai account";
 }
 
+export const RETAINED_CONNECTORS_LABEL =
+  "Retained (unverified — org registry unavailable; run `nexus claude-desktop mcp sync` once available)";
+
 /** Canonical report lines for `mcp sync` and `on`. */
-export function syncReportLines({ migrated = [], skipped = [] } = {}) {
+export function syncReportLines({ migrated = [], retained = [], skipped = [] } = {}) {
   const lines = [];
   if (migrated.length) {
     lines.push("  Migrated:");
     for (const e of migrated) lines.push(`    ${e.name}`);
+  }
+  if (retained.length) {
+    lines.push(`  ${RETAINED_CONNECTORS_LABEL}:`);
+    for (const e of retained) lines.push(`    ${e.name}`);
   }
   if (skipped.length) {
     lines.push("  Not migrated:");
@@ -306,10 +725,28 @@ export function parseClaudeMcpList(stdout) {
  * Backup source: the org's full claude.ai connector registry, via the Claude
  * Code CLI when it is installed. Env auth (ANTHROPIC_API_KEY and friends) and
  * user settings are excluded because either one hides claude.ai connectors.
- * Bounded by a timeout; any failure yields [] so sync still completes.
+ * Bounded by a timeout; rejects on failure (including when the claude CLI is
+ * missing). `syncProfileConnectors` catches rejections, records
+ * `registryRead: false`, and preserves existing connectors.
  */
-export async function listOrgConnectorsViaClaudeCli({ timeoutMs = 90_000, home = os.homedir() } = {}) {
+export async function listOrgConnectorsViaClaudeCli({
+  timeoutMs = 90_000,
+  home = os.homedir(),
+  resolveCommand = resolveHarnessCommandAsync,
+} = {}) {
   if (process.env.NEXUS_TEST === "1") return [];
+  let resolvedHome = home;
+  if (!resolvedHome) {
+    try {
+      resolvedHome = os.homedir();
+    } catch {
+      resolvedHome = "";
+    }
+  }
+  const bin = await resolveCommand("claude", resolvedHome);
+  if (!isAbsoluteHarnessCommand(bin)) {
+    throw new Error("claude mcp list failed: claude CLI not found");
+  }
   const { execFile } = await import("node:child_process");
   const env = { ...process.env };
   for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"]) delete env[name];
@@ -318,12 +755,15 @@ export async function listOrgConnectorsViaClaudeCli({ timeoutMs = 90_000, home =
   const { tmpdir } = await import("node:os");
   const cwd = await mkdtemp(path.join(tmpdir(), "nexus-mcp-list-"));
   try {
-    const bin = await resolveHarnessCommandAsync("claude", home) || "claude";
     return await new Promise((resolve, reject) => {
       execFile(bin, ["--setting-sources", "project,local", "mcp", "list"], {
-        env: harnessCommandEnv(bin, env), cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
+        env: harnessCommandEnv(bin, env, process.platform, { home: resolvedHome }),
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
       }, (error, stdout) => {
-        if (error && !stdout) reject(new Error(`claude mcp list failed: ${error.message}`));
+        if (error) reject(new Error(`claude mcp list failed: ${error.message}`));
         else resolve(parseClaudeMcpList(stdout));
       });
     });
@@ -347,13 +787,39 @@ async function requireEnabledProfile(home) {
   return { state, profilePath, profile };
 }
 
-async function setConnectorExcluded(home, name, excluded) {
+async function setConnectorExcluded(home, name, excluded, { activeServers, updateListed = true } = {}) {
   const state = await readProfileState(home);
   if (!state) return;
   const key = connectorSlug(name);
-  const set = new Set(Array.isArray(state.excludedConnectors) ? state.excludedConnectors : []);
-  if (excluded) set.add(key); else set.delete(key);
-  state.excludedConnectors = [...set].sort();
+  const keyStillActive = Boolean(key) && Array.isArray(activeServers)
+    && activeServers.some((entry) => entry?.name === key);
+  const prevExcluded = Array.isArray(state.excludedConnectors) ? state.excludedConnectors : [];
+  const set = new Set(prevExcluded);
+  if (key) {
+    if (excluded) {
+      if (!keyStillActive) set.add(key);
+    } else {
+      set.delete(key);
+    }
+  }
+  const nextExcluded = [...set].sort();
+  const prevRetained = Array.isArray(state.retainedConnectors) ? state.retainedConnectors : null;
+  const nextRetained = updateListed && prevRetained
+    ? prevRetained.filter((entry) => entry !== name)
+    : prevRetained;
+  const prevConnectors = Array.isArray(state.connectors) ? state.connectors : null;
+  const nextConnectors = updateListed && prevConnectors
+    ? (excluded
+      ? prevConnectors.filter((entry) => entry !== name)
+      : (prevConnectors.includes(name) ? prevConnectors : [...prevConnectors, name]))
+    : prevConnectors;
+  const stateChanged = JSON.stringify(nextExcluded) !== JSON.stringify(prevExcluded)
+    || JSON.stringify(nextRetained) !== JSON.stringify(prevRetained)
+    || JSON.stringify(nextConnectors) !== JSON.stringify(prevConnectors);
+  if (!stateChanged && excluded && keyStillActive) return;
+  state.excludedConnectors = nextExcluded;
+  if (nextRetained !== null) state.retainedConnectors = nextRetained;
+  if (nextConnectors !== null) state.connectors = nextConnectors;
   await writePrivateFileAtomic(profileStatePath(home), JSON.stringify(state, null, 2));
   await persistConnectorStore(home, { excluded: state.excludedConnectors }).catch(() => {});
 }
@@ -472,33 +938,49 @@ export async function addProfileConnector(home, { name, url, command, args, env,
   if (!isHttp && !isStdio) {
     throw new Error(`Connector needs an https URL (http only for 127.0.0.1/localhost) or a stdio command: ${name}`);
   }
-  if (oauth && isHttp) await saveOauthClient(home, name, oauth, url);
   const entry = isHttp
     ? { name, transport: "http", url, ...(oauth ? { oauth: desktopOAuth(oauth, url) } : {}) }
     : { name, transport: "stdio", command, args: args ?? [], ...(env ? { env } : {}) };
-  const { profilePath, profile } = await requireEnabledProfile(home);
-  const servers = Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : [];
-  const i = servers.findIndex((e) => e?.name === name);
-  if (i >= 0) servers[i] = entry; else servers.push(entry);
-  profile.managedMcpServers = servers;
-  await writeFileAtomic(profilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
-  await persistConnectorStore(home, { servers }).catch(() => {});
-  await setConnectorExcluded(home, name, false);
+  await withProfileStateLock(home, async () => {
+    const { profilePath, profile } = await requireEnabledProfile(home);
+    if (oauth && isHttp) await saveOauthClient(home, name, oauth, url);
+    const servers = Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : [];
+    const i = servers.findIndex((e) => e?.name === name);
+    if (i >= 0) servers[i] = entry; else servers.push(entry);
+    profile.managedMcpServers = servers;
+    await writeFileAtomic(profilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
+    await persistConnectorStore(home, { servers }).catch(() => {});
+    await setConnectorExcluded(home, name, false);
+  });
 }
 
 /** Remove a connector from the applied profile. Returns true when one existed. */
-export async function removeProfileConnector(home, name) {
-  const { profilePath, profile } = await requireEnabledProfile(home);
-  const servers = Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : [];
-  const next = servers.filter((e) => e?.name !== name);
-  // Record the removal so `mcp sync` does not re-add it from a detection source.
-  await setConnectorExcluded(home, name, true);
-  if (next.length === servers.length) return false;
-  if (next.length) profile.managedMcpServers = next;
-  else delete profile.managedMcpServers;
-  await writeFileAtomic(profilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
-  await persistConnectorStore(home, { servers: next }).catch(() => {});
-  return true;
+export async function removeProfileConnector(home, name, { writeFileFn = writeFileAtomic } = {}) {
+  return withProfileStateLock(home, async () => {
+    const { profilePath, profile } = await requireEnabledProfile(home);
+    const servers = Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : [];
+    const next = servers.filter((e) => e?.name !== name);
+    const removed = next.length !== servers.length;
+    if (!removed) {
+      // Persist the exclusion even when already absent so retries and pre-exclusions
+      // stop `mcp sync` from restoring it from sessions or the org registry.
+      await setConnectorExcluded(home, name, true, { activeServers: next });
+      const store = await readConnectorStore(home);
+      if (store.servers.some((e) => e?.name === name)) {
+        await persistConnectorStore(home, { servers: next }).catch(() => {});
+      }
+      return false;
+    }
+    // Persist the exclusion before mutating the profile so an interrupted removal
+    // cannot leave the connector unexcluded for a later `mcp sync`.
+    await setConnectorExcluded(home, name, true, { activeServers: next, updateListed: false });
+    if (next.length) profile.managedMcpServers = next;
+    else delete profile.managedMcpServers;
+    await writeFileFn(profilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
+    await persistConnectorStore(home, { servers: next }).catch(() => {});
+    await setConnectorExcluded(home, name, true, { activeServers: next });
+    return true;
+  });
 }
 
 /**
@@ -507,92 +989,119 @@ export async function removeProfileConnector(home, name) {
  * profile entries nothing detects anymore (manual adds) are kept.
  */
 export async function syncProfileConnectors(home, { listOrgConnectors = listOrgConnectorsViaClaudeCli } = {}) {
-  const { state, profilePath, profile } = await requireEnabledProfile(home);
-  const excluded = new Set(Array.isArray(state.excludedConnectors) ? state.excludedConnectors : []);
-  // Local sources first (sessions + first-party config), then the org
-  // registry from the Claude Code CLI for connectors never used in Desktop.
-  // Names the user removed stay out. Durable OAuth clients (mcp add
-  // --client-id) are overlaid BEFORE the hosted-connector filter: an entry with
-  // its own client authenticates standalone and is kept; without one,
-  // hosted connectors (Google/Anthropic-hosted) are skipped.
-  const durable = await readOauthClients(home);
-  await backfillClientUrls(home, durable, profile.managedMcpServers).catch(() => {});
-  const previousOauth = new Map((Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : [])
-    .filter((e) => typeof e?.name === "string" && e?.oauth).map((e) => [e.name, e]));
-  // A client follows its connector's name AND URL, never just the name.
-  const previousClient = (e) => {
-    const prev = previousOauth.get(e.name);
-    return prev && prev.url === e.url ? prev.oauth : undefined;
-  };
-  // A client saved before URLs were recorded that the applied profile no
-  // longer carries: bind it, once, to the URL the first source reports for
-  // its name, then it is URL-bound like any other.
-  let bound = false;
-  const legacyClient = (e) => {
-    const entry = durable[e.name];
-    // Never bind a URL-less client to a relay placeholder — it would record
-    // the dead URL and the real URL from another source could not inherit it.
-    if (excluded.has(e.name) || isRelayUrl(e.url) || !entry || typeof entry !== "object" || entry.registeredUrl || typeof e.url !== "string") {
-      return undefined;
-    }
-    entry.registeredUrl = e.url;
-    bound = true;
-    return durableClientFor(durable, e.name, e.url);
-  };
-  const withClients = (e) => {
-    const oauth = e.oauth ?? previousClient(e) ?? durableClientFor(durable, e.name, e.url) ?? legacyClient(e);
-    return oauth && !e.oauth ? { ...e, oauth: desktopOAuth(oauth, e.url) } : e;
-  };
+  const { state: initialState } = await requireEnabledProfile(home);
   const [detectedAll, orgRaw] = await Promise.all([
     detectConnectors(home),
     listOrgConnectors({ home }).catch(() => null),
   ]);
   const registryRead = orgRaw !== null;
-  // Skipped connectors are reported by name with a reason (first source wins).
-  const skipped = new Map();
-  const keep = (e) => {
-    const skip = excluded.has(e.name) || isUnmigratable(e);
-    // A usable entry for the same name from another source un-skips it.
-    if (!skip) skipped.delete(e.name);
-    else if (!skipped.has(e.name)) skipped.set(e.name, { name: e.name, reason: skippedReason(e, excluded) });
-    return !skip;
-  };
-  const detected = detectedAll.map(withClients).filter(keep);
-  const org = (orgRaw ?? []).map(withClients).filter(keep);
-  if (bound) await writePrivateFileAtomic(oauthClientsPath(home), JSON.stringify(durable, null, 2), { mode: 0o600 }).catch(() => {});
-  // The list is rebuilt strictly from sources: org-registered + locally used.
-  // Standard-catalog connectors that the org has not added are ignored, and
-  // entries only present in the profile from an earlier sync are dropped.
-  const byName = new Map();
-  const localNames = new Set(detected.map((e) => e.name));
-  // Keep profile entries that are manual (loopback servers like figma-desktop)
-  // or carry their own OAuth client — sources cannot re-derive those.
-  const isManual = (e) => {
-    let host = "";
-    try { host = new URL(e?.url ?? "").hostname; } catch { return true; } // stdio
-    return isLoopbackHostname(host) || Boolean(e?.oauth);
-  };
-  for (const server of Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : []) {
-    if (!server?.name) continue;
-    if (excluded.has(server.name) || isUnmigratable(server)) {
-      if (!skipped.has(server.name)) skipped.set(server.name, { name: server.name, reason: skippedReason(server, excluded) });
-      continue;
+  return withProfileStateLock(home, async () => {
+    const state = await readProfileState(home);
+    if (!state?.enabled || state.profileId !== initialState.profileId) {
+      return { total: 0, fromOrg: 0, registryRead, migrated: [], retained: [], skipped: [], abandoned: true };
     }
-    if (isManual(server)) byName.set(server.name, server);
-  }
-  for (const entry of [...detected, ...org.filter((e) => !localNames.has(e.name))]) {
-    byName.set(entry.name, entry);
-  }
-  const merged = [...byName.values()];
-  // A name that still migrated is not "skipped" — e.g. a purged relay entry
-  // in the profile while a usable URL for it came from a detection source.
-  for (const entry of merged) skipped.delete(entry.name);
-  if (merged.length) profile.managedMcpServers = merged;
-  else delete profile.managedMcpServers;
-  await writeFileAtomic(profilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
-  await persistConnectorStore(home, { servers: merged, excluded: [...excluded] }).catch(() => {});
-  return { total: merged.length, fromOrg: org.length, registryRead,
-    migrated: merged, skipped: [...skipped.values()] };
+    const currentProfilePath = appliedProfilePath(home, state);
+    const profile = await readJson(currentProfilePath);
+    if (!profile) {
+      return { total: 0, fromOrg: 0, registryRead, migrated: [], retained: [], skipped: [], abandoned: true };
+    }
+    const excluded = new Set(Array.isArray(state.excludedConnectors) ? state.excludedConnectors : []);
+    // Local sources first (sessions + first-party config), then the org
+    // registry from the Claude Code CLI for connectors never used in Desktop.
+    // Names the user removed stay out. Durable OAuth clients (mcp add
+    // --client-id) are overlaid BEFORE the hosted-connector filter: an entry with
+    // its own client authenticates standalone and is kept; without one,
+    // hosted connectors (Google/Anthropic-hosted) are skipped.
+    const durable = await readOauthClients(home);
+    await backfillClientUrls(home, durable, profile.managedMcpServers).catch(() => {});
+    const previousOauth = new Map((Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : [])
+      .filter((e) => typeof e?.name === "string" && e?.oauth).map((e) => [e.name, e]));
+    // A client follows its connector's name AND URL, never just the name.
+    const previousClient = (e) => {
+      const prev = previousOauth.get(e.name);
+      return prev && prev.url === e.url ? prev.oauth : undefined;
+    };
+    // A client saved before URLs were recorded that the applied profile no
+    // longer carries: bind it, once, to the URL the first source reports for
+    // its name, then it is URL-bound like any other.
+    let bound = false;
+    const legacyClient = (e) => {
+      const entry = durable[e.name];
+      // Never bind a URL-less client to a relay placeholder — it would record
+      // the dead URL and the real URL from another source could not inherit it.
+      if (excluded.has(e.name) || isRelayUrl(e.url) || !entry || typeof entry !== "object" || entry.registeredUrl || typeof e.url !== "string") {
+        return undefined;
+      }
+      entry.registeredUrl = e.url;
+      bound = true;
+      return durableClientFor(durable, e.name, e.url);
+    };
+    const withClients = (e) => {
+      const oauth = e.oauth ?? previousClient(e) ?? durableClientFor(durable, e.name, e.url) ?? legacyClient(e);
+      return oauth && !e.oauth ? { ...e, oauth: desktopOAuth(oauth, e.url) } : e;
+    };
+    // Skipped connectors are reported by name with a reason (first source wins).
+    const skipped = new Map();
+    const keep = (e) => {
+      const skip = excluded.has(e.name) || isUnmigratable(e);
+      // A usable entry for the same name from another source un-skips it.
+      if (!skip) skipped.delete(e.name);
+      else if (!skipped.has(e.name)) skipped.set(e.name, { name: e.name, reason: skippedReason(e, excluded) });
+      return !skip;
+    };
+    const detected = detectedAll.map(withClients).filter(keep);
+    const org = (orgRaw ?? []).map(withClients).filter(keep);
+    if (bound) await writePrivateFileAtomic(oauthClientsPath(home), JSON.stringify(durable, null, 2), { mode: 0o600 }).catch(() => {});
+    // When the org registry was read, rebuild strictly from sources so obsolete
+    // entries from earlier syncs are pruned; when the read failed, keep valid
+    // existing profile entries not replaced by local discovery.
+    const byName = new Map();
+    const retainedNames = new Set();
+    const localNames = new Set(detected.map((e) => e.name));
+    // Keep profile entries that are manual (loopback servers like figma-desktop)
+    // or carry their own OAuth client — sources cannot re-derive those.
+    const isManual = (e) => {
+      let host = "";
+      try { host = new URL(e?.url ?? "").hostname; } catch { return true; } // stdio
+      return isLoopbackHostname(host) || Boolean(e?.oauth);
+    };
+    for (const server of Array.isArray(profile.managedMcpServers) ? profile.managedMcpServers : []) {
+      if (!server?.name) continue;
+      if (excluded.has(server.name) || isUnmigratable(server)) {
+        if (!skipped.has(server.name)) skipped.set(server.name, { name: server.name, reason: skippedReason(server, excluded) });
+        continue;
+      }
+      if (isManual(server)) {
+        byName.set(server.name, server);
+        retainedNames.delete(server.name);
+      } else if (!registryRead) {
+        byName.set(server.name, server);
+        retainedNames.add(server.name);
+      }
+    }
+    for (const entry of [...detected, ...org.filter((e) => !localNames.has(e.name))]) {
+      byName.set(entry.name, entry);
+      retainedNames.delete(entry.name);
+    }
+    const merged = [...byName.values()];
+    const migrated = merged.filter((e) => !retainedNames.has(e.name));
+    const retained = merged.filter((e) => retainedNames.has(e.name));
+    // A name that still migrated is not "skipped" — e.g. a purged relay entry
+    // in the profile while a usable URL for it came from a detection source.
+    for (const entry of merged) skipped.delete(entry.name);
+    if (merged.length) profile.managedMcpServers = merged;
+    else delete profile.managedMcpServers;
+    await writeFileAtomic(currentProfilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
+    await persistConnectorStore(home, { servers: merged, excluded: [...excluded].sort() }).catch(() => {});
+    const nextState = {
+      ...state,
+      connectors: migrated.map((e) => e.name),
+      retainedConnectors: retained.map((e) => e.name),
+    };
+    await writePrivateFileAtomic(profileStatePath(home), JSON.stringify(nextState, null, 2));
+    return { total: merged.length, fromOrg: org.length, registryRead,
+      migrated, retained, skipped: [...skipped.values()] };
+  });
 }
 
 /** Set/clear the harness enabled flag via the shared config helper (uninstall discovery reads it). */
@@ -634,32 +1143,22 @@ export async function migrateSkillsPlugin(home, { log = () => {} } = {}) {
   return copied;
 }
 
+export function shouldSkipSignedCatalogRefresh({ env = process.env, fetchFn = globalThis.fetch } = {}) {
+  return env.NEXUS_TEST === "1"
+    && env.NEXUS_TEST_SIGNED_CATALOG !== "1"
+    && fetchFn === DEFAULT_FETCH;
+}
 
-
-/**
- * Build the full picker line-up: the auto mixes plus one entry per -latest
- * Fireworks router, each named with a UNIQUE signed-catalog id (tier-matched
- * where the pool allows; leftovers borrow unused ids of any tier). `auto`
- * ranks first so it takes the first opus id as that tier's default. Also
- * returns the shim model map covering every entry (bare only — the [1m]
- * spelling renders a duplicate row in static lists).
- */
-
-/**
- * Resolve the picker line-up from the same served catalog `model list` and the
- * other harnesses use (so `auto` arrives once, however the gateway lists it),
- * paired against the signed catalog the shim cached. A cold cache with no
- * network falls back to the curated list.
- */
 /** Fetch the signed model catalog (the id pool for pairing) when the shim's
  * cached copy is missing or stale. Not the hot path — `on` only. */
-async function refreshSignedCatalog(catalogPath, { maxAgeMs = 24 * 3600_000 } = {}) {
+async function refreshSignedCatalog(catalogPath, { maxAgeMs = 24 * 3600_000, fetchFn = globalThis.fetch } = {}) {
+  if (shouldSkipSignedCatalogRefresh({ fetchFn })) return;
   try {
     const age = Date.now() - (await stat(catalogPath)).mtimeMs;
     if (age < maxAgeMs) return;
   } catch { /* missing: fetch */ }
   try {
-    const res = await fetch("https://downloads.claude.ai/model-catalog/v1/catalog.json", {
+    const res = await fetchFn("https://downloads.claude.ai/model-catalog/v1/catalog.json", {
       signal: AbortSignal.timeout(8_000),
     });
     if (res.ok) {
@@ -745,6 +1244,12 @@ export async function customModelEntry(home, shortId, { catalogIds, usedNames, a
   };
 }
 
+/**
+ * Resolve the picker line-up from the same served catalog `model list` and the
+ * other harnesses use (so `auto` arrives once, however the gateway lists it),
+ * paired against the signed catalog the shim cached. A cold cache with no
+ * network falls back to the curated list.
+ */
 export async function loadDesktopLineup({ apiKey, signedCatalogPath, reservedNames, requestedModel = "" }) {
   await refreshSignedCatalog(signedCatalogPath);
   let entries = [];
@@ -909,15 +1414,19 @@ export async function refreshClaudeDesktopGatewayKey({ home, fireworksKey, readS
   const key = fireworksKey?.trim();
   // Like `on`, bake only the stored key, never one from this shell's environment.
   if (!key || key !== await tryReadKeychainSecret(home)) return false;
-  const own = await readOwnShimProfile(home);
-  if (!own) return false;
-  const { filePath, profile } = own;
-  const credential = await writeCredentialProfile(filePath, (value) => profile.inferenceGatewayApiKey === value ? null
-    : JSON.stringify({ ...profile, inferenceGatewayApiKey: value }, null, 2), {
-    home, dataDir: claudeDesktopDataDir(home), key, readServiceKey, warn,
-    allowLiteral: allowLiteral && hasShimProviderFields(profile),
+  const hasDataDir = await stat(claudeDesktopDataDir(home)).then(() => true, () => false);
+  if (!hasDataDir) return false;
+  return withProfileStateLock(home, async () => {
+    const own = await readOwnShimProfile(home);
+    if (!own) return false;
+    const { filePath, profile } = own;
+    const credential = await writeCredentialProfile(filePath, (value) => profile.inferenceGatewayApiKey === value ? null
+      : JSON.stringify({ ...profile, inferenceGatewayApiKey: value }, null, 2), {
+      home, dataDir: claudeDesktopDataDir(home), key, readServiceKey, warn,
+      allowLiteral: allowLiteral && hasShimProviderFields(profile),
+    });
+    return credential !== null && profile.inferenceGatewayApiKey !== credential;
   });
-  return credential !== null && profile.inferenceGatewayApiKey !== credential;
 }
 
 /**
@@ -1366,6 +1875,7 @@ async function enableProfileLaneSteps(home, {
   port = SHIM_DEFAULT_PORT,
   model,
   readServiceKey = readServiceGatewayKey,
+  listOrgConnectors = listOrgConnectorsViaClaudeCli,
   log = (line) => console.log(line),
   progress = { shimRestarted: false },
 } = {}) {
@@ -1464,99 +1974,96 @@ async function enableProfileLaneSteps(home, {
   const connectors = (await detectConnectors(home)).filter((e) => !isUnmigratable(e));
 
   const lib = configLibraryDir(home);
-  const existing = await readJson(path.join(lib, "_meta.json"));
-  const priorState = await readProfileState(home);
-  // Our profile is recognized by content (shim fingerprint) and the durable
-  // registry, not only by profile-state: older installs may carry a stale
-  // Fireworks profile with no state file. Adopting its id means a re-on
-  // UPDATES it in place instead of duplicating.
-  const shimProfileId = await detectShimProfileId(lib, shimUrl, home);
-  const profileId = priorState?.profileId ?? shimProfileId ?? randomUUID();
-  const appliedIsOurs = existing?.appliedId === profileId;
-  // A repeat on must not wipe the path to the user's pre-Nexus profiles, and
-  // neither may a retry after an on that failed partway.
-  const backup = appliedIsOurs || (priorState && !priorState.enabled)
-    ? (priorState?.backup ?? null)
-    : existing
-      ? await backupConfigLibrary(home, { shimUrl })
-      : null;
+  const { profileId } = await withProfileStateLock(home, async () => {
+    const existing = await readJson(path.join(lib, "_meta.json"));
+    const priorState = await readProfileState(home);
+    // Our profile is recognized by content (shim fingerprint) and the durable
+    // registry, not only by profile-state: older installs may carry a stale
+    // Fireworks profile with no state file. Adopting its id means a re-on
+    // UPDATES it in place instead of duplicating.
+    const shimProfileId = await detectShimProfileId(lib, shimUrl, home);
+    const id = priorState?.profileId ?? shimProfileId ?? randomUUID();
+    const appliedIsOurs = existing?.appliedId === id;
+    // A repeat on must not wipe the path to the user's pre-Nexus profiles, and
+    // neither may a retry after an on that failed partway.
+    const backup = appliedIsOurs || (priorState && !priorState.enabled)
+      ? (priorState?.backup ?? null)
+      : existing
+        ? await backupConfigLibrary(home, { shimUrl })
+        : null;
 
-  // Recapture only when there is no prior snapshot — a repeat on would
-  // otherwise back up Nexus's own keys and off would restore them.
-  const deviceBackup = priorState?.deviceBackup ?? (await backupDeviceCatalogConfig(home));
-  const excludedConnectors = priorState?.excludedConnectors ?? (await readConnectorStore(home)).excluded;
-  const writeState = (enabled) => writePrivateFileAtomic(profileStatePath(home), JSON.stringify({
-    enabled, lane: "profile", port, profileId, backup, deviceBackup,
-    connectors: connectors.map((c) => c.name),
-    excludedConnectors,
-    writtenAt: new Date().toISOString(),
-  }, null, 2));
-  // Record the backups before the shim service or profile changes, so `off`
-  // can undo an `on` that fails partway and a retried `on` keeps the
-  // pre-Nexus snapshots.
-  if (!priorState?.enabled) await writeState(false);
-  // Uninstall finds Desktop through this flag, so set it before the first
-  // write to Desktop; `off` clears it only after restoring.
-  await markHarnessEnabled(home);
+    // Recapture only when there is no prior snapshot — a repeat on would
+    // otherwise back up Nexus's own keys and off would restore them.
+    const deviceBackup = priorState?.deviceBackup ?? (await backupDeviceCatalogConfig(home));
+    const excludedConnectors = priorState?.excludedConnectors ?? (await readConnectorStore(home)).excluded;
+    const writeState = (enabled) => writePrivateFileAtomic(profileStatePath(home), JSON.stringify({
+      enabled, lane: "profile", port, profileId: id, backup, deviceBackup,
+      connectors: connectors.map((c) => c.name),
+      retainedConnectors: [],
+      excludedConnectors,
+      writtenAt: new Date().toISOString(),
+    }, null, 2));
+    // Record the backups before the shim service or profile changes, so `off`
+    // can undo an `on` that fails partway and a retried `on` keeps the
+    // pre-Nexus snapshots.
+    if (!priorState?.enabled) await writeState(false);
+    // Uninstall finds Desktop through this flag, so set it before the first
+    // write to Desktop; `off` clears it only after restoring.
+    await markHarnessEnabled(home);
 
-  const stateModelMap = {
-    ...modelMap,
-    models: { ...(modelMap.models ?? {}), ...Object.fromEntries(customModels.map((m) => [m.name, m.shortId])) },
-  };
-  await writePrivateFileAtomic(shimStatePath(home), JSON.stringify({ port, modelMap: stateModelMap }, null, 2));
-  // Before the service starts, so the shim can prove itself on first probe.
-  const shimSecret = await ensureShimSecret(dataDir);
-  if (process.env.NEXUS_TEST !== "1" && allowSystemChanges) {
-    await installShimService(home, { port, secret: shimSecret, allowSystemChanges });
-    progress.shimRestarted = true;
-  }
+    const stateModelMap = {
+      ...modelMap,
+      models: { ...(modelMap.models ?? {}), ...Object.fromEntries(customModels.map((m) => [m.name, m.shortId])) },
+    };
+    await writePrivateFileAtomic(shimStatePath(home), JSON.stringify({ port, modelMap: stateModelMap }, null, 2));
+    // Before the service starts, so the shim can prove itself on first probe.
+    const shimSecret = await ensureShimSecret(dataDir);
+    if (process.env.NEXUS_TEST !== "1" && allowSystemChanges) {
+      await installShimService(home, { port, secret: shimSecret, allowSystemChanges });
+      progress.shimRestarted = true;
+    }
 
-  await mkdir(lib, { recursive: true, mode: 0o700 });
-  // Connectors: preserve what the applied profile already has; when it has
-  // none (first on, or off deleted it), restore from the durable store so an
-  // off/on cycle keeps the user's mcp add/sync setup.
-  const durableStore = await readConnectorStore(home);
-  const priorProfile = await readJson(profilePath(lib, profileId));
-  const profileServers = priorProfile?.managedMcpServers;
-  const existingServers = Array.isArray(profileServers) ? profileServers : durableStore.servers;
-  const coworkEgressAllowedHosts = egressHosts(priorProfile, await readJson(egressStorePath(home)));
-  await writeCredentialProfile(profilePath(lib, profileId), (credential) => JSON.stringify(buildProfile({
-    shimUrl, apiKey: credential, models, existingServers, customModels: offeredCustomModels, coworkEgressAllowedHosts,
-  }), null, 2), { home, dataDir, key: key.key, readServiceKey, warn: printNote });
+    await mkdir(lib, { recursive: true, mode: 0o700 });
+    // Connectors: preserve what the applied profile already has; when it has
+    // none (first on, or off deleted it), restore from the durable store so an
+    // off/on cycle keeps the user's mcp add/sync setup.
+    const durableStore = await readConnectorStore(home);
+    const priorProfile = await readJson(profilePath(lib, id));
+    const profileServers = priorProfile?.managedMcpServers;
+    const existingServers = Array.isArray(profileServers) ? profileServers : durableStore.servers;
+    const coworkEgressAllowedHosts = egressHosts(priorProfile, await readJson(egressStorePath(home)));
+    await writeCredentialProfile(profilePath(lib, id), (credential) => JSON.stringify(buildProfile({
+      shimUrl, apiKey: credential, models, existingServers, customModels: offeredCustomModels, coworkEgressAllowedHosts,
+    }), null, 2), { home, dataDir, key: key.key, readServiceKey, warn: printNote });
 
-  const entries = (existing?.entries ?? []).filter((e) => e.id !== profileId);
-  entries.push({ id: profileId, name: "Fireworks" });
-  await writeFileAtomic(path.join(lib, "_meta.json"), JSON.stringify({ appliedId: profileId, entries }, null, 2), { mode: 0o600 });
-  await rememberWrittenProfile(home, profileId);
+    const entries = (existing?.entries ?? []).filter((e) => e.id !== id);
+    entries.push({ id, name: "Fireworks" });
+    await writeFileAtomic(path.join(lib, "_meta.json"), JSON.stringify({ appliedId: id, entries }, null, 2), { mode: 0o600 });
+    await rememberWrittenProfile(home, id);
 
-  await applyDeviceCatalogConfig(home);
+    await applyDeviceCatalogConfig(home);
 
+    await writeState(true);
+    return { profileId: id };
+  });
+
+  // Run the additive skills copy outside the lock so slow plugin trees cannot
+  // block `off` or rewrite profile-state.json after a concurrent disable.
   const migrated = await migrateSkillsPlugin(home, { log });
   if (migrated) log(`Copied ${migrated} skills/plugin file(s) into the 3p deployment.`);
-
-  await writeState(true);
 
   // Reconcile the freshly written profile with every detection source (session
   // files, pre-Nexus config, org registry) — this is what actually lands
   // the detected connectors; the write above only seeds/restores them.
   let synced = null;
   try {
-    synced = await syncProfileConnectors(home);
+    synced = await syncProfileConnectors(home, { listOrgConnectors });
   } catch (error) {
     log(`Connector sync skipped: ${error?.message ?? error}`);
   }
 
   if (synced?.total) printNote(`${synced.total} connector(s) are set up.`);
   for (const line of syncReportLines(synced ?? {})) printNote(line);
-  if (synced) {
-    // status reads state.connectors: record what actually migrated (a durable
-    // OAuth client can rescue a connector detection alone cannot judge).
-    const state = await readJson(profileStatePath(home));
-    if (state?.connectors) {
-      state.connectors = synced.migrated.map((e) => e.name);
-      await writePrivateFileAtomic(profileStatePath(home), JSON.stringify(state, null, 2));
-    }
-  }
   return { port, profileId, connectors: synced?.total ?? connectors.length, migrated,
     models: [...models.map((m) => m.labelOverride ?? m.name), ...offeredCustomModels.map((m) => m.label)] };
 }
@@ -1567,64 +2074,72 @@ export async function disableProfileLane(home, {
   log = (line) => console.log(line),
   readdirFn = readdir,
 } = {}) {
-  const state = await readProfileState(home);
-  if (!state) {
+  const hasDataDir = await stat(claudeDesktopDataDir(home)).then(() => true, () => false);
+  if (!hasDataDir) {
     await removeDesktopCredential(claudeDesktopDataDir(home));
     log("Desktop profile lane is not configured; nothing to do.");
     return;
   }
-
-  const lib = configLibraryDir(home);
-  const meta = await readJson(path.join(lib, "_meta.json"));
-  // Snapshot the connector setup before the profile/state files go away, so a
-  // later on restores it (see the durable connector store).
-  try {
-    const profile = state.profileId ? await readJson(profilePath(lib, state.profileId)) : null;
-    await persistConnectorStore(home, { servers: profile?.managedMcpServers, excluded: state.excludedConnectors });
-    const hosts = userEgressHosts(profile);
-    if (hosts) await writePrivateFileAtomic(egressStorePath(home), JSON.stringify(hosts, null, 2));
-    else await rm(egressStorePath(home), { force: true });
-  } catch { /* best effort — the store may already hold the latest writes */ }
-  await restoreDeviceCatalogConfig(home, state.deviceBackup).catch((error) => log(`Device config restore skipped: ${error?.message ?? error}`));
-  if (state.backup) {
-    // Restore the pre-fireconnect profiles, keeping what the user changed
-    // since — except a backup whose appliedId points at a shim profile (older
-    // installs) would leave the app on the now-dead gateway. Fall back to
-    // Default in that case.
-    await restoreProfileLibrary(lib, state.backup, { profileId: state.profileId, meta, readdirFn });
-    await sanitizeAppliedId(lib, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`);
-    log("Restored the Desktop setup you had before.");
-  } else {
-    // Remove ours even when the user has since selected another profile (or
-    // Default) in Desktop, keeping their selection.
-    const applied = meta?.appliedId === state.profileId;
-    const listed = Array.isArray(meta?.entries) && meta.entries.some((e) => e?.id === state.profileId);
-    const ourFile = profilePath(lib, state.profileId);
-    if (ourFile) await rm(ourFile, { force: true });
-    if (applied || listed) {
-      const entries = (meta.entries ?? []).filter((e) => e?.id !== state.profileId);
-      const appliedId = applied ? (entries[0]?.id ?? null) : meta.appliedId;
-      await writeFileAtomic(path.join(lib, "_meta.json"), JSON.stringify({ ...meta, appliedId, entries }, null, 2), { mode: 0o600 });
-      await sanitizeAppliedId(lib, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`);
+  await withProfileStateLock(home, async () => {
+    const state = await readProfileState(home);
+    if (!state) {
+      await removeDesktopCredential(claudeDesktopDataDir(home));
+      log("Desktop profile lane is not configured; nothing to do.");
+      return;
     }
-    log("Removed the Fireworks provider profile.");
-  }
 
-  await removeDesktopCredential(claudeDesktopDataDir(home));
-  if (process.env.NEXUS_TEST !== "1" && allowSystemChanges) {
-    await stopShimService({ allowSystemChanges, label: SHIM_LABEL, unitPath: shimServicePath(home) });
-    await retireLegacyShimAgent(home, { allowSystemChanges }).catch(() => {});
-  }
-  // Only now that profiles are restored and the shim is stopped: uninstall
-  // discovery reads this flag, so clearing it earlier would let a failed off
-  // drop Claude Desktop (and its profile backup) from a later uninstall.
-  await markHarnessEnabled(home, false);
-  await rm(shimServicePath(home), { force: true });
-  await rm(shimStatePath(home), { force: true });
-  await rm(profileStatePath(home), { force: true });
-  // Sessions are NOT migrated: each deployment keeps its own conversation
-  // history. Skills/plugin assets flow one way (claude.ai -> 3p) on `on`.
-  printBody("Quit and reopen Claude Desktop — you're back to your normal setup.");
+    const lib = configLibraryDir(home);
+    const meta = await readJson(path.join(lib, "_meta.json"));
+    // Snapshot the connector setup before the profile/state files go away, so a
+    // later on restores it (see the durable connector store).
+    try {
+      const profile = state.profileId ? await readJson(profilePath(lib, state.profileId)) : null;
+      await persistConnectorStore(home, { servers: profile?.managedMcpServers, excluded: state.excludedConnectors });
+      const hosts = userEgressHosts(profile);
+      if (hosts) await writePrivateFileAtomic(egressStorePath(home), JSON.stringify(hosts, null, 2));
+      else await rm(egressStorePath(home), { force: true });
+    } catch { /* best effort — the store may already hold the latest writes */ }
+    await restoreDeviceCatalogConfig(home, state.deviceBackup).catch((error) => log(`Device config restore skipped: ${error?.message ?? error}`));
+    if (state.backup) {
+      // Restore the pre-fireconnect profiles, keeping what the user changed
+      // since — except a backup whose appliedId points at a shim profile (older
+      // installs) would leave the app on the now-dead gateway. Fall back to
+      // Default in that case.
+      await restoreProfileLibrary(lib, state.backup, { profileId: state.profileId, meta, readdirFn });
+      await sanitizeAppliedId(lib, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`);
+      log("Restored the Desktop setup you had before.");
+    } else {
+      // Remove ours even when the user has since selected another profile (or
+      // Default) in Desktop, keeping their selection.
+      const applied = meta?.appliedId === state.profileId;
+      const listed = Array.isArray(meta?.entries) && meta.entries.some((e) => e?.id === state.profileId);
+      const ourFile = profilePath(lib, state.profileId);
+      if (ourFile) await rm(ourFile, { force: true });
+      if (applied || listed) {
+        const entries = (meta.entries ?? []).filter((e) => e?.id !== state.profileId);
+        const appliedId = applied ? (entries[0]?.id ?? null) : meta.appliedId;
+        await writeFileAtomic(path.join(lib, "_meta.json"), JSON.stringify({ ...meta, appliedId, entries }, null, 2), { mode: 0o600 });
+        await sanitizeAppliedId(lib, `http://127.0.0.1:${state.port ?? SHIM_DEFAULT_PORT}`);
+      }
+      log("Removed the Fireworks provider profile.");
+    }
+
+    await removeDesktopCredential(claudeDesktopDataDir(home));
+    if (process.env.NEXUS_TEST !== "1" && allowSystemChanges) {
+      await stopShimService({ allowSystemChanges, label: SHIM_LABEL, unitPath: shimServicePath(home) });
+      await retireLegacyShimAgent(home, { allowSystemChanges }).catch(() => {});
+    }
+    // Only now that profiles are restored and the shim is stopped: uninstall
+    // discovery reads this flag, so clearing it earlier would let a failed off
+    // drop Claude Desktop (and its profile backup) from a later uninstall.
+    await markHarnessEnabled(home, false);
+    await rm(shimServicePath(home), { force: true });
+    await rm(shimStatePath(home), { force: true });
+    await rm(profileStatePath(home), { force: true });
+    // Sessions are NOT migrated: each deployment keeps its own conversation
+    // history. Skills/plugin assets flow one way (claude.ai -> 3p) on `on`.
+    printBody("Quit and reopen Claude Desktop — you're back to your normal setup.");
+  });
 }
 
 /** Read-only profile-lane status: state + bounded shim probe. */

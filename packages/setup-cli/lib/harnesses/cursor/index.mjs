@@ -25,6 +25,7 @@ import {
   relocateLegacyCursorBackups,
 } from "./core.mjs";
 import { DEFAULT_AZURE_MODEL } from "../../fireworks/azure-core.mjs";
+import { grokByokSyncNote } from "./grok-byok.mjs";
 import { cursorAppLabel } from "./app-label.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
 import {
@@ -97,6 +98,7 @@ export default defineHarnessProfile({
       const result = await enableCursorAzure({
         dbPath: paths.dbPath,
         dataDir: paths.dataDir,
+        home: ctx.home,
         apiKey,
         baseUrl,
         modelId: ctx.main,
@@ -104,7 +106,13 @@ export default defineHarnessProfile({
       // `restart` gets only the result, so carry the app name for its hint.
       return { ...result, appLabel: cursorAppLabel({ home: ctx.home }) };
     },
-    restart: (result) => printRestartHint(`Quit & reopen ${result?.appLabel || "Cursor"} for the change to take effect.`),
+    restart: (result) => {
+      const grokNote = grokByokSyncNote(result?.grokByok);
+      if (grokNote) {
+        printNote(grokNote);
+      }
+      printRestartHint(`Quit & reopen ${result?.appLabel || "Cursor"} for the change to take effect.`);
+    },
   },
   enable: async ({ ctx, paths, effectiveKey, modelId }) => {
     // Register the preferred catalog. A
@@ -120,6 +128,7 @@ export default defineHarnessProfile({
     return enableCursorFireworks({
       dbPath: paths.dbPath,
       dataDir: paths.dataDir,
+      home: ctx.home,
       apiKey: effectiveKey,
       modelId,
       extraModels,
@@ -132,6 +141,10 @@ export default defineHarnessProfile({
       printNote(`Built-in "${result.replacedModel}" isn't on Fireworks — switched to ${result.model}.`);
     }
     printNote(CURSOR_FIREWORKS_ONLY_NOTE);
+    const grokNote = grokByokSyncNote(result.grokByok);
+    if (grokNote) {
+      printNote(grokNote);
+    }
     if (linuxSafeStorageIsObfuscatedFallback()) {
       printNote(
         "Note: no Secret Service (libsecret) was detected for Cursor's Electron safeStorage on this Linux host, "
@@ -155,14 +168,29 @@ export default defineHarnessProfile({
   // Cursor stores its key in a SQLite secret (no shell env hook), and must be
   // stopped before writing.
   envHookOff: false,
-  prepareOff: (ctx) => ensureCursorStopped({ force: ctx.force, home: ctx.home }),
-  disable: async ({ ctx, paths, wasEnabled }) => {
+  prepareOff: (ctx) => (ctx.ensureCursorStopped ?? ensureCursorStopped)({ force: ctx.force, home: ctx.home }),
+  disable: async ({ ctx, paths }) => {
     await relocateLegacyCursorBackups({ home: ctx.home, dataDir: paths.dataDir });
-    return disableCursorFireworks({
+    let azureReplacementDisabled = false;
+    const outcome = await disableCursorFireworks({
       dbPath: paths.dbPath,
       dataDir: paths.dataDir,
-      wasEnabled,
+      home: ctx.home,
+      onAzureDisabled: () => { azureReplacementDisabled = true; },
+      onDeferred: ctx.explicitOff ? () => printNote(
+        "NEXUS_GROK_BYOK_SYNC is off. Grok Build's agent window may still use Nexus. "
+        + "To disconnect it manually, open Settings → Models and turn off the Nexus route. "
+        + "Nexus kept the window backup. To restore it, unset NEXUS_GROK_BYOK_SYNC and run "
+        + "`nexus grok off` again with the same path options.",
+      ) : undefined,
     });
+    if (ctx.explicitOff && azureReplacementDisabled) {
+      printNote(
+        "Grok Build kept your replacement Azure settings. Azure remains disabled. "
+        + "To use it, open Settings → Models and enable Azure.",
+      );
+    }
+    return outcome;
   },
   restartHintOff: (_outcome, { ctx }) => printRestartHint(`Quit & reopen ${cursorAppLabel({ home: ctx.home })} for full effect.`),
   async providerStatus(ctx) {

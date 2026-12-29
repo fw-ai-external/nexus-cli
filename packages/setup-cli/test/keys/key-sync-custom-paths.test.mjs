@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fs, { chmod, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import fs, { chmod, mkdir, readFile, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { readGlobalConfig, writeGlobalConfig } from "../../lib/config/global-config.mjs";
-import { pathOverrideFlags, shellQuote } from "../../lib/harness/context.mjs";
-import { codexConfigPath } from "../../lib/harnesses/codex/core.mjs";
+import { engineOff } from "../../lib/harness/engine.mjs";
+import { HARNESS } from "../../lib/harness/id.mjs";
+import { customHarnessPathOverrides, pathOverrideFlags, piPathsFor, shellQuote } from "../../lib/harness/context.mjs";
+import { codexConfigPath, codexDataDir } from "../../lib/harnesses/codex/core.mjs";
 import { deepseekBackupPath, deepseekDataDir, deepseekNexusProfile, enableDeepseekFireworks, patchDeepseekFireworksSettings } from "../../lib/harnesses/deepseek/core.mjs";
+import { DROID_MAX_BACKUP_BYTES, droidDataDir } from "../../lib/harnesses/droid/core.mjs";
 import { opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
-import { piAuthPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
-import { syncBakedKeys } from "../../lib/keys/sync.mjs";
+import { piAuthPath, piDataDir, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
+import { PI_ROAM_MAX_BACKUP_BYTES, piRoamDataDir } from "../../lib/harnesses/pi-roam/core.mjs";
+import { harnessCustomConfigs, syncBakedKeys } from "../../lib/keys/sync.mjs";
 import { runFireconnect, withTempHome, withTempHomeEnv } from "../helpers.mjs";
 
 // Keep harness config reads inside each test's temporary home.
@@ -887,5 +891,248 @@ describe("key sync with a harness connected at a custom config path", () => {
       }
       assert.deepEqual((await readGlobalConfig(home)).harnesses.codex.customPaths, [{ configPath: customPath }]);
     });
+  });
+
+  it("harnessCustomConfigs filters by harnessId and skips oversized backups without opening them", async () => {
+    await withTempHome("sync-custom-bounded-backups-", async (home) => {
+      const droidDir = droidDataDir(home);
+      const piRoamDir = piRoamDataDir(home);
+      await mkdir(droidDir, { recursive: true });
+      await mkdir(piRoamDir, { recursive: true });
+
+      const validDroid = path.join(home, "custom-droid", "settings.json");
+      const validPiRoam = path.join(home, "custom-roam", "models.json");
+      await writeFile(path.join(droidDir, "config-backup.1111111111111111.json"), JSON.stringify({ configPath: validDroid }));
+      await writeFile(path.join(piRoamDir, "config-backup.2222222222222222.json"), JSON.stringify({ configPath: validPiRoam }));
+
+      const oversizedDroid = path.join(droidDir, "config-backup.aaaaaaaaaaaaaaaa.json");
+      const oversizedPiRoam = path.join(piRoamDir, "config-backup.bbbbbbbbbbbbbbbb.json");
+      await writeFile(oversizedDroid, "{}");
+      await truncate(oversizedDroid, DROID_MAX_BACKUP_BYTES + 1);
+      await writeFile(oversizedPiRoam, "{}");
+      await truncate(oversizedPiRoam, PI_ROAM_MAX_BACKUP_BYTES + 1);
+
+      const scannedDirs = [];
+      const openedFiles = [];
+      const origReaddir = fs.readdir;
+      const origOpen = fs.open;
+      fs.readdir = (dir, ...args) => {
+        scannedDirs.push(path.resolve(String(dir)));
+        return origReaddir(dir, ...args);
+      };
+      fs.open = (file, ...args) => {
+        openedFiles.push(path.resolve(String(file)));
+        return origOpen(file, ...args);
+      };
+      syncBuiltinESMExports();
+      try {
+        const piRoamOnly = await harnessCustomConfigs(home, {}, { harnessId: HARNESS.PI_ROAM });
+        assert.deepEqual(piRoamOnly, [{ harnessId: HARNESS.PI_ROAM, overrides: { configPath: path.resolve(validPiRoam) } }]);
+        assert.ok(!scannedDirs.includes(path.resolve(droidDir)), "Pi Roam scan must not inspect Droid backups");
+        assert.ok(!openedFiles.includes(path.resolve(oversizedPiRoam)), "oversized Pi Roam backup must never be opened");
+
+        scannedDirs.length = 0;
+        openedFiles.length = 0;
+        const droidOnly = await harnessCustomConfigs(home, {}, { harnessId: HARNESS.FACTORY });
+        assert.deepEqual(droidOnly, [{ harnessId: HARNESS.FACTORY, overrides: { configPath: path.resolve(validDroid) } }]);
+        assert.ok(!scannedDirs.includes(path.resolve(piRoamDir)), "Droid scan must not inspect Pi Roam backups");
+        assert.ok(!openedFiles.includes(path.resolve(oversizedDroid)), "oversized Droid backup must never be opened");
+      } finally {
+        fs.readdir = origReaddir;
+        fs.open = origOpen;
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("off at the default path with only --data-dir disables the harness without probing defaultStillRouted", async () => {
+    await withTempHome("off-default-data-dir-only-", async (home) => {
+      const configPath = codexConfigPath(home);
+      const customDataDir = path.join(home, "custom-codex-data");
+      const original = 'model = "gpt-4.1"\n';
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, original);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", OLD_KEY], env)).code, 0);
+      const on = await runFireconnect(["codex", "on", "--data-dir", customDataDir], env);
+      assert.equal(on.code, 0, on.stderr);
+      const afterOn = await readGlobalConfig(home);
+      assert.equal(afterOn.harnesses.codex.enabled, true);
+      assert.deepEqual(afterOn.harnesses.codex.customPaths, [{ dataDir: customDataDir }]);
+      assert.notEqual(await readFile(configPath, "utf8"), original);
+
+      const off = await runFireconnect(["codex", "off", "--data-dir", customDataDir], env);
+      assert.equal(off.code, 0, off.stderr);
+      const afterOff = await readGlobalConfig(home);
+      assert.equal(afterOff.harnesses.codex.enabled, false);
+      assert.equal(afterOff.harnesses.codex.customPaths, undefined);
+      assert.equal(await readFile(configPath, "utf8"), original);
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY), { notes: [], unconfirmed: [] });
+      assert.equal(await readFile(configPath, "utf8"), original);
+
+      // Guard engineOff directly: if --data-dir alone set `custom = true`, a
+      // post-disable probe throwing on the same default config would fall back
+      // to `isHarnessEnabled` (still true) and leave the harness enabled.
+      await writeGlobalConfig(home, {
+        harnesses: {
+          codex: { enabled: true, provider: "fireworks", customPaths: [{ dataDir: customDataDir }] },
+        },
+      });
+      let disabled = false;
+      let postDisableProbes = 0;
+      const profile = {
+        id: HARNESS.CODEX,
+        label: "Codex",
+        envHookOff: false,
+        paths: (ctx) => ({
+          configPath: ctx.configPath || codexConfigPath(ctx.home),
+          dataDir: ctx.dataDir || codexDataDir(ctx.home),
+        }),
+        providerStatus: async () => {
+          if (disabled) {
+            postDisableProbes += 1;
+            throw new Error("unexpected defaultStillRouted probe");
+          }
+          return "fireworks";
+        },
+        disable: async () => {
+          disabled = true;
+          return "restored";
+        },
+      };
+      assert.equal(await engineOff(profile, { home, dataDir: customDataDir, quiet: true }), "restored");
+      assert.equal(postDisableProbes, 0);
+      const finalConfig = await readGlobalConfig(home);
+      assert.equal(finalConfig.harnesses.codex.enabled, false);
+      assert.equal(finalConfig.harnesses.codex.customPaths, undefined);
+    });
+  });
+
+  it("customHarnessPathOverrides checks each override field against its own resolved path", async () => {
+    await withTempHome("custom-harness-overrides-pi-", async (home) => {
+      const defaultSettings = piSettingsPath(home);
+      const defaultDataDir = piDataDir(home);
+      const customConfig = path.join(home, "work", "pi", "settings.json");
+      const customSibling = path.join(home, "work", "pi", "other-settings.json");
+      const customDataDir = path.join(home, "work", "pi-data");
+
+      assert.deepEqual(
+        customHarnessPathOverrides({ home, configPath: customConfig }, HARNESS.PI, piPathsFor),
+        { configPath: path.resolve(customConfig) },
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, configPath: path.join(path.dirname(defaultSettings), ".", path.basename(defaultSettings)) },
+          HARNESS.PI,
+          piPathsFor,
+        ),
+        {},
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, settingsPath: customConfig, configPath: defaultSettings },
+          HARNESS.PI,
+          piPathsFor,
+        ),
+        { settingsPath: path.resolve(customConfig) },
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, settingsPath: defaultSettings, configPath: customConfig },
+          HARNESS.PI,
+          piPathsFor,
+        ),
+        {},
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, settingsPath: customConfig, configPath: customSibling },
+          HARNESS.PI,
+          piPathsFor,
+        ),
+        { settingsPath: path.resolve(customConfig) },
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, configPath: customConfig, dataDir: defaultDataDir },
+          HARNESS.PI,
+          piPathsFor,
+        ),
+        { configPath: path.resolve(customConfig) },
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, configPath: defaultSettings, dataDir: customDataDir },
+          HARNESS.PI,
+          piPathsFor,
+        ),
+        { dataDir: path.resolve(customDataDir) },
+      );
+
+      // Multi-field harness with distinct resolved keys: changing only the
+      // second field must be kept while keeping the first field default.
+      const defaultSecond = path.join(home, ".pi", "agent", "config.json");
+      const multiFieldPaths = (ctx) => ({
+        settingsPath: ctx.settingsPath || defaultSettings,
+        configPath: ctx.configPath || defaultSecond,
+        dataDir: ctx.dataDir || defaultDataDir,
+      });
+      assert.deepEqual(
+        customHarnessPathOverrides({ home, configPath: customConfig }, HARNESS.PI, multiFieldPaths),
+        { configPath: path.resolve(customConfig) },
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides({ home, configPath: defaultSecond }, HARNESS.PI, multiFieldPaths),
+        {},
+      );
+      assert.deepEqual(
+        customHarnessPathOverrides(
+          { home, settingsPath: customConfig, configPath: defaultSecond },
+          HARNESS.PI,
+          multiFieldPaths,
+        ),
+        { settingsPath: path.resolve(customConfig) },
+      );
+    });
+  });
+
+  it("auto --unset openai-api-key updates the Factory snapshot owner so off and uninstall preserve JSONC", async () => {
+    const fakeOpenAiKey = ["sk", "test", "fake", "111122223333444455556666"].join("-");
+    for (const exitMode of ["off", "uninstall"]) {
+      await withTempHome(`sync-droid-unset-owner-${exitMode}-`, async (home) => {
+        const settingsPath = path.join(home, ".factory", "settings.json");
+        const customDataDir = path.join(home, "other");
+        const original = [
+          "{",
+          "  // keep my comments and formatting",
+          '  "model": "initial-model",',
+          '  "autonomyLevel": "medium"',
+          "}",
+          "",
+        ].join("\n");
+        await mkdir(path.dirname(settingsPath), { recursive: true });
+        await writeFile(settingsPath, original);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", OLD_KEY], env)).code, 0);
+        const setKey = await runFireconnect(["auto", "--openai-api-key", fakeOpenAiKey], env);
+        assert.equal(setKey.code, 0, setKey.stderr);
+        const firstOn = await runFireconnect(["factory", "on", "--skip-install-check"], env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+        const secondOn = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+        assert.match(await readFile(settingsPath, "utf8"), /x-openai-api-key/i);
+
+        const unsetKey = await runFireconnect(["auto", "--unset", "openai-api-key"], env);
+        assert.equal(unsetKey.code, 0, unsetKey.stderr);
+        assert.doesNotMatch(await readFile(settingsPath, "utf8"), /x-openai-api-key/i);
+
+        const exitArgs = exitMode === "off" ? ["factory", "off"] : ["uninstall", "--force"];
+        const exited = await runFireconnect(exitArgs, env);
+        assert.equal(exited.code, 0, exited.stderr);
+        assert.equal(await readFile(settingsPath, "utf8"), original);
+      });
+    }
   });
 });

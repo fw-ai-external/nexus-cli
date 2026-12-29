@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, writeFile, mkdir, access, chmod, lstat, rm, stat, symlink } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, mkdir, access, chmod, lstat, rename, rm, stat, symlink } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { parse, parseDocument } from "yaml";
 import { providerBackupPath, providerStatePath, removeCustomClaudeCommands, resolveDataDir, userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
 import { claudeRateCommandPath, installClaudeRateCommand } from "../../lib/harnesses/claude/rate-hook.mjs";
 import { claudeRetryCommandPath, installClaudeRetryCommand } from "../../lib/harnesses/claude/retry-command.mjs";
@@ -13,18 +14,21 @@ import { FIREWORKS_BASE_URL } from "../../lib/fireworks/model-id.mjs";
 import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { opencodeBackupPath, opencodeConfigPath, opencodeDataDir } from "../../lib/harnesses/opencode/core.mjs";
 import { piAuthPath, piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
+import { droidBackupPath, droidDataDir, droidSettingsPath, inspectDroidBackup } from "../../lib/harnesses/droid/core.mjs";
+import { hermesBackupPath, hermesConfigPath, hermesDataDir, hermesEnvPath, hermesHomePath, inspectHermesBackup } from "../../lib/harnesses/hermes/core.mjs";
+import { inspectPiRoamBackup, piRoamBackupPath, piRoamDataDir, piRoamModelsPath } from "../../lib/harnesses/pi-roam/core.mjs";
 import { codexBackupPath, codexCatalogPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF, enableCodexFireworks } from "../../lib/harnesses/codex/core.mjs";
 import { codexHooksBackupPath, codexHooksPathFor, hasNexusCodexRateHook } from "../../lib/harnesses/codex/rate-hook.mjs";
 import { resetSecretStoreForTests } from "../../lib/keys/secret-store.mjs";
 import { CODEX_AUTO_MODEL_SLUG } from "../../lib/harnesses/codex/catalog.mjs";
 import { patchCodexCatalogRefRaw } from "../../lib/harnesses/codex/toml-patch.mjs";
-import { globalConfigPath, recordHarnessCustomPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { globalConfigPath, readGlobalConfig, recordHarnessCustomPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { writeJson } from "../../lib/io/json.mjs";
 import { FW_CLAUDE_KEY, FW_CODEX_KEY, seedKeychainConfig, seedServerlessCatalogCache, mockServerlessModel, importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfPosix, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
 import { fileURLToPath } from "node:url";
 import * as registry from "../../lib/harness/registry.mjs";
 import { HARNESS } from "../../lib/harness/id.mjs";
-import { runUninstallCommand } from "../../lib/cli/commands/global.mjs";
+import { dedupeRestoreJobs, restoreHarnessConfigs, runUninstallCommand } from "../../lib/cli/commands/global.mjs";
 import { vscodeDataDir, vscodeStateDbPath, writeVscodeBackup } from "../../lib/harnesses/vscode/core.mjs";
 import { detectVscodeInstall } from "../../lib/harnesses/vscode/install.mjs";
 import { ensureItemTable, readItemTableValue, writeItemTableValue } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
@@ -1138,6 +1142,818 @@ describe("uninstall after an interrupted on", () => {
     });
   });
 
+  it("restores default Droid JSONC settings and model selection byte for byte on uninstall after factory on --data-dir", async () => {
+    await withTempHome("uninstall-droid-datadir-", async (home) => {
+      const settingsPath = droidSettingsPath(home);
+      const customDataDir = path.join(home, "droid-backups");
+      const original = [
+        "{",
+        "  // keep my built-in selection and comments",
+        '  "model": "example-builtin-model",',
+        '  "autonomyLevel": "medium"',
+        "}",
+        "",
+      ].join("\n");
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, original);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      const on = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(on.code, 0, on.stderr);
+      assert.notEqual(await readFile(settingsPath, "utf8"), original);
+      assert.equal(await pathExists(droidBackupPath(customDataDir, settingsPath)), true);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), original);
+      assert.equal(await pathExists(droidBackupPath(customDataDir, settingsPath)), false);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("keeps user edits and restores original Droid model on uninstall when a later --data-dir backup is snapshot-free", async () => {
+    await withTempHome("uninstall-droid-edited-datadir-", async (home) => {
+      const settingsPath = droidSettingsPath(home);
+      const customDataDir = path.join(home, "droid-backups-fresh");
+      const original = [
+        "{",
+        "  // keep my built-in selection",
+        '  "model": "example-builtin-model",',
+        '  "autonomyLevel": "medium"',
+        "}",
+        "",
+      ].join("\n");
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, original);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      const firstOn = await runFireconnect(["factory", "on", "--skip-install-check"], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+      const secondOn = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+
+      const edited = JSON.parse(await readFile(settingsPath, "utf8"));
+      edited.autonomyLevel = "high";
+      await writeFile(settingsPath, `${JSON.stringify(edited, null, 2)}\n`);
+
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: droidDataDir(home) }), "snapshot");
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "matching");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      const restored = JSON.parse(await readFile(settingsPath, "utf8"));
+      assert.equal(restored.autonomyLevel, "high");
+      assert.equal(restored.model, "example-builtin-model");
+      assert.equal(restored.customModels, undefined);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  for (const editAutonomy of [false, true]) {
+    it(`restores new-model on Droid uninstall after --data-dir on, plain off, and default reconnect (${editAutonomy ? "edited" : "unedited"})`, async () => {
+      await withTempHome(`uninstall-droid-reconnect-${editAutonomy ? "edited" : "exact"}-`, async (home) => {
+        const settingsPath = droidSettingsPath(home);
+        const customDataDir = path.join(home, "custom");
+        const initial = `${JSON.stringify({ model: "initial-model", autonomyLevel: "medium" }, null, 2)}\n`;
+        const updated = `${JSON.stringify({ model: "new-model", autonomyLevel: "medium" }, null, 2)}\n`;
+        await mkdir(path.dirname(settingsPath), { recursive: true });
+        await writeFile(settingsPath, initial);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+        const firstOn = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+        assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [{ dataDir: customDataDir }]);
+
+        const off = await runFireconnect(["factory", "off"], env);
+        assert.equal(off.code, 0, off.stderr);
+        assert.equal((await readGlobalConfig(home)).harnesses.factory.customPaths, undefined);
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+
+        await writeFile(settingsPath, updated);
+        const secondOn = await runFireconnect(["factory", "on", "--skip-install-check"], env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+
+        if (editAutonomy) {
+          const edited = JSON.parse(await readFile(settingsPath, "utf8"));
+          edited.autonomyLevel = "high";
+          await writeFile(settingsPath, `${JSON.stringify(edited, null, 2)}\n`);
+        }
+
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: droidDataDir(home) }), editAutonomy ? "snapshot" : "exact");
+
+        const uninstall = await runFireconnect(["uninstall", "--force"], env);
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        if (editAutonomy) {
+          const restored = JSON.parse(await readFile(settingsPath, "utf8"));
+          assert.equal(restored.model, "new-model");
+          assert.equal(restored.autonomyLevel, "high");
+          assert.equal(restored.customModels, undefined);
+        } else {
+          assert.equal(await readFile(settingsPath, "utf8"), updated);
+        }
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  }
+
+  for (const editAutonomy of [false, true]) {
+    it(`restores new-model on Droid uninstall when reusing a retired --data-dir after default reconnect (${editAutonomy ? "edited" : "unedited"})`, async () => {
+      await withTempHome(`uninstall-droid-reuse-datadir-${editAutonomy ? "edited" : "exact"}-`, async (home) => {
+        const settingsPath = droidSettingsPath(home);
+        const customDataDir = path.join(home, "custom");
+        const initial = `${JSON.stringify({ model: "initial-model", autonomyLevel: "medium" }, null, 2)}\n`;
+        const updated = `${JSON.stringify({ model: "new-model", autonomyLevel: "medium" }, null, 2)}\n`;
+        await mkdir(path.dirname(settingsPath), { recursive: true });
+        await writeFile(settingsPath, initial);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+        assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+        assert.equal((await runFireconnect(["factory", "off"], env)).code, 0);
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+
+        await writeFile(settingsPath, updated);
+        assert.equal((await runFireconnect(["factory", "on", "--skip-install-check"], env)).code, 0);
+        assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+
+        if (editAutonomy) {
+          const edited = JSON.parse(await readFile(settingsPath, "utf8"));
+          edited.autonomyLevel = "high";
+          await writeFile(settingsPath, `${JSON.stringify(edited, null, 2)}\n`);
+        }
+
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "matching");
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: droidDataDir(home) }), editAutonomy ? "snapshot" : "exact");
+
+        const uninstall = await runFireconnect(["uninstall", "--force"], env);
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        if (editAutonomy) {
+          const restored = JSON.parse(await readFile(settingsPath, "utf8"));
+          assert.equal(restored.model, "new-model");
+          assert.equal(restored.autonomyLevel, "high");
+          assert.equal(restored.customModels, undefined);
+        } else {
+          assert.equal(await readFile(settingsPath, "utf8"), updated);
+        }
+        assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  }
+
+  it("takes a fresh Droid snapshot when reusing a retired --data-dir directly after plain off", async () => {
+    await withTempHome("uninstall-droid-direct-reuse-datadir-", async (home) => {
+      const settingsPath = droidSettingsPath(home);
+      const customDataDir = path.join(home, "custom");
+      const initial = `${JSON.stringify({ model: "initial-model", autonomyLevel: "medium" }, null, 2)}\n`;
+      const updated = `${JSON.stringify({ model: "new-model", autonomyLevel: "high" }, null, 2)}\n`;
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, initial);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+      assert.equal((await runFireconnect(["factory", "off"], env)).code, 0);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+
+      await writeFile(settingsPath, updated);
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "exact");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), updated);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("retires default Droid backup when disconnected via a different --data-dir", async () => {
+    await withTempHome("uninstall-droid-default-retired-by-custom-off-", async (home) => {
+      const settingsPath = droidSettingsPath(home);
+      const otherDataDir = path.join(home, "other");
+      const initial = `${JSON.stringify({ model: "initial-model", autonomyLevel: "medium" }, null, 2)}\n`;
+      const updated = `${JSON.stringify({ model: "new-model", autonomyLevel: "high" }, null, 2)}\n`;
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, initial);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check"], env)).code, 0);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: droidDataDir(home) }), "exact");
+
+      assert.equal((await runFireconnect(["factory", "off", "--data-dir", otherDataDir], env)).code, 0);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: droidDataDir(home) }), "none");
+
+      await writeFile(settingsPath, updated);
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check"], env)).code, 0);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), updated);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("retires stale Droid --data-dir association on fresh default reconnect without dropping another config path", async () => {
+    await withTempHome("uninstall-droid-stale-reconnect-", async (home) => {
+      const settingsPath = droidSettingsPath(home);
+      const otherSettingsPath = path.join(home, "other-profile", "settings.json");
+      const customDataDir = path.join(home, "custom-default");
+      const otherDataDir = path.join(home, "custom-other");
+      const initial = `${JSON.stringify({ model: "initial-model", autonomyLevel: "medium" }, null, 2)}\n`;
+      const updated = `${JSON.stringify({ model: "new-model", autonomyLevel: "medium" }, null, 2)}\n`;
+      const otherOriginal = `${JSON.stringify({ model: "other-model", autonomyLevel: "low" }, null, 2)}\n`;
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await mkdir(path.dirname(otherSettingsPath), { recursive: true });
+      await writeFile(settingsPath, initial);
+      await writeFile(otherSettingsPath, otherOriginal);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+      assert.equal(
+        (await runFireconnect(["factory", "on", "--skip-install-check", "--config-path", otherSettingsPath, "--data-dir", otherDataDir], env)).code,
+        0,
+      );
+
+      // Simulate manual disconnect (or plain off from an older CLI) leaving the stale dataDir record.
+      await writeFile(settingsPath, updated);
+      const reconnect = await runFireconnect(["factory", "on", "--skip-install-check"], env);
+      assert.equal(reconnect.code, 0, reconnect.stderr);
+      assert.deepEqual(
+        (await readGlobalConfig(home)).harnesses.factory.customPaths,
+        [{ configPath: otherSettingsPath, dataDir: otherDataDir }],
+      );
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+      assert.equal(await inspectDroidBackup({ settingsPath: otherSettingsPath, dataDir: otherDataDir }), "exact");
+
+      // Reusing the retired dataDir after reconnect must not revive the earlier snapshot.
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "matching");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), updated);
+      assert.equal(await readFile(otherSettingsPath, "utf8"), otherOriginal);
+      assert.equal(await inspectDroidBackup({ settingsPath, dataDir: customDataDir }), "none");
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("retires stale --config-path --data-dir association on off without dropping default config's --data-dir", async () => {
+    await withTempHome("uninstall-droid-custom-config-reconnect-", async (home) => {
+      const defaultSettings = droidSettingsPath(home);
+      const workSettings = path.join(home, "work", "settings.json");
+      const defaultDataDir = path.join(home, "default-backups");
+      const workDataDir = path.join(home, "work-backups");
+      const defaultOriginal = `${JSON.stringify({ model: "default-model", autonomyLevel: "low" }, null, 2)}\n`;
+      const workInitial = `${JSON.stringify({ model: "initial-model", autonomyLevel: "medium" }, null, 2)}\n`;
+      const workUpdated = `${JSON.stringify({ model: "new-model", autonomyLevel: "medium" }, null, 2)}\n`;
+      await mkdir(path.dirname(defaultSettings), { recursive: true });
+      await mkdir(path.dirname(workSettings), { recursive: true });
+      await writeFile(defaultSettings, defaultOriginal);
+      await writeFile(workSettings, workInitial);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+      assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", defaultDataDir], env)).code, 0);
+      assert.equal(
+        (await runFireconnect(["factory", "on", "--skip-install-check", "--config-path", workSettings, "--data-dir", workDataDir], env)).code,
+        0,
+      );
+
+      const offWork = await runFireconnect(["factory", "off", "--config-path", workSettings], env);
+      assert.equal(offWork.code, 0, offWork.stderr);
+      assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [{ dataDir: defaultDataDir }]);
+      assert.equal(await inspectDroidBackup({ settingsPath: workSettings, dataDir: workDataDir }), "none");
+      assert.equal(await inspectDroidBackup({ settingsPath: defaultSettings, dataDir: defaultDataDir }), "exact");
+
+      await writeFile(workSettings, workUpdated);
+      const reconnectWork = await runFireconnect(["factory", "on", "--skip-install-check", "--config-path", workSettings], env);
+      assert.equal(reconnectWork.code, 0, reconnectWork.stderr);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(defaultSettings, "utf8"), defaultOriginal);
+      assert.equal(await readFile(workSettings, "utf8"), workUpdated);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  for (const deleteBeforeUninstall of [false, true]) {
+    it(`restores latest Pi Roam models.json on uninstall after --data-dir on, plain off, and default reconnect (${deleteBeforeUninstall ? "snapshot" : "exact"})`, async () => {
+      await withTempHome(`uninstall-pi-roam-reconnect-${deleteBeforeUninstall ? "snapshot" : "exact"}-`, async (home) => {
+        const modelsPath = piRoamModelsPath(home, "", { env: {} });
+        const customDataDir = path.join(home, "custom-roam");
+        const initial = [
+          "{",
+          "  // initial comment",
+          '  "providers": {}',
+          "}",
+          "",
+        ].join("\n");
+        const updated = [
+          "{",
+          "  // new comment",
+          '  "providers": {}',
+          "}",
+          "",
+        ].join("\n");
+        await mkdir(path.dirname(modelsPath), { recursive: true });
+        await writeFile(modelsPath, initial);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", NEXUS_PI_ROAM_KEY_HELPER: "0" };
+        assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+        const firstOn = await runFireconnect(["pi-roam", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+        const off = await runFireconnect(["pi-roam", "off"], env);
+        assert.equal(off.code, 0, off.stderr);
+        assert.equal((await readGlobalConfig(home)).harnesses["pi-roam"].customPaths, undefined);
+        assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: customDataDir }), "none");
+
+        await writeFile(modelsPath, updated);
+        const secondOn = await runFireconnect(["pi-roam", "on", "--skip-install-check"], env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+
+        if (deleteBeforeUninstall) {
+          await rm(modelsPath);
+        }
+        assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: customDataDir }), "none");
+        assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: piRoamDataDir(home) }), deleteBeforeUninstall ? "snapshot" : "exact");
+
+        const uninstall = await runFireconnect(["uninstall", "--force"], env);
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        assert.equal(await readFile(modelsPath, "utf8"), updated);
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  }
+
+  for (const viaDefaultReconnect of [false, true]) {
+    it(`restores latest Pi Roam models.json on uninstall when reusing a retired --data-dir (${viaDefaultReconnect ? "after default reconnect" : "direct reuse"})`, async () => {
+      await withTempHome(`uninstall-pi-roam-reuse-datadir-${viaDefaultReconnect ? "default" : "direct"}-`, async (home) => {
+        const modelsPath = piRoamModelsPath(home, "", { env: {} });
+        const customDataDir = path.join(home, "custom-roam");
+        const initial = [
+          "{",
+          "  // initial comment",
+          '  "providers": {}',
+          "}",
+          "",
+        ].join("\n");
+        const updated = [
+          "{",
+          "  // new comment",
+          '  "providers": {}',
+          "}",
+          "",
+        ].join("\n");
+        await mkdir(path.dirname(modelsPath), { recursive: true });
+        await writeFile(modelsPath, initial);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", NEXUS_PI_ROAM_KEY_HELPER: "0" };
+        assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+        assert.equal((await runFireconnect(["pi-roam", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+        assert.equal((await runFireconnect(["pi-roam", "off"], env)).code, 0);
+        assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: customDataDir }), "none");
+
+        await writeFile(modelsPath, updated);
+        if (viaDefaultReconnect) {
+          assert.equal((await runFireconnect(["pi-roam", "on", "--skip-install-check"], env)).code, 0);
+        }
+        assert.equal((await runFireconnect(["pi-roam", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+        assert.equal(
+          await inspectPiRoamBackup({ modelsPath, dataDir: customDataDir }),
+          viaDefaultReconnect ? "matching" : "exact",
+        );
+
+        const uninstall = await runFireconnect(["uninstall", "--force"], env);
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        assert.equal(await readFile(modelsPath, "utf8"), updated);
+        assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: customDataDir }), "none");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  }
+
+  for (const editBackend of [false, true]) {
+    it(`restores latest Hermes model and .env on uninstall after --data-dir on, plain off, and default reconnect (${editBackend ? "edited" : "unedited"})`, async () => {
+      await withTempHome(`uninstall-hermes-reconnect-${editBackend ? "edited" : "exact"}-`, async (home) => {
+        const configPath = path.join(hermesHomePath(home, { ...isolatedProfileEnv(home), HERMES_HOME: "" }), "config.yaml");
+        const envPath = hermesEnvPath(configPath);
+        const customDataDir = path.join(home, "custom-hermes");
+        const initialConfig = [
+          "model:",
+          "  provider: openrouter",
+          "  default: initial-model",
+          "terminal:",
+          "  backend: local",
+          "",
+        ].join("\n");
+        const updatedConfig = [
+          "model:",
+          "  provider: openrouter",
+          "  default: new-model",
+          "terminal:",
+          "  backend: local",
+          "",
+        ].join("\n");
+        const initialEnv = "OPENROUTER_API_KEY=sk-or\nFIREWORKS_API_KEY=fw_initial\n";
+        const updatedEnv = "OPENROUTER_API_KEY=sk-or\nFIREWORKS_API_KEY=fw_new\n";
+        await mkdir(path.dirname(configPath), { recursive: true });
+        await writeFile(configPath, initialConfig);
+        await writeFile(envPath, initialEnv);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+        const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+        const off = await runFireconnect(["hermes", "off"], env);
+        assert.equal(off.code, 0, off.stderr);
+        assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+        assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+
+        await writeFile(configPath, updatedConfig);
+        await writeFile(envPath, updatedEnv);
+        const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+
+        if (editBackend) {
+          const editedConfig = (await readFile(configPath, "utf8")).replace("backend: local", "backend: docker");
+          await writeFile(configPath, editedConfig);
+        }
+        assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+        assert.equal(await inspectHermesBackup({ configPath, dataDir: hermesDataDir(home) }), editBackend ? "snapshot" : "exact");
+
+        const uninstall = await runFireconnect(["uninstall", "--force"], env);
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        if (editBackend) {
+          const restoredConfig = await readFile(configPath, "utf8");
+          assert.match(restoredConfig, /backend:\s*docker/);
+          assert.match(restoredConfig, /provider:\s*openrouter/);
+          assert.match(restoredConfig, /default:\s*new-model/);
+        } else {
+          assert.equal(await readFile(configPath, "utf8"), updatedConfig);
+        }
+        assert.equal(await readFile(envPath, "utf8"), updatedEnv);
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  }
+
+  it("preserves Hermes config.yaml and .env edits on uninstall when reusing a retired --data-dir", async () => {
+    await withTempHome("uninstall-hermes-reuse-datadir-", async (home) => {
+      const configPath = path.join(hermesHomePath(home, { ...isolatedProfileEnv(home), HERMES_HOME: "" }), "config.yaml");
+      const envPath = hermesEnvPath(configPath);
+      const customDataDir = path.join(home, "custom");
+      const initialConfig = [
+        "model:",
+        "  provider: openrouter",
+        "  default: initial-model",
+        "terminal:",
+        "  backend: local",
+        "",
+      ].join("\n");
+      const initialEnv = "OPENROUTER_API_KEY=sk-or\nUSER_PREFERENCE=old\n";
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, initialConfig);
+      await writeFile(envPath, initialEnv);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+      const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+      const off = await runFireconnect(["hermes", "off"], env);
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+
+      const updatedConfig = (await readFile(configPath, "utf8")).replace("backend: local", "backend: docker");
+      const updatedEnv = (await readFile(envPath, "utf8")).replace("USER_PREFERENCE=old", "USER_PREFERENCE=new");
+      await writeFile(configPath, updatedConfig);
+      await writeFile(envPath, updatedEnv);
+
+      const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+      assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "exact");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      const restoredConfig = await readFile(configPath, "utf8");
+      const restoredEnv = await readFile(envPath, "utf8");
+      assert.match(restoredConfig, /backend:\s*docker/);
+      assert.doesNotMatch(restoredConfig, /backend:\s*local/);
+      assert.match(restoredEnv, /USER_PREFERENCE=new/);
+      assert.doesNotMatch(restoredEnv, /USER_PREFERENCE=old/);
+      assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("restores deleted Pi Roam models.json from original snapshot on uninstall when a later --data-dir backup is snapshot-free", async () => {
+    await withTempHome("uninstall-pi-roam-deleted-datadir-", async (home) => {
+      const modelsPath = piRoamModelsPath(home, "", { env: {} });
+      const customDataDir = path.join(home, "roam-backups-fresh");
+      const original = [
+        "{",
+        "  // keep my Pi Roam comments",
+        '  "providers": {',
+        '    "mine": { "baseUrl": "https://mine.example/v1", "api": "openai-completions", "models": [] },',
+        "  },",
+        "}",
+        "",
+      ].join("\n");
+      await mkdir(path.dirname(modelsPath), { recursive: true });
+      await writeFile(modelsPath, original);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", NEXUS_PI_ROAM_KEY_HELPER: "0" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      const firstOn = await runFireconnect(["pi-roam", "on", "--skip-install-check"], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+      const secondOn = await runFireconnect(["pi-roam", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+
+      await rm(modelsPath);
+      assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: piRoamDataDir(home) }), "snapshot");
+      assert.equal(await inspectPiRoamBackup({ modelsPath, dataDir: customDataDir }), "matching");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(modelsPath, "utf8"), original);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("keeps user edits and restores original Hermes model and .env on uninstall when a later --data-dir backup is snapshot-free", async () => {
+    await withTempHome("uninstall-hermes-edited-datadir-", async (home) => {
+      const configPath = path.join(hermesHomePath(home, { ...isolatedProfileEnv(home), HERMES_HOME: "" }), "config.yaml");
+      const envPath = hermesEnvPath(configPath);
+      const customDataDir = path.join(home, "hermes-backups-fresh");
+      const originalConfig = [
+        "model:",
+        "  provider: openrouter",
+        "  default: anthropic/claude-sonnet-4",
+        "terminal:",
+        "  backend: local",
+        "",
+      ].join("\n");
+      const originalEnv = "OPENROUTER_API_KEY=sk-or\nFIREWORKS_API_KEY=fw_original\n";
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, originalConfig);
+      await writeFile(envPath, originalEnv);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check"], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+      const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+
+      const editedConfig = (await readFile(configPath, "utf8")).replace("backend: local", "backend: docker");
+      await writeFile(configPath, editedConfig);
+
+      assert.equal(await inspectHermesBackup({ configPath, dataDir: hermesDataDir(home) }), "snapshot");
+      assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "matching");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      const restoredConfig = await readFile(configPath, "utf8");
+      assert.match(restoredConfig, /backend:\s*docker/);
+      assert.match(restoredConfig, /provider:\s*openrouter/);
+      assert.match(restoredConfig, /default:\s*anthropic\/claude-sonnet-4/);
+      assert.equal(await readFile(envPath, "utf8"), originalEnv);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("restores original Hermes plugin, provider, and .env on uninstall after HTTP-Referer removal and switching backup dirs in both orders", async () => {
+    const userPlugin = "# user's own fireworks provider plugin before uninstall\nCUSTOM_PLUGIN = 4\n";
+
+    for (const order of ["default-then-custom", "custom-then-default"]) {
+      await withTempHome(`uninstall-hermes-strip-referer-${order}-`, async (home) => {
+        const configPath = path.join(hermesHomePath(home, { ...isolatedProfileEnv(home), HERMES_HOME: "" }), "config.yaml");
+        const envPath = hermesEnvPath(configPath);
+        const pluginDir = path.join(path.dirname(configPath), "plugins", "model-providers", "fireworks");
+        const pluginInit = path.join(pluginDir, "__init__.py");
+        const pluginManifest = path.join(pluginDir, "plugin.yaml");
+        const customDataDir = path.join(home, "other");
+        const originalConfig = [
+          "model:",
+          "  provider: openrouter",
+          "  default: anthropic/claude-sonnet-4",
+          "terminal:",
+          "  backend: local",
+          "",
+        ].join("\n");
+        const originalEnv = "OPENROUTER_API_KEY=sk-or\n";
+        await mkdir(pluginDir, { recursive: true });
+        await writeFile(configPath, originalConfig);
+        await writeFile(envPath, originalEnv);
+        await writeFile(pluginInit, userPlugin);
+
+        const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+        assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+        const firstArgs = order === "default-then-custom"
+          ? ["hermes", "on", "--skip-install-check"]
+          : ["hermes", "on", "--skip-install-check", "--data-dir", customDataDir];
+        const secondArgs = order === "default-then-custom"
+          ? ["hermes", "on", "--skip-install-check", "--data-dir", customDataDir]
+          : ["hermes", "on", "--skip-install-check"];
+
+        const firstOn = await runFireconnect(firstArgs, env);
+        assert.equal(firstOn.code, 0, firstOn.stderr);
+        assert.notEqual(await readFile(pluginInit, "utf8"), userPlugin);
+        assert.match(await readFile(envPath, "utf8"), /FIREWORKS_API_KEY=/);
+
+        const doc = parseDocument(await readFile(configPath, "utf8"));
+        assert.equal(doc.hasIn(["providers", "fireworks", "extra_headers", "HTTP-Referer"]), true);
+        doc.deleteIn(["providers", "fireworks", "extra_headers", "HTTP-Referer"]);
+        await writeFile(configPath, doc.toString({ flowCollectionPadding: false }));
+
+        const secondOn = await runFireconnect(secondArgs, env);
+        assert.equal(secondOn.code, 0, secondOn.stderr);
+
+        const originalDir = order === "default-then-custom" ? hermesDataDir(home) : customDataDir;
+        const switchedDir = order === "default-then-custom" ? customDataDir : hermesDataDir(home);
+        assert.equal(await inspectHermesBackup({ configPath, dataDir: originalDir }), "exact");
+        assert.equal(await inspectHermesBackup({ configPath, dataDir: switchedDir }), "matching");
+
+        const uninstall = await runFireconnect(["uninstall", "--force"], env);
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        assert.equal(await readFile(pluginInit, "utf8"), userPlugin);
+        assert.equal(await pathExists(pluginManifest), false);
+        const restoredConfig = await readFile(configPath, "utf8");
+        assert.equal(restoredConfig, originalConfig);
+        const parsed = parse(restoredConfig);
+        assert.equal(parsed.model.provider, "openrouter");
+        assert.equal(parsed.model.default, "anthropic/claude-sonnet-4");
+        assert.equal(parsed.providers, undefined);
+        assert.equal(await readFile(envPath, "utf8"), originalEnv);
+        assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    }
+  });
+
+  it("restores default Pi Roam JSONC models.json byte for byte on uninstall after pi-roam on --data-dir", async () => {
+    await withTempHome("uninstall-pi-roam-datadir-", async (home) => {
+      const modelsPath = piRoamModelsPath(home, "", { env: {} });
+      const customDataDir = path.join(home, "roam-backups");
+      const original = [
+        "{",
+        "  // keep my Pi Roam comments",
+        '  "providers": {',
+        '    "mine": { "baseUrl": "https://mine.example/v1", "api": "openai-completions", "models": [] },',
+        "  },",
+        "}",
+        "",
+      ].join("\n");
+      await mkdir(path.dirname(modelsPath), { recursive: true });
+      await writeFile(modelsPath, original);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", NEXUS_PI_ROAM_KEY_HELPER: "0" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      const on = await runFireconnect(["pi-roam", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(on.code, 0, on.stderr);
+      assert.notEqual(await readFile(modelsPath, "utf8"), original);
+      assert.equal(await pathExists(piRoamBackupPath(customDataDir, modelsPath)), true);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(modelsPath, "utf8"), original);
+      assert.equal(await pathExists(piRoamBackupPath(customDataDir, modelsPath)), false);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("restores an oversized Hermes snapshot byte for byte on uninstall when a later --data-dir holds a snapshot-free backup", async () => {
+    await withTempHome("uninstall-hermes-large-datadir-dedupe-", async (home) => {
+      const configPath = path.join(hermesHomePath(home, { ...isolatedProfileEnv(home), HERMES_HOME: "" }), "config.yaml");
+      const envPath = hermesEnvPath(configPath);
+      const originalDataDir = path.join(home, "hermes-backups-original");
+      const laterDataDir = path.join(home, "hermes-backups-later");
+      const originalConfig = [
+        `# ${"x".repeat(8 * 1024 * 1024 + 1024)}`,
+        "# keep my original hermes config",
+        "model:",
+        "  provider: openrouter",
+        "  default: anthropic/claude-sonnet-4",
+        "  api_key: sk-or-original",
+        "terminal:",
+        "  backend: local  # keep me",
+        "",
+      ].join("\n");
+      const originalEnv = "OPENROUTER_API_KEY=sk-or\n\nFIREWORKS_API_KEY=fw_original\n";
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, originalConfig);
+      await writeFile(envPath, originalEnv);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+      const firstOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", originalDataDir], env);
+      assert.equal(firstOn.code, 0, firstOn.stderr);
+      const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", laterDataDir], env);
+      assert.equal(secondOn.code, 0, secondOn.stderr);
+
+      const originalBackup = hermesBackupPath(originalDataDir, configPath);
+      const laterBackup = hermesBackupPath(laterDataDir, configPath);
+      assert.ok((await stat(configPath)).size > 8 * 1024 * 1024);
+      assert.ok((await stat(originalBackup)).size > 8 * 1024 * 1024);
+      assert.equal(JSON.parse(await readFile(laterBackup, "utf8")).configSnapshot, undefined);
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(configPath, "utf8"), originalConfig);
+      assert.equal(await readFile(envPath, "utf8"), originalEnv);
+      assert.equal(await pathExists(originalBackup), false);
+      assert.equal(await pathExists(path.join(home, ".nexus")), false);
+    });
+  });
+
+  it("restores all jobs for a custom-path restore harness without a restorableConfigTarget", async () => {
+    await withTempHome("uninstall-dedupe-no-target-", async (home) => {
+      const customConfig = path.join(home, "custom", "opencode.json");
+      const adapter = registry.getHarness(HARNESS.OPENCODE);
+      const origOff = adapter.off;
+      const calls = [];
+      adapter.off = async (offCtx) => {
+        calls.push({ configPath: offCtx.configPath, dataDir: offCtx.dataDir });
+        return "restored";
+      };
+      try {
+        const result = await restoreHarnessConfigs(
+          { home, force: true },
+          home,
+          HARNESS.OPENCODE,
+          true,
+          {
+            includeDefault: true,
+            customs: [{ configPath: customConfig }],
+            restorableHarnesses: new Set([HARNESS.OPENCODE]),
+          },
+        );
+        assert.deepEqual(result, { ok: true, outcome: "restored" });
+        assert.deepEqual(calls, [
+          { configPath: "", dataDir: "" },
+          { configPath: customConfig, dataDir: "" },
+        ]);
+      } finally {
+        adapter.off = origOff;
+      }
+    });
+  });
+
+  it("keeps null-target jobs in input order while deduplicating targeted jobs in dedupeRestoreJobs", async () => {
+    await withTempHome("uninstall-dedupe-mixed-targets-", async (home) => {
+      const sharedPath = path.join(home, "shared.json");
+      const otherPath = path.join(home, "other.json");
+      const rawJobs = [
+        { configPath: sharedPath, dataDir: path.join(home, "data-a") },
+        { configPath: path.join(home, "untargeted.json") },
+        { configPath: sharedPath, dataDir: path.join(home, "data-b") },
+        { configPath: otherPath },
+      ];
+      const planned = await dedupeRestoreJobs(
+        { home },
+        home,
+        HARNESS.OPENCODE,
+        rawJobs,
+        {
+          restorableHarnesses: new Set([HARNESS.OPENCODE]),
+          configTarget: (_ctx, _home, _harnessId, overrides) => {
+            if (overrides.configPath === sharedPath) {
+              return {
+                configPath: sharedPath,
+                inspect: async () => (overrides.dataDir?.endsWith("data-b") ? "exact" : "matching"),
+              };
+            }
+            if (overrides.configPath === otherPath) {
+              return { configPath: otherPath, inspect: async () => "matching" };
+            }
+            return null;
+          },
+        },
+      );
+      assert.deepEqual(planned, [rawJobs[2], rawJobs[1], rawJobs[3]]);
+    });
+  });
+
   it("restores a custom Droid config deleted while connected", async () => {
     await withTempHome("uninstall-custom-droid-deleted-", async (home) => {
       const droidPath = path.join(home, "profiles", "droid", "settings.json");
@@ -1949,5 +2765,615 @@ describe("uninstall after an interrupted on", () => {
         }
       });
     });
+  });
+
+  itIfSymlinks("refuses a second Hermes home sharing only config.yaml before changing either home's files", async () => {
+    for (const linkFirst of [true, false]) {
+      await withTempHome("hermes-shared-config-", async (home) => {
+        await withIsolatedProfileEnv(home, async () => {
+          const link = path.join(hermesHomePath(home, isolatedProfileEnv(home)), "config.yaml");
+          const target = path.join(home, "other", "config.yaml");
+          const original = "model:\n  provider: example\n  default: initial-model\n";
+          const files = [link, target].flatMap((config, i) => [
+            [hermesEnvPath(config), `SETTING=home-${i}\n`],
+            [path.join(path.dirname(config), "plugins", "model-providers", "fireworks", "__init__.py"), `# home ${i}\n`],
+          ]);
+          for (const [file, value] of files) {
+            await mkdir(path.dirname(file), { recursive: true });
+            await writeFile(file, value);
+          }
+          await writeFile(target, original);
+          await symlink(target, link);
+          const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+          const on = (file) => runFireconnect(["hermes", "on", "--skip-install-check", "--config-path", file], env);
+          const [first, second] = linkFirst ? [link, target] : [target, link];
+          assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+          const connected = await on(first);
+          assert.equal(connected.code, 0, connected.stderr);
+          const contents = () => Promise.all([target, ...files.map(([file]) => file),
+            hermesBackupPath(hermesDataDir(home), first)].map((file) => readFile(file, "utf8")));
+          const before = await contents();
+          const blocked = await on(second);
+          assert.notEqual(blocked.code, 0);
+          assert.match(blocked.stderr, /Hermes homes/);
+          assert.ok((await contents()).every((value, i) => value === before[i]));
+          if (linkFirst) {
+            const switched = await runFireconnect(["hermes", "on"], { ...env, HERMES_HOME: path.dirname(target) });
+            assert.notEqual(switched.code, 0);
+            assert.match(switched.stderr, /Hermes homes/);
+            assert.ok((await contents()).every((value, i) => value === before[i]));
+          }
+          assert.equal(await pathExists(hermesBackupPath(hermesDataDir(home), second)), false);
+          const result = await runFireconnect(["uninstall", "--force"], env);
+          assert.equal(result.code, 0, result.stderr);
+          assert.equal((await lstat(link)).isSymbolicLink(), true);
+          assert.equal(await readFile(target, "utf8"), original);
+          for (const [file, value] of files) assert.equal(await readFile(file, "utf8"), value);
+        });
+      });
+    }
+  });
+
+  itIfSymlinks("allows a Hermes directory alias that shares all companion files", async () => {
+    await withTempHome("hermes-shared-home-", async (home) => {
+      const dir = hermesHomePath(home, isolatedProfileEnv(home));
+      const alias = path.join(home, "alias");
+      const original = "model:\n  provider: example\n";
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "config.yaml"), original);
+      await writeFile(path.join(dir, ".env"), "KEEP=1\n");
+      await symlink(dir, alias, "dir");
+      for (const args of [
+        ["login", "--api-key", FW_CLAUDE_KEY],
+        ["hermes", "on"],
+        ["hermes", "on", "--config-path", path.join(alias, "config.yaml")],
+        ["hermes", "off", "--config-path", path.join(alias, "config.yaml")],
+      ]) {
+        const result = await runFireconnect(args, env);
+        assert.equal(result.code, 0, result.stderr);
+      }
+      assert.equal(await readFile(path.join(dir, "config.yaml"), "utf8"), original);
+      assert.ok(await readFile(path.join(dir, ".env"), "utf8") === "KEEP=1\n");
+    });
+  });
+
+  itIfSymlinks("keeps both backups when competing Hermes homes already share the YAML", async () => {
+    await withTempHome("hermes-existing-homes-", async (home) => {
+      const link = path.join(hermesHomePath(home, isolatedProfileEnv(home)), "config.yaml");
+      const target = path.join(home, "second", "config.yaml");
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      await mkdir(path.dirname(link), { recursive: true });
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, "model:\n  provider: example\n");
+      await symlink(target, link);
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      assert.equal((await runFireconnect(["hermes", "on"], env)).code, 0);
+      const first = hermesBackupPath(hermesDataDir(home), link);
+      const second = hermesBackupPath(hermesDataDir(home), target);
+      await writeJson(second, { ...JSON.parse(await readFile(first, "utf8")), configPath: target });
+      const files = [target, hermesEnvPath(link), first, second];
+      const before = await Promise.all(files.map((file) => readFile(file, "utf8")));
+      for (const args of [["hermes", "off"], ["uninstall", "--force"]]) {
+        const result = await runFireconnect(args, env);
+        assert.notEqual(result.code, 0);
+        assert.match(result.stdout + result.stderr, /Hermes homes/);
+        for (const [i, file] of files.entries()) assert.ok(await readFile(file, "utf8") === before[i]);
+      }
+    });
+  });
+
+  it("restores the Hermes plugin and .env when neither backup started with a YAML file", async () => {
+    await withTempHome("hermes-companions-only-", async (home) => {
+      const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+      const dir = hermesHomePath(home, isolatedProfileEnv(home));
+      const config = path.join(dir, "config.yaml");
+      const plugin = path.join(dir, "plugins", "model-providers", "fireworks", "__init__.py");
+      const moved = path.join(home, "offline");
+      const custom = path.join(home, "second");
+      await mkdir(path.dirname(plugin), { recursive: true });
+      await writeFile(plugin, "# original\n");
+      await writeFile(hermesEnvPath(config), "KEEP=1\n");
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      assert.equal((await runFireconnect(["hermes", "on"], env)).code, 0);
+      await rm(config);
+      await rename(hermesDataDir(home), moved);
+      assert.equal((await runFireconnect(["hermes", "on", "--data-dir", custom], env)).code, 0);
+      await rename(moved, hermesDataDir(home));
+      const result = await runFireconnect(["hermes", "off", "--data-dir", custom], env);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(await pathExists(config), false);
+      assert.equal(await readFile(plugin, "utf8"), "# original\n");
+      assert.ok(await readFile(hermesEnvPath(config), "utf8") === "KEEP=1\n");
+    });
+  });
+
+  it("keeps conflicting original configs when a disconnected Factory backup returns", async () => {
+    await withTempHome("factory-conflicting-originals-", async (home) => {
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      const file = droidSettingsPath(home);
+      const first = droidDataDir(home);
+      const second = path.join(home, "second");
+      const moved = path.join(home, "offline");
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeJson(file, { model: "first-model" });
+      assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+      assert.equal((await runFireconnect(["factory", "on"], env)).code, 0);
+      await rename(first, moved);
+      await writeJson(file, { model: "second-model" });
+      assert.equal((await runFireconnect(["factory", "on", "--data-dir", second], env)).code, 0);
+      await rename(moved, first);
+      const files = [file, droidBackupPath(first, file), droidBackupPath(second, file)];
+      const before = await Promise.all(files.map((entry) => readFile(entry, "utf8")));
+      const result = await runFireconnect(["uninstall", "--force"], env);
+      assert.notEqual(result.code, 0);
+      assert.match(result.stdout + result.stderr, /Conflicting original configs/);
+      for (const [i, entry] of files.entries()) assert.ok(await readFile(entry, "utf8") === before[i]);
+    });
+  });
+
+  it("carries the original snapshot when re-enabling after deleting the config file (Factory, Pi Roam, Hermes)", async () => {
+    for (const harness of ["factory", "pi-roam", "hermes"]) {
+      for (const order of ["default-then-custom", "custom-then-default"]) {
+        for (const { exitMode, offline } of [
+          { exitMode: "off", offline: false }, { exitMode: "uninstall", offline: false },
+          { exitMode: "off", offline: true }, { exitMode: "uninstall", offline: true },
+        ]) {
+          await withTempHome(`uninstall-missing-carry-${harness}-${order}-${exitMode}-`, async (home) => {
+            await withIsolatedProfileEnv(home, async () => {
+              const customDataDir = path.join(home, "other");
+              const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", HERMES_HOME: "" };
+              assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+              let configPath;
+              let original;
+              let defaultDataDir;
+              let hermesEnvPathValue = "";
+              let hermesPluginInit = "";
+              let hermesPluginManifest = "";
+              const originalEnv = "OTHER_PROVIDER_KEY=keep-me\n";
+              const userPlugin = "# user plugin\nPROVIDER = 'custom'\n";
+              if (harness === "factory") {
+                configPath = droidSettingsPath(home);
+                original = '{\n  // keep me\n  "model": "initial-model"\n}\n';
+                defaultDataDir = droidDataDir(home);
+              } else if (harness === "pi-roam") {
+                configPath = piRoamModelsPath(home, "", { env: {} });
+                original = '{\n  "providers": {\n    "mine": { "baseUrl": "https://mine.example/v1", "api": "openai-completions", "models": [] }\n  }\n}\n';
+                defaultDataDir = piRoamDataDir(home);
+              } else {
+                configPath = path.join(hermesHomePath(home, isolatedProfileEnv(home)), "config.yaml");
+                original = "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4\n";
+                defaultDataDir = hermesDataDir(home);
+                hermesEnvPathValue = hermesEnvPath(configPath);
+                const pluginDir = path.join(path.dirname(configPath), "plugins", "model-providers", "fireworks");
+                hermesPluginInit = path.join(pluginDir, "__init__.py");
+                hermesPluginManifest = path.join(pluginDir, "plugin.yaml");
+                await mkdir(pluginDir, { recursive: true });
+                await writeFile(hermesEnvPathValue, originalEnv);
+                await writeFile(hermesPluginInit, userPlugin);
+              }
+              await mkdir(path.dirname(configPath), { recursive: true });
+              await writeFile(configPath, original);
+
+              const customFlags = ["--data-dir", customDataDir];
+              const [firstFlags, secondFlags] = order === "default-then-custom" ? [[], customFlags] : [customFlags, []];
+              const firstOn = await runFireconnect([harness, "on", ...firstFlags], env);
+              assert.equal(firstOn.code, 0, firstOn.stderr);
+              await rm(configPath);
+              const firstDir = order === "default-then-custom" ? defaultDataDir : customDataDir;
+              const moved = path.join(home, "temporarily-offline");
+              if (offline) await rename(firstDir, moved);
+              const secondOn = await runFireconnect([harness, "on", ...secondFlags], env);
+              assert.equal(secondOn.code, 0, secondOn.stderr);
+              if (offline) await rename(moved, firstDir);
+
+              const exitArgs = exitMode === "off"
+                ? [harness, "off", ...(offline ? secondFlags : firstFlags)]
+                : ["uninstall", "--force"];
+              if (offline) {
+                const backupPath = { factory: droidBackupPath, "pi-roam": piRoamBackupPath, hermes: hermesBackupPath }[harness];
+                const files = [configPath, backupPath(defaultDataDir, configPath), backupPath(customDataDir, configPath)];
+                const changed = exitMode === "off" ? configPath : backupPath(firstDir, configPath);
+                const saved = await readFile(changed, "utf8");
+                await writeFile(changed, exitMode === "off" ? saved + "\n" : "{invalid");
+                const before = await Promise.all(files.map((file) => readFile(file, "utf8")));
+                const blocked = await runFireconnect(exitArgs, env);
+                assert.notEqual(blocked.code, 0);
+                assert.match(blocked.stdout + blocked.stderr, exitMode === "off" ? /config changed/ : /could not verify/i);
+                for (const [i, file] of files.entries()) assert.ok(await readFile(file, "utf8") === before[i]);
+                await writeFile(changed, saved);
+              }
+              const exited = await runFireconnect(exitArgs, env);
+              assert.equal(exited.code, 0, exited.stderr);
+              assert.equal(await readFile(configPath, "utf8"), original);
+              if (harness === "factory") {
+                assert.equal(await inspectDroidBackup({ settingsPath: configPath, dataDir: defaultDataDir }), "none");
+                assert.equal(await inspectDroidBackup({ settingsPath: configPath, dataDir: customDataDir }), "none");
+              } else if (harness === "pi-roam") {
+                assert.equal(await inspectPiRoamBackup({ modelsPath: configPath, dataDir: defaultDataDir }), "none");
+                assert.equal(await inspectPiRoamBackup({ modelsPath: configPath, dataDir: customDataDir }), "none");
+              } else {
+                assert.equal(await readFile(hermesEnvPathValue, "utf8"), originalEnv);
+                assert.equal(await readFile(hermesPluginInit, "utf8"), userPlugin);
+                assert.equal(await pathExists(hermesPluginManifest), false);
+                assert.equal(await inspectHermesBackup({ configPath, dataDir: defaultDataDir }), "none");
+                assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+              }
+            });
+          });
+        }
+      }
+    }
+  });
+
+  it("ranks unusable backups above snapshot-free matching backups in dedupeRestoreJobs", async () => {
+    await withTempHome("uninstall-dedupe-unusable-rank-", async (home) => {
+      const sharedPath = path.join(home, "shared.json");
+      const rawJobs = [
+        { dataDir: path.join(home, "matching-dir") },
+        { dataDir: path.join(home, "unusable-dir") },
+      ];
+      const pick = async (ranks) => dedupeRestoreJobs(
+        { home },
+        home,
+        HARNESS.FACTORY,
+        rawJobs,
+        {
+          configTarget: (_ctx, _home, _harnessId, overrides) => ({
+            configPath: sharedPath,
+            inspect: async () => ranks[overrides.dataDir],
+          }),
+        },
+      );
+      assert.deepEqual(
+        await pick({ [rawJobs[0].dataDir]: "matching", [rawJobs[1].dataDir]: "unusable" }),
+        [rawJobs[1]],
+      );
+      assert.deepEqual(
+        await pick({ [rawJobs[0].dataDir]: "snapshot", [rawJobs[1].dataDir]: "unusable" }),
+        [rawJobs[0]],
+      );
+      assert.deepEqual(
+        await pick({ [rawJobs[0].dataDir]: "exact", [rawJobs[1].dataDir]: "unusable" }),
+        [rawJobs[0]],
+      );
+    });
+  });
+
+  it("refuses to strip or delete backups when a matching backup masks an unreadable backup", async () => {
+    const cases = [
+      { harness: "factory", mode: "truncate" },
+      { harness: "pi-roam", mode: "truncate" },
+      { harness: "hermes", mode: "truncate" },
+      ...(IS_WINDOWS || process.getuid?.() === 0 ? [] : [
+        { harness: "factory", mode: "chmod" },
+        { harness: "pi-roam", mode: "chmod" },
+      ]),
+    ];
+    for (const { harness, mode } of cases) {
+      for (const exitMode of ["off", "uninstall"]) {
+        await withTempHome(`uninstall-unusable-mask-${harness}-${mode}-${exitMode}-`, async (home) => {
+          await withIsolatedProfileEnv(home, async () => {
+            const customDataDir = path.join(home, "other");
+            const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", HERMES_HOME: "" };
+            assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+            let configPath;
+            let backupFile;
+            let hermesPluginInit = "";
+            const userPlugin = "# keep original plugin\n";
+            if (harness === "factory") {
+              configPath = droidSettingsPath(home);
+              await mkdir(path.dirname(configPath), { recursive: true });
+              await writeFile(configPath, '{"model":"initial-model"}\n');
+              backupFile = droidBackupPath(droidDataDir(home), configPath);
+            } else if (harness === "pi-roam") {
+              configPath = piRoamModelsPath(home, "", { env: {} });
+              await mkdir(path.dirname(configPath), { recursive: true });
+              await writeFile(configPath, '{"providers":{"mine":{"baseUrl":"https://mine.example/v1","api":"openai-completions","models":[]}}}\n');
+              backupFile = piRoamBackupPath(piRoamDataDir(home), configPath);
+            } else {
+              configPath = hermesConfigPath(home);
+              await mkdir(path.dirname(configPath), { recursive: true });
+              await writeFile(configPath, "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4\n");
+              const pluginDir = path.join(path.dirname(configPath), "plugins", "model-providers", "fireworks");
+              hermesPluginInit = path.join(pluginDir, "__init__.py");
+              await mkdir(pluginDir, { recursive: true });
+              await writeFile(hermesPluginInit, userPlugin);
+              backupFile = hermesBackupPath(hermesDataDir(home), configPath);
+            }
+
+            assert.equal((await runFireconnect([harness, "on", "--skip-install-check"], env)).code, 0);
+            assert.equal((await runFireconnect([harness, "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+            const routedConfig = await readFile(configPath, "utf8");
+            const routedPlugin = hermesPluginInit ? await readFile(hermesPluginInit, "utf8") : "";
+
+            try {
+              if (mode === "chmod") {
+                await chmod(backupFile, 0o620);
+              } else {
+                await writeFile(backupFile, "{", { mode: 0o600 });
+              }
+              const exitArgs = exitMode === "off" ? [harness, "off"] : ["uninstall", "--force"];
+              const exited = await runFireconnect(exitArgs, env);
+              assert.notEqual(exited.code, 0, `${harness} ${mode} ${exitMode} must fail instead of masking unusable backup`);
+              assert.equal(await readFile(configPath, "utf8"), routedConfig);
+              if (hermesPluginInit) {
+                assert.equal(await readFile(hermesPluginInit, "utf8"), routedPlugin);
+              }
+              assert.equal(await pathExists(backupFile), true);
+            } finally {
+              if (mode === "chmod") {
+                await chmod(backupFile, 0o600).catch(() => {});
+              }
+            }
+          });
+        });
+      }
+    }
+  });
+
+  it("restores original Hermes plugin and .env while preserving model.provider edit on uninstall and off after switching backup dirs", async () => {
+    const userPlugin = "# original user hermes plugin\nUSER_PLUGIN = True\n";
+    const initialConfig = [
+      "model:",
+      "  provider: anthropic",
+      "  default: claude-sonnet-4",
+      "terminal:",
+      "  backend: local",
+      "",
+    ].join("\n");
+
+    for (const exitMode of ["off", "uninstall"]) {
+      await withTempHome(`uninstall-hermes-provider-switch-${exitMode}-`, async (home) => {
+        await withIsolatedProfileEnv(home, async () => {
+          const configPath = hermesConfigPath(home);
+          const envPath = hermesEnvPath(configPath);
+          const pluginDir = path.join(path.dirname(configPath), "plugins", "model-providers", "fireworks");
+          const pluginInit = path.join(pluginDir, "__init__.py");
+          const pluginManifest = path.join(pluginDir, "plugin.yaml");
+          const customDataDir = path.join(home, "other");
+          await mkdir(pluginDir, { recursive: true });
+          await writeFile(configPath, initialConfig);
+          await writeFile(pluginInit, userPlugin);
+
+          const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+          assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+          assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check"], env)).code, 0);
+
+          const switched = (await readFile(configPath, "utf8")).replace(/^  provider: fireworks$/m, "  provider: openrouter");
+          await writeFile(configPath, switched);
+
+          const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+          assert.equal(secondOn.code, 0, secondOn.stderr);
+
+          const exitArgs = exitMode === "off" ? ["hermes", "off"] : ["uninstall", "--force"];
+          const exited = await runFireconnect(exitArgs, env);
+          assert.equal(exited.code, 0, exited.stderr);
+
+          assert.equal(await readFile(pluginInit, "utf8"), userPlugin);
+          assert.equal(await pathExists(pluginManifest), false);
+          assert.equal(await pathExists(envPath), false);
+          const parsed = parse(await readFile(configPath, "utf8"));
+          assert.equal(parsed.model.provider, "openrouter");
+          assert.equal(parsed.providers, undefined);
+          assert.equal(parsed.model_aliases, undefined);
+          assert.equal(await inspectHermesBackup({ configPath, dataDir: hermesDataDir(home) }), "none");
+          assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+          if (exitMode === "uninstall") {
+            assert.equal(await pathExists(path.join(home, ".nexus")), false);
+          } else {
+            assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+          }
+        });
+      });
+    }
+  });
+
+  it("fails closed before writing a replacement existed:false snapshot when config is missing and the original backup is temporarily unreadable", async () => {
+    const canChmodUnreadable = !IS_WINDOWS && process.getuid?.() !== 0;
+    const failureMode = canChmodUnreadable ? "chmod" : "truncate";
+    for (const harness of ["factory", "pi-roam", "hermes"]) {
+      for (const exitMode of ["off", "uninstall"]) {
+        await withTempHome(`uninstall-missing-unreadable-backup-${harness}-${exitMode}-`, async (home) => {
+          await withIsolatedProfileEnv(home, async () => {
+            const customDataDir = path.join(home, "other");
+            const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "", HERMES_HOME: "" };
+            assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+            let configPath;
+            let original;
+            let defaultDataDir;
+            let backupFile;
+            let otherBackupFile;
+            let hermesEnvPathValue = "";
+            let hermesPluginInit = "";
+            const originalEnv = "OPENROUTER_API_KEY=sk-or\n";
+            const userPlugin = "# keep my original plugin\n";
+            if (harness === "factory") {
+              configPath = droidSettingsPath(home);
+              original = '{\n  // original factory config\n  "model": "initial-model"\n}\n';
+              defaultDataDir = droidDataDir(home);
+              backupFile = droidBackupPath(defaultDataDir, configPath);
+              otherBackupFile = droidBackupPath(customDataDir, configPath);
+            } else if (harness === "pi-roam") {
+              configPath = piRoamModelsPath(home, "", { env: {} });
+              original = '{\n  // original roam config\n  "providers": {\n    "mine": { "baseUrl": "https://mine.example/v1", "api": "openai-completions", "models": [] }\n  }\n}\n';
+              defaultDataDir = piRoamDataDir(home);
+              backupFile = piRoamBackupPath(defaultDataDir, configPath);
+              otherBackupFile = piRoamBackupPath(customDataDir, configPath);
+            } else {
+              configPath = hermesConfigPath(home);
+              original = "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4\n";
+              defaultDataDir = hermesDataDir(home);
+              backupFile = hermesBackupPath(defaultDataDir, configPath);
+              otherBackupFile = hermesBackupPath(customDataDir, configPath);
+              hermesEnvPathValue = hermesEnvPath(configPath);
+              const pluginDir = path.join(path.dirname(configPath), "plugins", "model-providers", "fireworks");
+              hermesPluginInit = path.join(pluginDir, "__init__.py");
+              await mkdir(pluginDir, { recursive: true });
+              await writeFile(hermesEnvPathValue, originalEnv);
+              await writeFile(hermesPluginInit, userPlugin);
+            }
+            await mkdir(path.dirname(configPath), { recursive: true });
+            await writeFile(configPath, original);
+
+            const firstOn = await runFireconnect([harness, "on", "--skip-install-check"], env);
+            assert.equal(firstOn.code, 0, firstOn.stderr);
+            const originalBackupRaw = await readFile(backupFile, "utf8");
+            await rm(configPath);
+
+            try {
+              if (failureMode === "chmod") {
+                await chmod(backupFile, 0o000);
+              } else {
+                await writeFile(backupFile, "{", { mode: 0o600 });
+              }
+
+              const blockedOn = await runFireconnect([harness, "on", "--skip-install-check", "--data-dir", customDataDir], env);
+              assert.notEqual(blockedOn.code, 0, `${harness} re-on must fail closed when original backup is unreadable`);
+              assert.equal(await pathExists(otherBackupFile), false, `${harness} must not write a replacement existed:false backup`);
+              assert.equal(await pathExists(configPath), false, `${harness} must not rewrite missing config on blocked re-on`);
+              assert.equal(await pathExists(backupFile), true, `${harness} original backup must remain intact`);
+            } finally {
+              if (failureMode === "chmod") {
+                await chmod(backupFile, 0o600).catch(() => {});
+              } else {
+                await writeFile(backupFile, originalBackupRaw, { mode: 0o600 }).catch(() => {});
+              }
+            }
+
+            const exitArgs = exitMode === "off" ? [harness, "off"] : ["uninstall", "--force"];
+            const exited = await runFireconnect(exitArgs, env);
+            assert.equal(exited.code, 0, exited.stderr);
+            assert.equal(await readFile(configPath, "utf8"), original);
+            if (harness === "hermes") {
+              assert.equal(await readFile(hermesEnvPathValue, "utf8"), originalEnv);
+              assert.equal(await readFile(hermesPluginInit, "utf8"), userPlugin);
+            }
+            assert.equal(await pathExists(backupFile), false);
+            if (exitMode === "uninstall") {
+              assert.equal(await pathExists(path.join(home, ".nexus")), false);
+            }
+          });
+        });
+      }
+    }
+  });
+
+  itIfSymlinks("carries the original backup when re-enabling through a dangling symlink's target (Factory and Pi Roam)", async () => {
+    for (const harness of ["factory", "pi-roam"]) {
+      for (const linkStyle of ["absolute", "relative"]) {
+        for (const exitMode of ["off", "uninstall"]) {
+          await withTempHome(`uninstall-dangling-symlink-${harness}-${linkStyle}-${exitMode}-`, async (home) => {
+            await withIsolatedProfileEnv(home, async () => {
+              const env = { HOME: home, FIREWORKS_API_KEY: "", XDG_CONFIG_HOME: "" };
+              assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+
+              const dotfilesDir = path.join(home, "dotfiles");
+              await mkdir(dotfilesDir, { recursive: true });
+              const defaultConfig = harness === "factory"
+                ? droidSettingsPath(home)
+                : piRoamModelsPath(home, "", { env: {} });
+              const targetFile = path.join(dotfilesDir, harness === "factory" ? "settings.json" : "models.json");
+              const original = harness === "factory"
+                ? '{\n  // symlinked factory settings\n  "model": "initial-model"\n}\n'
+                : '{\n  // symlinked pi-roam models\n  "providers": {\n    "mine": { "baseUrl": "https://mine.example/v1", "api": "openai-completions", "models": [] }\n  }\n}\n';
+              const defaultDataDir = harness === "factory" ? droidDataDir(home) : piRoamDataDir(home);
+
+              await writeFile(targetFile, original);
+              await mkdir(path.dirname(defaultConfig), { recursive: true });
+              const linkTarget = linkStyle === "relative"
+                ? path.relative(path.dirname(defaultConfig), targetFile)
+                : targetFile;
+              await symlink(linkTarget, defaultConfig);
+
+              const firstOn = await runFireconnect([harness, "on", "--skip-install-check"], env);
+              assert.equal(firstOn.code, 0, firstOn.stderr);
+
+              await rm(targetFile);
+              assert.equal((await lstat(defaultConfig)).isSymbolicLink(), true);
+              assert.equal(await pathExists(targetFile), false);
+
+              const secondOn = await runFireconnect([harness, "on", "--skip-install-check", "--config-path", targetFile], env);
+              assert.equal(secondOn.code, 0, secondOn.stderr);
+              assert.equal(
+                harness === "factory"
+                  ? await pathExists(droidBackupPath(defaultDataDir, defaultConfig))
+                  : await pathExists(piRoamBackupPath(defaultDataDir, defaultConfig)),
+                true,
+                `${harness} must not delete original symlink backup on target re-on`,
+              );
+
+              const exitArgs = exitMode === "off" ? [harness, "off"] : ["uninstall", "--force"];
+              const exited = await runFireconnect(exitArgs, env);
+              assert.equal(exited.code, 0, exited.stderr);
+
+              assert.equal((await lstat(defaultConfig)).isSymbolicLink(), true);
+              assert.equal(await readFile(targetFile, "utf8"), original);
+              assert.equal(await readFile(defaultConfig, "utf8"), original);
+              if (harness === "factory") {
+                assert.equal(await inspectDroidBackup({ settingsPath: defaultConfig, dataDir: defaultDataDir }), "none");
+                assert.equal(await inspectDroidBackup({ settingsPath: targetFile, dataDir: defaultDataDir }), "none");
+              } else {
+                assert.equal(await inspectPiRoamBackup({ modelsPath: defaultConfig, dataDir: defaultDataDir }), "none");
+                assert.equal(await inspectPiRoamBackup({ modelsPath: targetFile, dataDir: defaultDataDir }), "none");
+              }
+              if (exitMode === "uninstall") {
+                assert.equal(await pathExists(path.join(home, ".nexus")), false);
+              } else {
+                assert.equal((await readGlobalConfig(home)).harnesses[harness].customPaths, undefined);
+              }
+            });
+          });
+        }
+      }
+    }
+  });
+
+  it("preserves unrelated Hermes .env edits on uninstall and off after carrying a snapshot across a deleted config.yaml", async () => {
+    const initialConfig = "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4\n";
+    const initialEnv = "OPENROUTER_API_KEY=sk-or\n";
+
+    for (const exitMode of ["off", "uninstall"]) {
+      await withTempHome(`uninstall-hermes-carry-env-edit-${exitMode}-`, async (home) => {
+        await withIsolatedProfileEnv(home, async () => {
+          const configPath = hermesConfigPath(home);
+          const envPath = hermesEnvPath(configPath);
+          const customDataDir = path.join(home, "other");
+          await mkdir(path.dirname(configPath), { recursive: true });
+          await writeFile(configPath, initialConfig);
+          await writeFile(envPath, initialEnv);
+
+          const env = { HOME: home, FIREWORKS_API_KEY: "", HERMES_HOME: "" };
+          assert.equal((await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env)).code, 0);
+          assert.equal((await runFireconnect(["hermes", "on", "--skip-install-check"], env)).code, 0);
+
+          await writeFile(envPath, `${await readFile(envPath, "utf8")}NEW_SETTING=on\n`);
+          await rm(configPath);
+
+          const secondOn = await runFireconnect(["hermes", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+          assert.equal(secondOn.code, 0, secondOn.stderr);
+
+          const exitArgs = exitMode === "off" ? ["hermes", "off"] : ["uninstall", "--force"];
+          const exited = await runFireconnect(exitArgs, env);
+          assert.equal(exited.code, 0, exited.stderr);
+
+          assert.equal(await readFile(configPath, "utf8"), initialConfig);
+          const finalEnv = await readFile(envPath, "utf8");
+          assert.match(finalEnv, /^OPENROUTER_API_KEY=sk-or$/m);
+          assert.match(finalEnv, /^NEW_SETTING=on$/m);
+          assert.doesNotMatch(finalEnv, /^FIREWORKS_API_KEY=/m);
+          assert.equal(await inspectHermesBackup({ configPath, dataDir: hermesDataDir(home) }), "none");
+          assert.equal(await inspectHermesBackup({ configPath, dataDir: customDataDir }), "none");
+          if (exitMode === "uninstall") {
+            assert.equal(await pathExists(path.join(home, ".nexus")), false);
+          } else {
+            assert.equal((await readGlobalConfig(home)).harnesses.hermes.customPaths, undefined);
+          }
+        });
+      });
+    }
   });
 });

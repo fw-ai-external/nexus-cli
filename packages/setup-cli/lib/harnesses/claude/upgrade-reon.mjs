@@ -6,7 +6,6 @@
  * when a helper install must go back to the header. Only the default
  * settings file: a `--settings-path` copy changes on its next `on`.
  */
-import { existsSync } from "node:fs";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
 import { fireworksKeyFromCustomHeaders } from "../../firerouter/custom-headers.mjs";
 import { HARNESS } from "../../harness/id.mjs";
@@ -20,10 +19,12 @@ import {
   claudeKeyHelperCommand,
   claudeKeyHelperOptIn,
   claudeKeyHelperOverSignIn,
-  claudeKeyHelperParts,
   claudeSettingsUseNexusKeyHelper,
   planClaudeKeyHelper,
+  sameKeyHelper,
 } from "./key-helper.mjs";
+
+export { sameKeyHelper };
 
 export const CLAUDE_KEY_HELPER_NOTE =
   "Removed your Fireworks key from Claude Code's settings.json: Claude Code now gets it from Nexus's "
@@ -51,26 +52,6 @@ export const CLAUDE_KEY_HELPER_FAILURE =
 /** @param {unknown} value */
 function nativeCredential(value) {
   return isNativeClaudeCredential(value) ? String(value).trim() : "";
-}
-
-/**
- * Whether the configured helper runs the same export as the one `on` would
- * write now: the same form (an older Nexus wrote the Node directly; it is
- * re-pointed through the node finder), the same finder script text (a later
- * Nexus may change it), and the same entry script, home and arguments.
- * Which Node it names is left alone while it exists, so an upgrade under
- * another Node doesn't flip it back and forth; once that Node is gone it is
- * re-pointed (Claude Code's finder would cope, but the Ultra-fast mod runs
- * the recorded Node itself).
- * @param {string} configured
- * @param {string} current
- */
-function sameKeyHelper(configured, current) {
-  const a = claudeKeyHelperParts(configured);
-  const b = claudeKeyHelperParts(current);
-  if (!a || !b || a.finder !== b.finder || a.script !== b.script) return false;
-  if (a.entry.length !== b.entry.length || a.entry.some((arg, i) => arg !== b.entry[i])) return false;
-  return existsSync(a.node);
 }
 
 /**

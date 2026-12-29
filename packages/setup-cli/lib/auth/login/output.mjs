@@ -1,4 +1,5 @@
 import process from "node:process";
+import { loadAccountFeedback } from "../../fireworks/account-policy.mjs";
 import {
   NEXUS_KEYS_URL,
   assertFireworksKeyUsable,
@@ -140,6 +141,7 @@ export async function loginNonInteractive(home, key, accountType = "unknown") {
     return;
   }
   const stored = await storeApiKey(home, key, accountType);
+  await loadAccountFeedback(home, key, { accountId: result.accountId });
   console.log(signedInLine(result));
   for (const note of [...stored.notes, activeKeySourceNote(key)].filter(Boolean)) {
     console.log(note);

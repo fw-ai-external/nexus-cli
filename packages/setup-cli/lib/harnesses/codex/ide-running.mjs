@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import process from "node:process";
-import { harnessCommandEnv, resolveHarnessCommand } from "../../harness/detect.mjs";
+import { harnessCommandEnv, isAbsoluteHarnessCommand, resolveHarnessCommand } from "../../harness/detect.mjs";
 
 import { ensureIdeStopped, isIdeRunning, quitInstruction } from "../../io/ide-running.mjs";
 
@@ -190,24 +192,80 @@ export async function ensureCodexSessionsClosed({ force = false, home = os.homed
 
 const CODEX_DAEMON_STOP_TIMEOUT_MS = 10_000;
 
+function resolveRelativeCodexHome(codexHome) {
+  // Node's JS realpathSync normalizes `..` via path.resolve before following
+  // symlinks; realpathSync.native delegates to OS realpath(3) left-to-right.
+  const realpath = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
+  if (typeof realpathSync.native === "function") {
+    try {
+      return realpathSync.native(codexHome);
+    } catch {
+      // Target may not exist yet; walk segments left-to-right below.
+    }
+  }
+  if (process.platform === "win32" && /^[a-zA-Z]:/.test(codexHome)) {
+    return path.resolve(codexHome);
+  }
+  let current;
+  try {
+    current = realpath(".");
+  } catch {
+    return path.resolve(codexHome);
+  }
+  const sepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+  const segments = codexHome.split(sepRe).filter((segment) => segment.length > 0 && segment !== ".");
+  for (let i = 0; i < segments.length; i += 1) {
+    const candidate = path.resolve(current, segments[i]);
+    try {
+      current = realpath(candidate);
+    } catch {
+      return path.resolve(current, ...segments.slice(i));
+    }
+  }
+  return current;
+}
+
 /**
  * `codex app-server daemon stop`, Codex's own way to stop its daemon.
+ * @param {string} [home]
+ * @param {{ env?: NodeJS.ProcessEnv, resolve?: typeof resolveHarnessCommand, spawn?: typeof spawnSync }} [options]
  * @returns {boolean} true when Codex reports the daemon stopped or not running;
  *   false when the subcommand is missing (older Codex), fails, or times out.
  */
-function stopDaemonViaCodex(home) {
-  if (process.env.NEXUS_TEST === "1") {
+export function stopDaemonViaCodex(home = os.homedir(), {
+  env = process.env,
+  resolve = resolveHarnessCommand,
+  spawn = spawnSync,
+} = {}) {
+  if (env.NEXUS_TEST === "1") {
     return false;
   }
   try {
-    const bin = resolveHarnessCommand("codex", home) || "codex";
-    const r = spawnSync(bin, ["app-server", "daemon", "stop"], {
-      env: harnessCommandEnv(bin),
+    let resolvedHome = home || env.HOME;
+    if (!resolvedHome) {
+      try {
+        resolvedHome = os.homedir();
+      } catch {
+        resolvedHome = "";
+      }
+    }
+    const bin = resolve("codex", resolvedHome, { env });
+    if (!isAbsoluteHarnessCommand(bin)) {
+      return false;
+    }
+    // Preserve relative CODEX_HOME semantics from the caller's cwd when spawning at root.
+    const childEnv = typeof env.CODEX_HOME === "string" && env.CODEX_HOME.length > 0 && !path.isAbsolute(env.CODEX_HOME)
+      ? { ...env, CODEX_HOME: resolveRelativeCodexHome(env.CODEX_HOME) }
+      : env;
+    const r = spawn(bin, ["app-server", "daemon", "stop"], {
+      cwd: path.parse(bin).root,
+      env: harnessCommandEnv(bin, childEnv, process.platform, { home: resolvedHome }),
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: CODEX_DAEMON_STOP_TIMEOUT_MS,
+      windowsHide: true,
     });
-    if (r.error || r.status !== 0) {
+    if (!r || r.error || r.status !== 0) {
       return false;
     }
     const line = String(r.stdout ?? "").trim().split("\n").reverse().find((l) => l.startsWith("{"));

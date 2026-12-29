@@ -46,6 +46,7 @@ const adapter = defineHarness({
    * The applied 3p profile is the source of truth; restart Desktop after changes.
    */
   async mcp(ctx, args = []) {
+    if (!ctx.home) throw new Error("HOME is not set; pass --home.");
     const {
       listProfileConnectors, addProfileConnector, removeProfileConnector, syncProfileConnectors, syncReportLines,
     } = await import("./profile-lane.mjs");
@@ -84,6 +85,10 @@ const adapter = defineHarness({
       console.log(`Removed connector "${name}" from the profile.`);
     } else if (sub === "sync") {
       const synced = await syncProfileConnectors(ctx.home);
+      if (synced.abandoned) {
+        console.log("Connector sync skipped because the profile lane was disabled or changed.");
+        return;
+      }
       console.log(`Synced ${synced.total} connector(s) into the profile.`);
       for (const line of syncReportLines(synced)) console.log(line);
     } else {
@@ -124,7 +129,7 @@ const adapter = defineHarness({
     return readClaudeDesktopProfileKey(ctx.home);
   },
   async status(ctx) {
-    const { readProfileStatus } = await import("./profile-lane.mjs");
+    const { readProfileStatus, RETAINED_CONNECTORS_LABEL } = await import("./profile-lane.mjs");
     const profile = await readProfileStatus(ctx.home);
     if (!profile.state) {
       if (ctx.json === true) console.log(JSON.stringify({ enabled: false, lane: null }, null, 2));
@@ -137,11 +142,14 @@ const adapter = defineHarness({
       return;
     }
     const modelAccess = await harnessModelAccess(adapter, ctx);
+    const connectors = Array.isArray(profile.state.connectors) ? profile.state.connectors : [];
+    const retainedConnectors = Array.isArray(profile.state.retainedConnectors) ? profile.state.retainedConnectors : [];
     if (ctx.json === true) {
       console.log(JSON.stringify({
         enabled: true, lane: "profile", port: profile.state.port,
         shimHealthy: profile.shimHealthy, shimUnverified: profile.shimUnverified, profileApplied: profile.appliedProfileIsOurs,
-        connectors: profile.state.connectors ?? [],
+        connectors,
+        retainedConnectors,
         modelAccess,
       }, null, 2));
       return;
@@ -153,7 +161,10 @@ const adapter = defineHarness({
         : "NOT RESPONDING — run `nexus claude-desktop restart`";
     console.log(`  Shim: ${shim}`);
     console.log(`  Profile applied: ${profile.appliedProfileIsOurs ? "yes" : "no — restart Claude Desktop or check Setup"}`);
-    console.log(`  Connectors migrated: ${(profile.state.connectors ?? []).join(", ") || "none detected"}`);
+    console.log(`  Connectors migrated: ${connectors.join(", ") || "none detected"}`);
+    if (retainedConnectors.length) {
+      console.log(`  ${RETAINED_CONNECTORS_LABEL}: ${retainedConnectors.join(", ")}`);
+    }
     printModelAccessNote("claude-desktop", modelAccess, { advice: adapter.modelAccessAdvice });
   },
 });

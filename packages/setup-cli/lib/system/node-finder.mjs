@@ -107,19 +107,23 @@ const HOME_FALLBACKS = [
 ];
 const SYSTEM_FALLBACKS = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
 
-const STRICT_SCRIPT_LINES = [
-  // A project's settings can set these for the session; any of them would
-  // load code into the Node that reads the key store.
-  `unset ${NODE_CODE_LOADING_ENV.join(" ")}`,
-  "[ -x \"$0\" ] && exec \"$0\" \"$@\"",
-  `ok() { [ -x "$1" ] && "$1" -e 'process.exit(+process.versions.node.split(".")[0] < ${NODE_FINDER_MIN_MAJOR} ? 1 : 0)' >/dev/null 2>&1; }`,
-  // The home is the export's own argument ($1 is its script), never $HOME.
-  "h=; [ \"$2\" = --home ] && case \"$3\" in /*) h=$3;; esac",
-  `[ -n "$h" ] && for n in ${HOME_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
-  `for n in ${SYSTEM_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
-  `echo "nexus: no Node.js ${NODE_FINDER_MIN_MAJOR}+ found; install Node, then rerun the nexus on command" >&2`,
-  "exit 127",
-];
+function strictScriptLines(envVars) {
+  return [
+    // A project's settings can set these for the session; any of them would
+    // load code into the Node that reads the key store.
+    `unset ${envVars.join(" ")}`,
+    "[ -x \"$0\" ] && exec \"$0\" \"$@\"",
+    `ok() { [ -x "$1" ] && "$1" -e 'process.exit(+process.versions.node.split(".")[0] < ${NODE_FINDER_MIN_MAJOR} ? 1 : 0)' >/dev/null 2>&1; }`,
+    // The home is the export's own argument ($1 is its script), never $HOME.
+    "h=; [ \"$2\" = --home ] && case \"$3\" in /*) h=$3;; esac",
+    `[ -n "$h" ] && for n in ${HOME_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
+    `for n in ${SYSTEM_FALLBACKS.join(" ")}; do ok "$n" && exec "$n" "$@"; done`,
+    `echo "nexus: no Node.js ${NODE_FINDER_MIN_MAJOR}+ found; install Node, then rerun the nexus on command" >&2`,
+    "exit 127",
+  ];
+}
+
+const STRICT_SCRIPT_LINES = strictScriptLines(NODE_CODE_LOADING_ENV);
 
 export const NODE_FINDER_STRICT_SCRIPT = [
   `${NODE_FINDER_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone.`,
@@ -131,6 +135,34 @@ export const NODE_FINDER_STRICT_ONE_LINE_SCRIPT = [
   `${NODE_FINDER_ONE_LINE_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone`,
   ...STRICT_SCRIPT_LINES,
 ].join("; ");
+
+// Droid shipped this one-line finder before OPENSSL_* was added to NODE_CODE_LOADING_ENV.
+const LEGACY_NODE_CODE_LOADING_ENV = Object.freeze([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "BASH_ENV",
+  "ENV",
+]);
+
+export const LEGACY_NODE_FINDER_STRICT_ONE_LINE_SCRIPT = [
+  `${NODE_FINDER_ONE_LINE_MARKER}, or the first Node ${NODE_FINDER_MIN_MAJOR}+ found below when it is gone`,
+  ...strictScriptLines(LEGACY_NODE_CODE_LOADING_ENV),
+].join("; ");
+
+const KNOWN_STRICT_ONE_LINE_FINDER_SCRIPTS = new Set([
+  NODE_FINDER_STRICT_ONE_LINE_SCRIPT,
+  LEGACY_NODE_FINDER_STRICT_ONE_LINE_SCRIPT,
+]);
+
+export function isKnownStrictOneLineFinderScript(script) {
+  return typeof script === "string" && KNOWN_STRICT_ONE_LINE_FINDER_SCRIPTS.has(script);
+}
 
 /**
  * The start of the command on Windows, where Claude Code runs an apiKeyHelper
@@ -168,6 +200,16 @@ export function nodeFinderArgv(node, args, { platform = process.platform, strict
 
 /** The last segment of a path written on any platform. */
 const baseName = (file) => String(file).split(/[\\/]/).pop() ?? "";
+
+const NODE_BINARY_RE = /^node(?:js)?(?:[-._@]?v?\d+(?:\.\d+)*)?(?:\.exe)?$/u;
+
+export function isNodeBinaryName(name) {
+  return typeof name === "string" && NODE_BINARY_RE.test(name.toLowerCase());
+}
+
+export function isNodeBinary(command) {
+  return typeof command === "string" && isNodeBinaryName(baseName(command));
+}
 
 /**
  * The Node and its arguments when `{ command, args }` is a finder command
