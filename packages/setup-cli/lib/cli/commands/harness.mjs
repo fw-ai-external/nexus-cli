@@ -150,7 +150,7 @@ function validateHarnessOptions(route, ctx) {
     throw new Error("--settings-path is supported only by Claude and Pi.");
   }
   if (ctx.configPath && !FILE_CONFIG_HARNESS_SET.has(harnessId)) {
-    throw new Error("--config-path is supported only by OpenCode, Codex, Pi, DeepSeek Harness, Hermes Agent, and Factory Droid.");
+    throw new Error("--config-path is supported only by OpenCode, Codex, Pi, Pi Roam, DeepSeek Harness, Hermes Agent, and Factory Droid.");
   }
   if (ctx.dbPath && harnessId !== HARNESS.CURSOR && harnessId !== HARNESS.COPILOT_APP) {
     throw new Error("--db-path is supported only by Cursor and the Copilot app.");

@@ -1,5 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
+import { isDeepStrictEqual } from "node:util";
 import {
   printAzureConnected,
   printNote,
@@ -22,22 +24,28 @@ import { loadServerlessCatalog, preferLatestAliases } from "../fireworks/models.
 import { getServerlessCatalogSnapshot } from "../fireworks/serverless-catalog-cache.mjs";
 import { resolveAzureBaseUrl, resolveAzureOnApiKey } from "../fireworks/azure-core.mjs";
 import { assertResolvedKeyNotRejected } from "../keys/api-key.mjs";
+import { harnessCustomConfigs } from "../keys/sync.mjs";
 import {
   resolveHarnessOnApiKey,
 } from "../keys/harness-api-key.mjs";
 import { resolveAutoProviderKeyHeaders } from "../firerouter/flag.mjs";
 import {
+  customPathKey,
   isHarnessEnabled,
   readGlobalConfig,
   hasHarnessCustomPath,
   readProviderSettings,
   recordHarnessCustomPath,
+  removeHarnessCustomPaths,
   setHarnessEnabled,
 } from "../config/global-config.mjs";
 import { autoHarnessSupported, nexusProvidersHeaders } from "../config/auto-providers.mjs";
+import { canonicalConfigPath, isWindowsUncPath } from "../io/safe-read.mjs";
 import { reconcileShellEnvHook } from "../io/shell-env-hook.mjs";
 import { resolveHarnessResidency } from "../fireworks/residency.mjs";
 import { deepseekNexusProfile } from "../harnesses/deepseek/core.mjs";
+import { CUSTOM_PATH_RESTORE_HARNESSES, backupRank, prefersBackupCandidate } from "./backup-rank.mjs";
+import { HARNESS } from "./id.mjs";
 import { assertNoDeepseekAliasBackup, canonicalDeepseekPaths, codexModelSwitchTarget, deepseekEnvironmentPathOverride, ensureHomeForHarness, harnessPathOverrides, withoutPathOverrides } from "./context.mjs";
 import { DEEPSEEK_HOME_RELATIVE_DIR } from "../harnesses/deepseek/constants.mjs";
 import { defineHarness } from "./types.mjs";
@@ -80,7 +88,7 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
  *   the catalog check.
  * @property {(modelId: string) => boolean} [validatesRequestedModel]
  *   Whether the profile's enable step owns validation for this model.
- * @property {(args: { ctx: object, paths: object, apiKeyRef: string, effectiveKey: string, modelId: string, residency?: string, byokHeaders: Record<string,string>, telemetryHeaders: Record<string,string>, flags: object }) => Promise<{ model: string, modelsAdded?: string[], unverifiedSelection?: boolean, catalogWarning?: string }>} enable
+ * @property {(args: { ctx: object, paths: object, apiKeyRef: string, effectiveKey: string, modelId: string, residency?: string, alreadyRouted?: boolean, carriedBackup?: object | null, byokHeaders: Record<string,string>, telemetryHeaders: Record<string,string>, flags: object }) => Promise<{ model: string, modelsAdded?: string[], unverifiedSelection?: boolean, catalogWarning?: string }>} enable
  * @property {(ctx: import("./types.mjs").HarnessContext, effectiveKey: string) => Promise<void>} [envHookOn]
  * @property {(args: { ctx: object, paths: object, result: object, reusedExistingKey: boolean }) => void} [printConnected]
  *   Full success-output override (default: connected + restartHint).
@@ -88,7 +96,11 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
  *   `printConnected` names a model (Codex prints its FireRouter route as `firerouter`).
  * @property {(args: { ctx: object, paths: object, result: object }) => void} [restartHint]
  *   Paths let a hint name what is still running the old setup (Hermes's gateway).
- * @property {(args: { ctx: object, paths: object, wasEnabled: boolean }) => Promise<"restored"|"stripped"|"unchanged">} [disable]
+ * @property {(args: { ctx: object, paths: object, wasEnabled: boolean, recreatedBackup?: object }) => Promise<"restored"|"stripped"|"unchanged">} [disable]
+ * @property {(paths: object) => string} [backupPath]
+ * @property {(paths: object) => Promise<string>} [inspectBackup]
+ * @property {(paths: object) => Promise<object | null>} [readBackup]
+ * @property {(paths: object) => Promise<boolean>} [retireBackup]
  * @property {(ctx: object) => Promise<void>} [prepareOff]  Stop the IDE before writing (Cursor/VS Code).
  * @property {boolean} [envHookOff]  Set false to skip the shell env-hook removal on `off` (Cursor/VS Code).
  * @property {(outcome: string, args: { ctx: object, paths: object }) => void} [restartHintOff]
@@ -177,6 +189,10 @@ export async function engineOn(profile, ctx) {
         return typeof entryPath === "string" && path.resolve(entryPath) === path.resolve(targetOverridePath);
       }),
   );
+  const trackBackupAssociations = CUSTOM_PATH_RESTORE_HARNESSES.has(profile.id);
+  const priorRoute = trackBackupAssociations
+    ? await inspectTargetRouteBeforeOn(profile, ctx, paths)
+    : { routed: false, uncertain: true, carriedBackup: null };
   await recordHarnessCustomPath(ctx.home, profile.id, overrides, true);
   let result;
   try {
@@ -188,6 +204,8 @@ export async function engineOn(profile, ctx) {
       modelId,
       residency: residencyState.residency,
       recordedBefore: recordedBefore || hadRecordedTargetPathBefore,
+      alreadyRouted: priorRoute.routed,
+      carriedBackup: priorRoute.carriedBackup ?? null,
       byokHeaders: { ...byokHeaders, ...autoHeaders },
       telemetryHeaders: profile.telemetryHeaders
         ? { ...buildFireconnectTelemetryHeaders(profile.id), ...autoHeaders }
@@ -201,6 +219,9 @@ export async function engineOn(profile, ctx) {
     throw error;
   }
 
+  if (trackBackupAssociations && !priorRoute.routed && !priorRoute.uncertain) {
+    await retireSameConfigCustomPaths(profile, ctx, paths, { keepOverrides: overrides, keepPaths: paths });
+  }
   if (scopedProfile && !Object.keys(overrides).length) {
     await recordHarnessCustomPath(ctx.home, profile.id, { configPath: paths.settingsPath }, true);
   }
@@ -392,7 +413,7 @@ export async function engineAzureOn(profile, ctx, azureConfig) {
 
   await setHarnessEnabled(ctx.home, profile.id, true, "azure");
   // That config no longer holds the Fireworks key.
-  await recordHarnessCustomPath(ctx.home, profile.id, harnessPathOverrides(ctx, profile.id), false);
+  await recordHarnessCustomPath(ctx.home, profile.id, customPathOverrides(profile, ctx, paths), false);
   await reconcileShellEnvHook(ctx.home);
 
   printAzureConnected({
@@ -486,10 +507,443 @@ function customPathOverrides(profile, ctx, paths) {
   }
   const overrides = harnessPathOverrides(ctx, profile.id);
   if (Object.keys(overrides).length === 0) return overrides;
-  const files = (c) => JSON.stringify(Object.entries(profile.paths(c))
+  const defaultPaths = profile.paths(withoutPathOverrides(ctx, profile.id));
+  const files = (resolved) => JSON.stringify(Object.entries(resolved)
     .filter(([key, value]) => key !== "dataDir" && typeof value === "string")
     .map(([key, value]) => [key, path.resolve(value)]));
-  return files(ctx) === files(withoutPathOverrides(ctx, profile.id)) ? {} : overrides;
+  if (files(paths) !== files(defaultPaths)) return overrides;
+  const hasCustomDataDir = Boolean(
+    overrides.dataDir
+    && typeof defaultPaths.dataDir === "string"
+    && typeof paths.dataDir === "string"
+    && path.resolve(paths.dataDir) !== path.resolve(defaultPaths.dataDir),
+  );
+  return hasCustomDataDir ? { dataDir: overrides.dataDir } : {};
+}
+
+async function canonicalConfigFilesKey(paths) {
+  const entries = [];
+  for (const [key, value] of Object.entries(paths ?? {})) {
+    if (key === "dataDir" || typeof value !== "string" || !value) continue;
+    entries.push([key, await canonicalConfigPath(value)]);
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
+async function entryMatchesConfigKey(profile, baseCtx, entry, targetKey) {
+  let entryPaths;
+  try {
+    entryPaths = profile.paths({ ...baseCtx, ...entry });
+  } catch {
+    return false;
+  }
+  return await canonicalConfigFilesKey(entryPaths) === targetKey;
+}
+
+function primaryConfigFile(paths) {
+  return paths?.settingsPath || paths?.modelsPath || paths?.configPath || "";
+}
+
+async function primaryConfigMissingState(paths) {
+  const file = primaryConfigFile(paths);
+  if (typeof file !== "string" || !file) return { missing: false, uncertain: false };
+  return stat(file).then(
+    () => ({ missing: false, uncertain: false }),
+    (error) => ({ missing: error?.code === "ENOENT", uncertain: error?.code !== "ENOENT" }),
+  );
+}
+
+function describeBackupLocation(profile, candidatePaths) {
+  if (typeof profile.backupPath === "function") {
+    return profile.backupPath(candidatePaths) || candidatePaths?.dataDir || "";
+  }
+  return candidatePaths?.dataDir || "";
+}
+
+function unverifiedBackupBeforeOnError(profile, paths, { missing = false, unusableBackup = "", configUnreadable = false } = {}) {
+  const file = primaryConfigFile(paths) || `${profile.label}'s config`;
+  if (configUnreadable) {
+    return new Error(
+      `Couldn't verify existing ${profile.label} backups for missing config ${file} because Nexus's global config couldn't be read, so nothing was changed. `
+      + "Fix ~/.nexus/config.json and try again.",
+    );
+  }
+  const where = unusableBackup ? ` at ${unusableBackup}` : "";
+  const state = missing ? `${file} is missing` : `${file} has an existing Nexus backup`;
+  return new Error(
+    `Couldn't verify ${profile.label}'s existing backup${where} while ${state}, so nothing was changed. `
+    + "Fix the backup permissions or move it aside, then try again.",
+  );
+}
+
+async function inspectRank(profile, candidate) {
+  if (typeof profile.inspectBackup !== "function") return backupRank("none");
+  try {
+    return backupRank(await profile.inspectBackup(candidate.paths));
+  } catch {
+    return backupRank("unusable");
+  }
+}
+
+// A YAML symlink can span homes with separate plugins and .env files.
+async function checkHermesHomes(profile, candidates, { connecting = false } = {}) {
+  if (profile.id !== HARNESS.HERMES || candidates.length < 2) return;
+  let owner;
+  for (const candidate of candidates) {
+    const home = await canonicalConfigPath(path.dirname(candidate.paths.configPath));
+    if (home === owner) continue;
+    if (!(connecting && candidate.requested)) {
+      const rank = candidate.rank ?? await inspectRank(profile, candidate);
+      if (rank === backupRank("none")) continue;
+    }
+    if (owner) {
+      throw new Error(
+        "Two Hermes homes share one config file but have separate plugins and .env files. "
+        + (connecting
+          ? `Run nexus hermes off --config-path ${JSON.stringify(candidate.paths.configPath)} before connecting the other home.`
+          : "Nexus kept both backups. Separate the two configurations before retrying."),
+      );
+    }
+    owner = home;
+  }
+}
+
+async function inspectTargetRouteBeforeOn(profile, ctx, paths) {
+  if (typeof profile.providerStatus !== "function") {
+    return { routed: false, uncertain: true, carriedBackup: null };
+  }
+  const config = ctx.home ? await readGlobalConfig(ctx.home).catch(() => null) : null;
+  const { candidates, targetKey } = await sameConfigBackupCandidates(profile, ctx, paths, { config });
+  await checkHermesHomes(profile, candidates, { connecting: true });
+  try {
+    const provider = await profile.providerStatus(ctx);
+    if (provider === "fireworks" || provider === "azure") {
+      const owned = typeof profile.ownsRouting === "function" ? await profile.ownsRouting(ctx) : true;
+      if (owned) return { routed: true, uncertain: false, carriedBackup: null };
+    }
+  } catch {
+    return { routed: false, uncertain: true, carriedBackup: null };
+  }
+  // Hermes can recognize routing via a prior backup when HTTP-Referer was stripped,
+  // and still owns its companion plugin/.env even after model.provider switches.
+  let uncertain = Boolean(ctx.home && !config);
+  if (!targetKey || targetKey === "[]") {
+    return { routed: false, uncertain: true, carriedBackup: null };
+  }
+  const missingState = await primaryConfigMissingState(paths);
+  // A disconnected backup directory can reappear after a missing config is recreated.
+  if (missingState.uncertain || missingState.missing) uncertain = true;
+  const requested = candidates.find((candidate) => candidate.requested) ?? null;
+  const preserveBackupOnUnrouted = missingState.missing || profile.id === HARNESS.HERMES;
+
+  let requestedRank = backupRank("none");
+  const unusableBackups = [];
+  if (preserveBackupOnUnrouted && requested) {
+    requestedRank = await inspectRank(profile, requested);
+    if (requestedRank === backupRank("unusable")) {
+      uncertain = true;
+      unusableBackups.push(describeBackupLocation(profile, requested.paths));
+    }
+  }
+
+  let bestSnapshotCandidate = null;
+  for (const candidate of candidates) {
+    if (candidate.requested) continue;
+    try {
+      const provider = await profile.providerStatus(candidate.ctx);
+      if (provider === "fireworks" || provider === "azure") {
+        const owned = typeof profile.ownsRouting === "function"
+          ? await profile.ownsRouting(candidate.ctx)
+          : true;
+        if (owned) return { routed: true, uncertain: false, carriedBackup: null };
+      }
+    } catch {
+      uncertain = true;
+    }
+    if (preserveBackupOnUnrouted && typeof profile.inspectBackup === "function") {
+      const rank = await inspectRank(profile, candidate);
+      if (rank === backupRank("unusable")) {
+        uncertain = true;
+        unusableBackups.push(describeBackupLocation(profile, candidate.paths));
+      } else if (rank >= backupRank("snapshot")) {
+        const ranked = { ...candidate, rank };
+        if (!bestSnapshotCandidate || prefersBackupCandidate(ranked, bestSnapshotCandidate)) {
+          bestSnapshotCandidate = ranked;
+        }
+      }
+    }
+  }
+
+  if (preserveBackupOnUnrouted) {
+    const requestedHasSnapshot = requestedRank >= backupRank("snapshot");
+    if (!requestedHasSnapshot && (unusableBackups.length > 0 || (missingState.missing && ctx.home && !config))) {
+      throw unverifiedBackupBeforeOnError(profile, paths, {
+        missing: missingState.missing,
+        unusableBackup: unusableBackups[0] ?? "",
+        configUnreadable: unusableBackups.length === 0 && Boolean(ctx.home && !config),
+      });
+    }
+    if (bestSnapshotCandidate) {
+      let carriedBackup = null;
+      if (typeof profile.readBackup === "function" && requested && !requestedHasSnapshot) {
+        try {
+          carriedBackup = await profile.readBackup(bestSnapshotCandidate.paths);
+        } catch {
+          carriedBackup = null;
+        }
+        if (!carriedBackup) {
+          throw unverifiedBackupBeforeOnError(profile, paths, {
+            missing: missingState.missing,
+            unusableBackup: describeBackupLocation(profile, bestSnapshotCandidate.paths),
+          });
+        }
+      }
+      const sameHermesConfigPath = !missingState.missing
+        && profile.id === HARNESS.HERMES
+        && Boolean(carriedBackup)
+        && path.resolve(bestSnapshotCandidate.paths.configPath) === path.resolve(paths.configPath);
+      return {
+        routed: false,
+        uncertain: sameHermesConfigPath ? uncertain : true,
+        carriedBackup,
+      };
+    }
+  }
+  return { routed: false, uncertain, carriedBackup: null };
+}
+
+async function backupLocationKey(profile, paths) {
+  if (typeof profile.backupPath === "function") {
+    const file = profile.backupPath(paths);
+    return file ? await canonicalConfigPath(file) : null;
+  }
+  if (typeof paths?.dataDir !== "string" || !paths.dataDir) return null;
+  return JSON.stringify([await canonicalConfigPath(paths.dataDir), await canonicalConfigFilesKey(paths)]);
+}
+
+function candidateBackupKey(profile, paths) {
+  const normalize = (file) => {
+    const resolved = path.resolve(file);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  if (typeof profile.backupPath === "function") {
+    const file = profile.backupPath(paths);
+    return file ? normalize(file) : null;
+  }
+  if (typeof paths?.dataDir !== "string" || !paths.dataDir) return null;
+  const files = Object.entries(paths)
+    .filter(([key, value]) => key !== "dataDir" && typeof value === "string" && value)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, value]) => [key, normalize(value)]);
+  return JSON.stringify([normalize(paths.dataDir), files]);
+}
+
+async function sameConfigBackupCandidates(profile, ctx, paths, { config } = {}) {
+  if (Object.values(paths ?? {}).some((value) => typeof value === "string" && isWindowsUncPath(value))) {
+    return { candidates: [], targetKey: "" };
+  }
+  const targetKey = await canonicalConfigFilesKey(paths);
+  const requested = {
+    ctx,
+    paths,
+    overrides: customPathOverrides(profile, ctx, paths),
+    requested: true,
+  };
+  if (targetKey === "[]") {
+    return { candidates: [requested], targetKey };
+  }
+
+  const candidates = [requested];
+  const baseCtx = withoutPathOverrides(ctx, profile.id);
+  const resolvedConfig = config !== undefined
+    ? config
+    : (ctx.home ? await readGlobalConfig(ctx.home).catch(() => null) : null);
+  // Changing HERMES_HOME can turn a formerly default home into an unrecorded alias.
+  const existing = profile.id === HARNESS.HERMES && ctx.home
+    ? (await harnessCustomConfigs(ctx.home, resolvedConfig?.harnesses, { harnessId: profile.id })).map(({ overrides }) => overrides)
+    : resolvedConfig?.harnesses?.[profile.id]?.customPaths ?? [];
+  for (const entry of existing) {
+    if (Object.values(entry).some((value) => isWindowsUncPath(value))) continue;
+    const entryCtx = { ...baseCtx, ...entry };
+    let entryPaths;
+    try {
+      entryPaths = profile.paths(entryCtx);
+    } catch {
+      continue;
+    }
+    if (Object.values(entryPaths).some((value) => typeof value === "string" && isWindowsUncPath(value))) {
+      continue;
+    }
+    if (typeof entryPaths.dataDir !== "string" || !path.isAbsolute(entryPaths.dataDir)) {
+      continue;
+    }
+    if (await canonicalConfigFilesKey(entryPaths) === targetKey) {
+      candidates.push({ ctx: entryCtx, paths: entryPaths, overrides: entry, requested: false });
+    }
+  }
+  if (ctx.home) {
+    for (const fallbackCtx of [{ ...ctx, dataDir: "" }, baseCtx]) {
+      let candidatePaths;
+      try {
+        candidatePaths = profile.paths(fallbackCtx);
+      } catch {
+        continue;
+      }
+      if (Object.values(candidatePaths).some((value) => typeof value === "string" && isWindowsUncPath(value))) {
+        continue;
+      }
+      if (typeof candidatePaths.dataDir !== "string" || !path.isAbsolute(candidatePaths.dataDir)) {
+        continue;
+      }
+      if (await canonicalConfigFilesKey(candidatePaths) === targetKey) {
+        candidates.push({
+          ctx: fallbackCtx,
+          paths: candidatePaths,
+          overrides: customPathOverrides(profile, fallbackCtx, candidatePaths),
+          requested: false,
+        });
+      }
+    }
+  }
+
+  const unique = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const key = candidateBackupKey(profile, candidate.paths);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+  return { candidates: unique, targetKey };
+}
+
+async function originalBeforeRecreation(profile, candidates) {
+  const snapshots = candidates.filter((candidate) => candidate.rank >= backupRank("snapshot"));
+  const unusable = candidates.find((candidate) => candidate.rank === backupRank("unusable"));
+  if (!snapshots.length || (snapshots.length === 1 && !unusable)) return null;
+  let original;
+  let recreated;
+  for (const candidate of snapshots) {
+    const backup = await profile.readBackup(candidate.paths);
+    if (!backup) {
+      throw new Error(`Could not verify ${describeBackupLocation(profile, candidate.paths)}. Retry with all backups available.`);
+    }
+    const snapshot = backup.snapshot ?? backup.configSnapshot;
+    const { envSnapshot, pluginSnapshot } = backup;
+    // Hermes can own companion files even when config.yaml never existed.
+    if (snapshot?.existed === true || envSnapshot || pluginSnapshot) {
+      const originals = { snapshot, envSnapshot, pluginSnapshot };
+      if (original && !isDeepStrictEqual(originals, original.originals)) {
+        throw new Error(`Conflicting original configs for ${profile.label}. Nexus kept all backups. Check the backup directories before retrying.`);
+      }
+      if (!original || candidate.rank > original.rank) original = { ...candidate, originals };
+    } else if (snapshot?.existed === false && (!recreated || candidate.rank > recreated.rank)) {
+      recreated = { rank: candidate.rank, backup };
+    }
+  }
+  if (!recreated) return null;
+  if (!original && unusable) {
+    throw new Error(`Could not verify ${describeBackupLocation(profile, unusable.paths)}. Restore access to the original backup and retry.`);
+  }
+  // Only the replacement may recognize the current write. Never use its empty snapshot.
+  if (!original) return null;
+  return { ctx: original.ctx, paths: original.paths, recreatedBackup: recreated.backup };
+}
+
+async function selectBestBackupForOff(profile, ctx, paths) {
+  if (!CUSTOM_PATH_RESTORE_HARNESSES.has(profile.id) || typeof profile.inspectBackup !== "function") {
+    return { ctx, paths };
+  }
+  const { candidates: unique, targetKey } = await sameConfigBackupCandidates(profile, ctx, paths);
+  if (!targetKey || targetKey === "[]" || unique.length <= 1) {
+    return { ctx, paths };
+  }
+
+  for (const candidate of unique) candidate.rank = await inspectRank(profile, candidate);
+  await checkHermesHomes(profile, unique);
+  const recovered = await originalBeforeRecreation(profile, unique);
+  if (recovered) return recovered;
+  let best = unique[0];
+  for (const candidate of unique.slice(1)) {
+    if (best.requested) {
+      if (candidate.rank > best.rank) {
+        best = candidate;
+      }
+    } else if (prefersBackupCandidate(candidate, best)) {
+      best = candidate;
+    }
+  }
+  return { ctx: best.ctx, paths: best.paths };
+}
+
+async function retireSameConfigCustomPaths(
+  profile,
+  ctx,
+  paths,
+  { keepOverrides, exactOverrides = [], keepPaths, extraPaths = [] } = {},
+) {
+  const targetKey = await canonicalConfigFilesKey(paths);
+  const keepKey = keepOverrides && Object.keys(keepOverrides).length > 0 ? customPathKey(keepOverrides) : null;
+  const exactKeys = new Set(
+    exactOverrides
+      .filter((item) => item && Object.keys(item).length > 0)
+      .map((item) => customPathKey(item)),
+  );
+  if (targetKey === "[]" && exactKeys.size === 0) return;
+  const baseCtx = withoutPathOverrides(ctx, profile.id);
+  const removed = await removeHarnessCustomPaths(ctx.home, profile.id, async (entry) => {
+    const entryKey = customPathKey(entry);
+    if (keepKey && entryKey === keepKey) return false;
+    if (exactKeys.has(entryKey)) return true;
+    return targetKey !== "[]" && await entryMatchesConfigKey(profile, baseCtx, entry, targetKey);
+  });
+  if (typeof profile.retireBackup !== "function") return;
+
+  const candidates = [...extraPaths];
+  for (const entry of removed) {
+    if (Object.values(entry).some((value) => isWindowsUncPath(value))) continue;
+    try {
+      candidates.push(profile.paths({ ...baseCtx, ...entry }));
+    } catch {
+      // Unresolvable entry paths cannot be retired safely.
+    }
+  }
+  if (ctx.home && targetKey !== "[]") {
+    for (const fallbackCtx of [{ ...ctx, dataDir: "" }, baseCtx]) {
+      let candidatePaths;
+      try {
+        candidatePaths = profile.paths(fallbackCtx);
+      } catch {
+        continue;
+      }
+      if (await canonicalConfigFilesKey(candidatePaths) === targetKey) {
+        candidates.push(candidatePaths);
+      }
+    }
+  }
+
+  const seen = new Set();
+  if (keepPaths) {
+    const keepBackupKey = await backupLocationKey(profile, keepPaths);
+    if (keepBackupKey) seen.add(keepBackupKey);
+  }
+  for (const candidatePaths of candidates) {
+    if (Object.values(candidatePaths).some((value) => typeof value === "string" && isWindowsUncPath(value))) {
+      continue;
+    }
+    if (typeof candidatePaths.dataDir !== "string" || !path.isAbsolute(candidatePaths.dataDir)) {
+      continue;
+    }
+    const key = await backupLocationKey(profile, candidatePaths);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    try {
+      await profile.retireBackup(candidatePaths);
+    } catch {
+      // Best-effort cleanup of stale backups must not fail an already completed on/off.
+    }
+  }
 }
 
 /** Whether any file in `paths` exists but is neither a file nor a directory (a named pipe). */
@@ -520,22 +974,40 @@ export async function engineOff(profile, ctx) {
   const paths = profile.id === "deepseek" ? canonicalDeepseekPaths(rawPaths) : rawPaths;
   if (profile.id === "deepseek") await assertNoDeepseekAliasBackup(rawPaths, paths);
   const scopedProfile = profile.id === "deepseek" ? deepseekNexusProfile(paths.settingsPath) : null;
+  const selected = await selectBestBackupForOff(profile, ctx, paths);
   // `wasEnabled` drives restore-vs-strip in `profile.disable`.
-  const wasEnabled = await isHarnessRouted(profile, ctx);
+  const wasEnabled = await isHarnessRouted(profile, selected.ctx);
   if (profile.prepareOff) {
-    await profile.prepareOff(ctx);
+    await profile.prepareOff(selected.ctx);
   }
-  const outcome = await profile.disable({ ctx, paths: scopedProfile ? { ...paths, profile: scopedProfile } : paths, wasEnabled });
+  const outcome = await profile.disable({
+    ctx: selected.ctx,
+    paths: scopedProfile ? { ...selected.paths, profile: scopedProfile } : selected.paths,
+    wasEnabled,
+    recreatedBackup: selected.recreatedBackup,
+  });
   const overrides = customPathOverrides(profile, ctx, paths);
   const recorded = scopedProfile && !Object.keys(overrides).length ? { configPath: paths.settingsPath } : overrides;
-  await recordHarnessCustomPath(ctx.home, profile.id, recorded, false);
+  if (
+    CUSTOM_PATH_RESTORE_HARNESSES.has(profile.id)
+    && typeof profile.inspectBackup === "function"
+    && (outcome === "restored" || outcome === "stripped")
+  ) {
+    const selectedOverrides = customPathOverrides(profile, selected.ctx, selected.paths);
+    await retireSameConfigCustomPaths(profile, ctx, paths, {
+      exactOverrides: [recorded, selectedOverrides],
+      extraPaths: [paths, selected.paths],
+    });
+  } else {
+    await recordHarnessCustomPath(ctx.home, profile.id, recorded, false);
+  }
   // `off` at a custom path leaves the default config alone: while that one
   // is still routed, the harness stays enabled so a key rotation still
   // re-points it. A default file that isn't a regular file (a named pipe)
   // isn't read; the harness stays enabled, the safe side for key sync.
   const defaultCtx = withoutPathOverrides(ctx, profile.id);
   if (profile.id === "deepseek") defaultCtx.configPath = path.join(ctx.home, DEEPSEEK_HOME_RELATIVE_DIR, "settings.yaml");
-  const custom = Object.keys(overrides).length > 0;
+  const custom = Object.keys(overrides).some((field) => field !== "dataDir");
   const defaultUnreadable = custom && await hasSpecialFile(profile.paths(defaultCtx));
   const defaultStillRouted = custom && (defaultUnreadable || await isHarnessRouted(profile, defaultCtx));
   // A Fireworks default stays marked Fireworks (an Azure custom path turned
@@ -570,7 +1042,7 @@ export async function engineOff(profile, ctx) {
       printHarnessUnchanged(profile.id);
     }
     if (profile.restartHintOff) {
-      profile.restartHintOff(outcome, { ctx, paths });
+      profile.restartHintOff(outcome, { ctx: selected.ctx, paths: selected.paths });
     }
   }
   return outcome;

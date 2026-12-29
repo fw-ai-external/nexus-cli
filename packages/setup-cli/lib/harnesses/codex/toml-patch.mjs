@@ -515,19 +515,6 @@ export function patchCodexCatalogRefRaw(raw, catalogPath) {
 }
 
 /**
- * @param {string} raw
- * @param {string} modelId
- */
-export function patchCodexModelRaw(raw, modelId) {
-  return transformRootLines(raw, ({ trimmed }) => {
-    if (/^model\s*=/.test(trimmed)) {
-      return `model = ${tomlString(modelId)}`;
-    }
-    return "keep";
-  });
-}
-
-/**
  * Rewrite the gateway provider's auth. With `chatgptLogin`, the key lives in
  * `http_headers`, so that line is rewritten from `httpHeaders` as well; any
  * other spelling of it (dotted keys, a `[….http_headers]` sub-table) is

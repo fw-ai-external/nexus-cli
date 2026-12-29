@@ -1,25 +1,37 @@
-import { chmod, mkdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  DROID_MAX_BACKUP_BYTES,
   DROID_NEXUS_ID_PREFIX,
   disableDroidFireworks,
   droidBackupPath,
   droidDataDir,
   droidHoldsKey,
+  droidKeyHelperCommand,
   droidModelId,
   droidRowId,
   droidRowIds,
   droidSettingsPath,
   enableDroidFireworks,
+  inspectDroidBackup,
   parseDroidSettings,
+  reapplyDroidKeyHelperOnUpgrade,
   refreshDroidGatewayKey,
   removeDroidSavedProviderKeys,
+  retireDroidBackup,
 } from "../../../lib/harnesses/droid/core.mjs";
-import { setHarnessEnabled } from "../../../lib/config/global-config.mjs";
-import { removeSavedProviderKeysFromHarnesses } from "../../../lib/keys/sync.mjs";
+import {
+  DROID_KEY_HELPER_FAILURE,
+  DROID_KEY_HELPER_MOVED_NOTE,
+  nexusDroidKeyHelperCommand,
+} from "../../../lib/harnesses/droid/key-helper.mjs";
+import { claudeKeyHelperParts } from "../../../lib/harnesses/claude/key-helper.mjs";
+import { readGlobalConfig, setHarnessEnabled, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
+import { HARNESS } from "../../../lib/harness/id.mjs";
+import { removeSavedProviderKeysFromHarnesses, syncBakedKeys } from "../../../lib/keys/sync.mjs";
 import { isHarnessRouted } from "../../../lib/harness/engine.mjs";
 import droidAdapter from "../../../lib/harnesses/droid/index.mjs";
 import { IS_WINDOWS, itIfPosix, itIfSymlinks, runFireconnect, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
@@ -764,6 +776,536 @@ describe("nexus factory CLI", () => {
       assert.equal(off.code, 0, off.stderr);
       assert.match(off.stdout, /Nexus models are gone/);
       assert.equal(await readFile(settingsPath, "utf8"), ORIGINAL);
+    });
+  });
+
+  it("disconnected status reports missing auth even when logged into Nexus", async () => {
+    await withTempHome("droid-cli-disconnected", async (home) => {
+      await seed(home);
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      const jsonRun = await runFireconnect(["factory", "status", "--json"], env);
+      assert.equal(jsonRun.code, 0, jsonRun.stderr);
+      const payload = JSON.parse(jsonRun.stdout);
+      assert.equal(payload.provider, null);
+      assert.equal(payload.apiKeyMode, "missing");
+      assert.equal(payload.hasAuthToken, false);
+      assert.equal(Object.hasOwn(payload, "keyFetchProblem"), false);
+
+      const human = await runFireconnect(["factory", "status"], env);
+      assert.equal(human.code, 0, human.stderr);
+      assert.match(human.stdout, /Auth: missing/);
+      assert.doesNotMatch(human.stdout, /shell environment variable/);
+    });
+  });
+
+  it("routed status reports missing for empty or bare-prefix apiKey and env-reference for $VAR refs", async () => {
+    await withTempHome("droid-cli-modes", async (home) => {
+      const paths = await seed(home);
+      const env = { HOME: home, FIREWORKS_API_KEY: "", NEXUS_TEST_CUSTOM_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+      await on(paths);
+
+      const validLiteral = JSON.parse((await runFireconnect(["factory", "status", "--json"], env)).stdout);
+      assert.equal(validLiteral.apiKeyMode, "literal");
+      assert.equal(validLiteral.hasAuthToken, true);
+
+      for (const nonFwKey of ["fpk_retired_firepass_key", "not-a-fireworks-key"]) {
+        const settings = await readSettings(paths.settingsPath);
+        for (const row of nexusRows(settings)) row.apiKey = nonFwKey;
+        await writeFile(paths.settingsPath, JSON.stringify(settings));
+
+        const invalidJson = JSON.parse((await runFireconnect(["factory", "status", "--json"], env)).stdout);
+        assert.equal(invalidJson.apiKeyMode, "literal", nonFwKey);
+        assert.equal(invalidJson.hasAuthToken, false, nonFwKey);
+        const invalidHuman = await runFireconnect(["factory", "status"], env);
+        assert.match(invalidHuman.stdout, /Auth: missing/, nonFwKey);
+      }
+
+      for (const badKey of ["", "   ", "$", "  $  ", "${}", "${  }", undefined]) {
+        const settings = await readSettings(paths.settingsPath);
+        for (const row of nexusRows(settings)) {
+          if (badKey === undefined) delete row.apiKey;
+          else row.apiKey = badKey;
+        }
+        await writeFile(paths.settingsPath, JSON.stringify(settings));
+
+        const payload = JSON.parse((await runFireconnect(["factory", "status", "--json"], env)).stdout);
+        assert.equal(payload.apiKeyMode, "missing", JSON.stringify(badKey));
+        assert.equal(payload.hasAuthToken, false, JSON.stringify(badKey));
+        const human = await runFireconnect(["factory", "status"], env);
+        assert.match(human.stdout, /Auth: missing/, JSON.stringify(badKey));
+      }
+
+      for (const [refKey, envName] of [
+        ["FIREWORKS_API_KEY", "FIREWORKS_API_KEY"],
+        ["$FIREWORKS_API_KEY", "FIREWORKS_API_KEY"],
+        ["${FIREWORKS_API_KEY}", "FIREWORKS_API_KEY"],
+        ["$NEXUS_TEST_CUSTOM_KEY", "NEXUS_TEST_CUSTOM_KEY"],
+        ["${NEXUS_TEST_CUSTOM_KEY}", "NEXUS_TEST_CUSTOM_KEY"],
+      ]) {
+        const settings = await readSettings(paths.settingsPath);
+        for (const row of nexusRows(settings)) row.apiKey = refKey;
+        await writeFile(paths.settingsPath, JSON.stringify(settings));
+
+        const unset = JSON.parse((await runFireconnect(["factory", "status", "--json"], env)).stdout);
+        assert.equal(unset.apiKeyMode, "env-reference", refKey);
+        assert.equal(unset.hasAuthToken, false, refKey);
+
+        const setEnv = { ...env, [envName]: KEY };
+        const set = JSON.parse((await runFireconnect(["factory", "status", "--json"], setEnv)).stdout);
+        assert.equal(set.apiKeyMode, "env-reference", refKey);
+        assert.equal(set.hasAuthToken, true, refKey);
+
+        const padded = JSON.parse((await runFireconnect(["factory", "status", "--json"], { ...env, [envName]: `  ${KEY}  ` })).stdout);
+        assert.equal(padded.apiKeyMode, "env-reference", `${refKey} padded`);
+        assert.equal(padded.hasAuthToken, true, `${refKey} padded`);
+
+        const human = await runFireconnect(["factory", "status"], setEnv);
+        assert.match(human.stdout, /Auth: environment reference in config/, refKey);
+      }
+
+      // Prototype property names in `$VAR` refs never throw during env lookup.
+      const protoSettings = await readSettings(paths.settingsPath);
+      for (const row of nexusRows(protoSettings)) row.apiKey = "$toString";
+      await writeFile(paths.settingsPath, JSON.stringify(protoSettings));
+      const protoRun = await runFireconnect(["factory", "status", "--json"], env);
+      assert.equal(protoRun.code, 0, protoRun.stderr);
+      const protoPayload = JSON.parse(protoRun.stdout);
+      assert.equal(protoPayload.apiKeyMode, "env-reference");
+      assert.equal(protoPayload.hasAuthToken, false);
+
+      // Explicit custom:nexus/... selection must never borrow credentials from another row.
+      const baseSettings = await readSettings(paths.settingsPath);
+      const otherRow = nexusRows(baseSettings).find((row) => row.id !== "custom:nexus/auto");
+      const autoRow = nexusRows(baseSettings).find((row) => row.id === "custom:nexus/auto");
+      assert.ok(autoRow && otherRow);
+      for (const variant of ["fireworks-no-auth", "other-base-url", "missing-base-url", "missing-row"]) {
+        const candidate = structuredClone(baseSettings);
+        candidate.model = "custom:nexus/auto";
+        const rows = nexusRows(candidate);
+        for (const row of rows) {
+          delete row.apiKey;
+          delete row.apiKeyHelper;
+        }
+        rows.find((row) => row.id === otherRow.id).apiKey = KEY;
+        const selected = rows.find((row) => row.id === "custom:nexus/auto");
+        if (variant === "other-base-url") {
+          selected.baseUrl = "https://other.example/v1";
+        } else if (variant === "missing-base-url") {
+          delete selected.baseUrl;
+        } else if (variant === "missing-row") {
+          candidate.customModels = candidate.customModels.filter((row) => row.id !== "custom:nexus/auto");
+        }
+        await writeFile(paths.settingsPath, JSON.stringify(candidate));
+        const res = await runFireconnect(["factory", "status", "--json"], env);
+        assert.equal(res.code, 0, res.stderr);
+        const status = JSON.parse(res.stdout);
+        assert.equal(status.apiKeyMode, "missing", variant);
+        assert.equal(status.hasAuthToken, false, variant);
+      }
+
+      // Non-Nexus selection still falls back to the first Fireworks-bound Nexus row.
+      const nonNexus = structuredClone(baseSettings);
+      nonNexus.model = "example-builtin-model";
+      for (const row of nexusRows(nonNexus)) {
+        delete row.apiKey;
+        delete row.apiKeyHelper;
+      }
+      nexusRows(nonNexus)[0].apiKey = KEY;
+      await writeFile(paths.settingsPath, JSON.stringify(nonNexus));
+      const fallbackRes = await runFireconnect(["factory", "status", "--json"], env);
+      assert.equal(fallbackRes.code, 0, fallbackRes.stderr);
+      const fallbackStatus = JSON.parse(fallbackRes.stdout);
+      assert.equal(fallbackStatus.apiKeyMode, "literal");
+      assert.equal(fallbackStatus.hasAuthToken, true);
+    });
+  });
+
+  it("factory on --data-dir persists the backup dir, repoints on upgrade, and restores JSONC byte-for-byte on off --data-dir", async () => {
+    await withTempHomeEnv("droid-cli-data-dir-repoint", async (home) => {
+      const paths = await seed(home);
+      const customDataDir = path.join(home, "droid-backups");
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      const onRun = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(onRun.code, 0, onRun.stderr);
+      assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [{ dataDir: customDataDir }]);
+
+      // Simulate a stale helper written by an earlier Nexus prefix while keeping the snapshot in customDataDir.
+      const current = nexusDroidKeyHelperCommand(home);
+      const scriptPath = claudeKeyHelperParts(current).entry[0];
+      const oldHelper = current.replace(scriptPath, path.join(home, "old", "nexus-key-export.mjs"));
+      await enableDroidFireworks({
+        settingsPath: paths.settingsPath,
+        dataDir: customDataDir,
+        effectiveApiKey: KEY,
+        apiKeyHelper: oldHelper,
+        catalogModelIds: CATALOG,
+        catalogAvailable: true,
+      });
+
+      const notes = await reapplyDroidKeyHelperOnUpgrade(home, { env: {} });
+      assert.deepEqual(notes, [DROID_KEY_HELPER_MOVED_NOTE]);
+      const rawAfterUpgrade = await readFile(paths.settingsPath, "utf8");
+      assert.ok(!rawAfterUpgrade.includes(KEY));
+      assert.equal(droidKeyHelperCommand(parseDroidSettings(rawAfterUpgrade)), current);
+
+      const offRun = await runFireconnect(["factory", "off", "--data-dir", customDataDir], env);
+      assert.equal(offRun.code, 0, offRun.stderr);
+      assert.equal(await readFile(paths.settingsPath, "utf8"), ORIGINAL);
+      assert.equal((await readGlobalConfig(home)).harnesses.factory.customPaths, undefined);
+    });
+  });
+
+  it("refuses to rewrite a custom --config-path without a matching backup and returns an actionable note", async () => {
+    await withTempHomeEnv("droid-custom-unbacked-repoint", async (home) => {
+      const customSettings = path.join(home, "custom-droid", "settings.json");
+      const customDataDir = path.join(home, "custom-droid-backups");
+      await mkdir(path.dirname(customSettings), { recursive: true });
+      await writeFile(customSettings, ORIGINAL);
+
+      const current = nexusDroidKeyHelperCommand(home);
+      const scriptPath = claudeKeyHelperParts(current).entry[0];
+      const oldHelper = current.replace(scriptPath, path.join(home, "old", "nexus-key-export.mjs"));
+      await enableDroidFireworks({
+        settingsPath: customSettings,
+        dataDir: customDataDir,
+        effectiveApiKey: KEY,
+        apiKeyHelper: oldHelper,
+        catalogModelIds: CATALOG,
+        catalogAvailable: true,
+      });
+      await unlink(droidBackupPath(customDataDir, customSettings));
+      await writeGlobalConfig(home, {
+        harnesses: {
+          [HARNESS.FACTORY]: {
+            enabled: false,
+            provider: "fireworks",
+            customPaths: [{ configPath: customSettings, dataDir: customDataDir }],
+          },
+        },
+      });
+
+      const notes = await reapplyDroidKeyHelperOnUpgrade(home, { env: {} });
+      assert.equal(notes.length, 1);
+      assert.match(notes[0], /Couldn't update Factory Droid's Fireworks key lookup/);
+      assert.match(notes[0], /--config-path/);
+      assert.match(notes[0], /--data-dir/);
+      assert.equal(droidKeyHelperCommand(parseDroidSettings(await readFile(customSettings, "utf8"))), oldHelper);
+
+      // Once up to date, a missing backup emits no spurious note.
+      await enableDroidFireworks({
+        settingsPath: customSettings,
+        dataDir: customDataDir,
+        effectiveApiKey: KEY,
+        apiKeyHelper: current,
+        catalogModelIds: CATALOG,
+        catalogAvailable: true,
+      });
+      await unlink(droidBackupPath(customDataDir, customSettings));
+      assert.deepEqual(await reapplyDroidKeyHelperOnUpgrade(home, { env: {} }), []);
+    });
+  });
+
+  it("refuses to rewrite an unbacked default settings file even when harness is enabled", async () => {
+    await withTempHomeEnv("droid-default-unbacked-repoint", async (home) => {
+      const paths = await seed(home);
+      const unrecordedDataDir = path.join(home, "unrecorded-backups");
+      const current = nexusDroidKeyHelperCommand(home);
+      const scriptPath = claudeKeyHelperParts(current).entry[0];
+      const oldHelper = current.replace(scriptPath, path.join(home, "old", "nexus-key-export.mjs"));
+      await enableDroidFireworks({
+        settingsPath: paths.settingsPath,
+        dataDir: unrecordedDataDir,
+        effectiveApiKey: KEY,
+        apiKeyHelper: oldHelper,
+        catalogModelIds: CATALOG,
+        catalogAvailable: true,
+      });
+      await writeGlobalConfig(home, {
+        harnesses: {
+          [HARNESS.FACTORY]: { enabled: true, provider: "fireworks" },
+        },
+      });
+
+      const notes = await reapplyDroidKeyHelperOnUpgrade(home, { env: {} });
+      assert.equal(notes.length, 1);
+      assert.match(notes[0], /Couldn't update Factory Droid's Fireworks key lookup/);
+      assert.match(notes[0], /nexus factory on/);
+      assert.match(notes[0], /--data-dir/);
+      assert.equal(droidKeyHelperCommand(parseDroidSettings(await readFile(paths.settingsPath, "utf8"))), oldHelper);
+      // Exact restore with the user's original --data-dir stays intact.
+      assert.equal(await disableDroidFireworks({ settingsPath: paths.settingsPath, dataDir: unrecordedDataDir }), "restored");
+      assert.equal(await readFile(paths.settingsPath, "utf8"), ORIGINAL);
+    });
+  });
+
+  it("rejects an oversized Droid backup during upgrade without reading it unboundedly", async () => {
+    await withTempHomeEnv("droid-oversized-backup-repoint", async (home) => {
+      const paths = await seed(home);
+      const current = nexusDroidKeyHelperCommand(home);
+      const scriptPath = claudeKeyHelperParts(current).entry[0];
+      const oldHelper = current.replace(scriptPath, path.join(home, "old", "nexus-key-export.mjs"));
+      await on(paths, { apiKeyHelper: oldHelper });
+      const backupFile = droidBackupPath(paths.dataDir, paths.settingsPath);
+      await truncate(backupFile, DROID_MAX_BACKUP_BYTES + 1);
+      await writeGlobalConfig(home, {
+        harnesses: { [HARNESS.FACTORY]: { enabled: true, provider: "fireworks" } },
+      });
+
+      const notes = await reapplyDroidKeyHelperOnUpgrade(home, { env: {} });
+      assert.deepEqual(notes, [DROID_KEY_HELPER_FAILURE]);
+      assert.equal(droidKeyHelperCommand(parseDroidSettings(await readFile(paths.settingsPath, "utf8"))), oldHelper);
+    });
+  });
+
+  itIfSymlinks("prefers a tracked backup target over an untracked path alias for the same settings file", async () => {
+    await withTempHomeEnv("droid-alias-tracked-repoint", async (home) => {
+      const paths = await seed(home);
+      const aliasDir = path.join(home, "factory-alias");
+      await symlink(path.dirname(paths.settingsPath), aliasDir);
+      const aliasSettings = path.join(aliasDir, "settings.json");
+      const customDataDir = path.join(home, "alias-backups");
+
+      const current = nexusDroidKeyHelperCommand(home);
+      const scriptPath = claudeKeyHelperParts(current).entry[0];
+      const oldHelper = current.replace(scriptPath, path.join(home, "old", "nexus-key-export.mjs"));
+      await enableDroidFireworks({
+        settingsPath: aliasSettings,
+        dataDir: customDataDir,
+        effectiveApiKey: KEY,
+        apiKeyHelper: oldHelper,
+        catalogModelIds: CATALOG,
+        catalogAvailable: true,
+      });
+      await writeGlobalConfig(home, {
+        harnesses: {
+          [HARNESS.FACTORY]: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [{ configPath: aliasSettings, dataDir: customDataDir }],
+          },
+        },
+      });
+
+      const notes = await reapplyDroidKeyHelperOnUpgrade(home, { env: {} });
+      assert.deepEqual(notes, [DROID_KEY_HELPER_MOVED_NOTE]);
+      assert.equal(droidKeyHelperCommand(parseDroidSettings(await readFile(paths.settingsPath, "utf8"))), current);
+      assert.equal(await disableDroidFireworks({ settingsPath: aliasSettings, dataDir: customDataDir }), "restored");
+      assert.equal(await readFile(paths.settingsPath, "utf8"), ORIGINAL);
+    });
+  });
+
+  it("key sync and upgrade repoint leave wrapped nexus-key-export.mjs helpers untouched without writing plaintext keys", async () => {
+    await withTempHomeEnv("droid-wrapped-helper-sync", async (home) => {
+      const paths = await seed(home);
+      const wrappers = [
+        `/home/u/bin/wrapper /opt/nexus/bin/nexus-key-export.mjs --home "${home}" key export --stored-only`,
+        `/usr/local/bin/node /opt/nexus/bin/nexus-key-export.mjs --home "${home}" key export --stored-only | cat`,
+      ];
+      await writeGlobalConfig(home, {
+        harnesses: { [HARNESS.FACTORY]: { enabled: true, provider: "fireworks" } },
+      });
+
+      for (const wrappedHelper of wrappers) {
+        await enableDroidFireworks({
+          ...paths,
+          effectiveApiKey: KEY,
+          apiKeyHelper: wrappedHelper,
+          catalogModelIds: CATALOG,
+          catalogAvailable: true,
+        });
+
+        assert.equal(await refreshDroidGatewayKey({ ...paths, fireworksKey: "fw_rotated_key_999" }), false, wrappedHelper);
+        const synced = await syncBakedKeys(home, "fw_rotated_key_999");
+        assert.ok(synced.unconfirmed.some((entry) => entry.label === "Factory Droid"), wrappedHelper);
+        assert.deepEqual(await reapplyDroidKeyHelperOnUpgrade(home, { env: {} }), [], wrappedHelper);
+
+        const raw = await readFile(paths.settingsPath, "utf8");
+        assert.ok(!raw.includes("fw_rotated_key_999"), wrappedHelper);
+        assert.ok(!raw.includes(KEY), wrappedHelper);
+        for (const row of nexusRows(parseDroidSettings(raw))) {
+          assert.equal(row.apiKeyHelper, wrappedHelper);
+          assert.equal(Object.hasOwn(row, "apiKey"), false);
+        }
+      }
+    });
+  });
+
+  it("keeps recorded --data-dir association when plain factory off fails and recovers deleted settings.json from it", async () => {
+    await withTempHomeEnv("droid-off-keeps-datadir-on-fail-and-recovers-deleted", async (home) => {
+      const paths = await seed(home);
+      const customDataDir = path.join(home, "droid-custom");
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      const onRun = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(onRun.code, 0, onRun.stderr);
+      assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [{ dataDir: customDataDir }]);
+
+      // Unparseable settings.json makes plain off fail: the recorded backup association must remain.
+      await writeFile(paths.settingsPath, "{not valid json");
+      const failedOff = await runFireconnect(["factory", "off"], env);
+      assert.notEqual(failedOff.code, 0);
+      assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [{ dataDir: customDataDir }]);
+      assert.equal(await inspectDroidBackup({ settingsPath: paths.settingsPath, dataDir: customDataDir }), "snapshot");
+
+      // Deleted settings.json is immediately recovered by plain off from the recorded customDataDir snapshot.
+      await unlink(paths.settingsPath);
+      const recoveredOff = await runFireconnect(["factory", "off"], env);
+      assert.equal(recoveredOff.code, 0, recoveredOff.stderr);
+      assert.equal(await readFile(paths.settingsPath, "utf8"), ORIGINAL);
+      assert.equal((await readGlobalConfig(home)).harnesses.factory.customPaths, undefined);
+      assert.equal(await inspectDroidBackup({ settingsPath: paths.settingsPath, dataDir: customDataDir }), "none");
+    });
+  });
+
+  it("restores original Droid settings and model immediately on off in both data-dir orders and after edits", async () => {
+    for (const order of ["custom-first", "default-first"]) {
+      for (const editAfterOn of [false, true]) {
+        await withTempHomeEnv(`droid-off-${order}-${editAfterOn ? "edited" : "exact"}`, async (home) => {
+          const paths = await seed(home);
+          const customDataDir = path.join(home, "droid-custom");
+          const env = { HOME: home, FIREWORKS_API_KEY: "" };
+          assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+          if (order === "custom-first") {
+            assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+          } else {
+            assert.equal((await runFireconnect(["factory", "on", "--skip-install-check"], env)).code, 0);
+            assert.equal((await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env)).code, 0);
+          }
+
+          if (editAfterOn) {
+            const settings = await readSettings(paths.settingsPath);
+            settings.autonomyLevel = "high";
+            await writeFile(paths.settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+          }
+
+          const offArgs = order === "custom-first"
+            ? ["factory", "off"]
+            : ["factory", "off", "--data-dir", customDataDir];
+          const off = await runFireconnect(offArgs, env);
+          assert.equal(off.code, 0, off.stderr);
+          if (editAfterOn) {
+            const restored = await readSettings(paths.settingsPath);
+            assert.equal(restored.autonomyLevel, "high");
+            assert.equal(restored.model, "example-builtin-model");
+            assert.deepEqual(restored.customModels, [USER_ROW]);
+          } else {
+            assert.equal(await readFile(paths.settingsPath, "utf8"), ORIGINAL);
+          }
+          assert.equal(await inspectDroidBackup({ settingsPath: paths.settingsPath, dataDir: paths.dataDir }), "none");
+          assert.equal(await inspectDroidBackup({ settingsPath: paths.settingsPath, dataDir: customDataDir }), "none");
+          assert.equal((await readGlobalConfig(home)).harnesses.factory.customPaths, undefined);
+        });
+      }
+    }
+  });
+
+  it("retires default --data-dir on plain factory off while keeping another --config-path --data-dir record", async () => {
+    await withTempHomeEnv("droid-off-retires-default-keeps-other", async (home) => {
+      const paths = await seed(home);
+      const customDataDir = path.join(home, "droid-custom");
+      const otherSettings = path.join(home, "other-droid", "settings.json");
+      const otherDataDir = path.join(home, "other-droid-backups");
+      const otherOriginal = '{\n  // second profile\n  "model": "other-builtin-model",\n  "autonomyLevel": "low"\n}\n';
+      await mkdir(path.dirname(otherSettings), { recursive: true });
+      await writeFile(otherSettings, otherOriginal);
+
+      const env = { HOME: home, FIREWORKS_API_KEY: "" };
+      assert.equal((await runFireconnect(["login", "--api-key", KEY], env)).code, 0);
+
+      const defaultOn = await runFireconnect(["factory", "on", "--skip-install-check", "--data-dir", customDataDir], env);
+      assert.equal(defaultOn.code, 0, defaultOn.stderr);
+      const otherOn = await runFireconnect(
+        ["factory", "on", "--skip-install-check", "--config-path", otherSettings, "--data-dir", otherDataDir],
+        env,
+      );
+      assert.equal(otherOn.code, 0, otherOn.stderr);
+      assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [
+        { dataDir: customDataDir },
+        { configPath: otherSettings, dataDir: otherDataDir },
+      ]);
+
+      const plainOff = await runFireconnect(["factory", "off"], env);
+      assert.equal(plainOff.code, 0, plainOff.stderr);
+      assert.equal(await isHarnessRouted(droidAdapter, { home }), false);
+      assert.equal(await readFile(paths.settingsPath, "utf8"), ORIGINAL);
+      assert.equal(await isHarnessRouted(droidAdapter, { home, configPath: otherSettings }), true);
+      assert.deepEqual((await readGlobalConfig(home)).harnesses.factory.customPaths, [
+        { configPath: otherSettings, dataDir: otherDataDir },
+      ]);
+      assert.equal(await inspectDroidBackup({ settingsPath: paths.settingsPath, dataDir: customDataDir }), "none");
+      assert.equal(await inspectDroidBackup({ settingsPath: otherSettings, dataDir: otherDataDir }), "exact");
+
+      const uninstall = await runFireconnect(["uninstall", "--force"], env);
+      assert.equal(uninstall.code, 0, uninstall.stderr);
+      assert.equal(await readFile(otherSettings, "utf8"), otherOriginal);
+    });
+  });
+
+  it("retireDroidBackup removes only a backup matching settingsPath and leaves absent or foreign backups alone", async () => {
+    await withTempHomeEnv("droid-retire-backup", async (home) => {
+      const sharedDataDir = path.join(home, "shared-droid");
+      const first = await seed(home);
+      const firstPaths = { settingsPath: first.settingsPath, dataDir: sharedDataDir };
+      const secondSettings = path.join(home, "second-droid", "settings.json");
+      await mkdir(path.dirname(secondSettings), { recursive: true });
+      await writeFile(secondSettings, ORIGINAL);
+      const secondPaths = { settingsPath: secondSettings, dataDir: sharedDataDir };
+
+      await on(firstPaths);
+      await on(secondPaths);
+
+      assert.equal(await retireDroidBackup(firstPaths), true);
+      assert.equal(await inspectDroidBackup(firstPaths), "none");
+      assert.equal(await retireDroidBackup(firstPaths), false);
+      assert.equal(await inspectDroidBackup(secondPaths), "exact");
+
+      const firstBackup = droidBackupPath(sharedDataDir, firstPaths.settingsPath);
+      await writeFile(firstBackup, JSON.stringify({ configPath: path.join(home, "other", "settings.json") }), { mode: 0o600 });
+      assert.equal(await retireDroidBackup(firstPaths), false);
+      assert.ok((await stat(firstBackup)).isFile());
+
+      await writeFile(firstBackup, "{not valid json", { mode: 0o600 });
+      assert.equal(await retireDroidBackup(firstPaths), false);
+      assert.ok((await stat(firstBackup)).isFile());
+    });
+  });
+
+  itIfSymlinks("retireDroidBackup refuses to delete a backup whose target changed or lives behind symlinks", async () => {
+    await withTempHomeEnv("droid-retire-backup-symlink", async (home) => {
+      const targetA = path.join(home, "dotfiles", "a-settings.json");
+      const targetB = path.join(home, "dotfiles", "b-settings.json");
+      const linkSettings = droidSettingsPath(home);
+      const dataDir = path.join(home, "droid-data");
+      await mkdir(path.dirname(targetA), { recursive: true });
+      await mkdir(path.dirname(linkSettings), { recursive: true });
+      await writeFile(targetA, ORIGINAL);
+      await writeFile(targetB, ORIGINAL);
+      await symlink(targetA, linkSettings);
+
+      await on({ settingsPath: linkSettings, dataDir });
+      const backupFile = droidBackupPath(dataDir, linkSettings);
+
+      await unlink(linkSettings);
+      await symlink(targetB, linkSettings);
+      assert.equal(await retireDroidBackup({ settingsPath: linkSettings, dataDir }), false);
+      assert.ok((await stat(backupFile)).isFile());
+
+      await unlink(linkSettings);
+      await symlink(targetA, linkSettings);
+      const linkedDataDir = path.join(home, "linked-data");
+      await symlink(dataDir, linkedDataDir);
+      assert.equal(await retireDroidBackup({ settingsPath: linkSettings, dataDir: linkedDataDir }), false);
+      assert.ok((await stat(backupFile)).isFile());
+
+      assert.equal(await retireDroidBackup({ settingsPath: linkSettings, dataDir }), true);
+      assert.equal(await inspectDroidBackup({ settingsPath: linkSettings, dataDir }), "none");
     });
   });
 });

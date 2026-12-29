@@ -120,6 +120,43 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.13 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.13");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.13/);
+    assert.match(formatted, /Also improved:/);
+    assert.deepEqual(release, {
+      version: "0.12.13",
+      highlights: [
+        "Claude Code: Feedback Mode now follows your Fireworks account's default until you choose `nexus feedback on` or `nexus feedback off`, and `nexus feedback reset` returns to following your account while keeping your cooldown. An account policy can disable prompts without changing your saved local choice. Surveys now allow up to 3 answers per cooldown window with a shared minimum gap between prompts (20 minutes at the default 60-minute window, scaling with `--cooldown` and `NEXUS_FEEDBACK_COOLDOWN_MIN`), dismissing a prompt also paces the next one, and the daily dismiss-only `/rate` tip banner has been removed. In `nexus feedback --json`, `localEnabled`, `accountPolicy`, `cadence.minGapMs`, `window.lastNudgedAt`, and `window.minGapRemainingMs` replace `cadence.rateTipWindowStartHour`, `cadence.rateTipWindowEndHour`, `window.rateTipShownToday`, and `window.rateTipWindowHour`. On Claude Code 2.1.287 or newer, `nexus update` adds the Nexus plugin to connected profiles; restart Claude Code to apply it.",
+        "Claude Code: On Claude Code 2.1.287 or newer, `/rate good` and `/rate bad` now clear the input box cleanly after submitting instead of leaving the `/rate` command on the prompt line. In Feedback Mode surveys, pressing `1`, `2`, or `0` followed immediately by Enter on an empty prompt no longer sends a single digit into chat, banner labels show `[1] Good`, `[2] Bad`, `[0] Dismiss` and `$0 tokens`, prompts defer while the banner panel is collapsed, and surveys stay off in the VS Code extension.",
+        "Pi Roam: New `nexus pi-roam` (`on`, `off`, `status`) routes Pi Roam through Fireworks by adding a `Fireworks (Nexus)` provider to its server `models.json` (`~/.config/pi/server/default/models.json`, or under `$XDG_CONFIG_HOME` on Linux). Changes apply live without restarting Pi Roam. Where supported, Pi Roam fetches your key through Nexus's key helper so your Fireworks key stays out of `models.json`. Use `--model <id>` to put a model first or `--config-path <path>` for another Pi server config.",
+        "Grok Build and Cursor: `nexus grok on` and `nexus cursor on` now keep Grok Build's agent window settings in sync with the editor for Fireworks and Azure, so the agent window no longer sends an outdated key or wrong provider. `off` and `nexus uninstall` restore previous settings or remove confirmed Nexus routes (Fireworks and Azure) while leaving personal keys and non-Nexus providers alone; `nexus update` repairs saved Fireworks routes only.",
+        "Models: On Fireworks plans that allow model choice, Flex routers now appear under `FLEX ROUTERS` in `nexus model list` and in harness model pickers (plans limited to Nexus Auto still show only Auto). Claude Code usage reports and its live meter price Flex router calls at their Flex rate when available and leave unpriced Flex routers unpriced instead of borrowing another tier's rate. Pi's footer also treats Flex routers as matching their base model.",
+      ],
+      improvements: [
+        "Pi Roam, Factory Droid, and Hermes: `status` now reports accurate auth status when disconnected or using Nexus's key helper, and `nexus update` repoints managed key helpers for connected Pi Roam and Factory Droid profiles preserving JSONC formatting when it can.",
+        "Claude Desktop and Codex: Command lookups no longer fall back to bare `claude` or `codex` names on `PATH` when a candidate fails Nexus's path checks. In Claude Desktop, `nexus claude-desktop mcp sync` keeps existing connectors instead of removing them when organization connector discovery fails, and `nexus claude-desktop status` reports retained connectors.",
+      ],
+    });
+    const heading = formatted.indexOf("\nAlso improved:\n");
+    assert.ok(heading > 0, "rendered notes have an Also improved heading");
+    for (const item of release.highlights) {
+      const at = formatted.indexOf(`\u2022 ${item}`);
+      assert.ok(at > 0 && at < heading, `highlight renders above Also improved: ${item}`);
+    }
+    for (const item of release.improvements) {
+      assert.ok(formatted.indexOf(`\u2022 ${item}`) > heading, `improvement renders below Also improved: ${item}`);
+    }
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.12", "0.12.13").map((entry) => entry.version), ["0.12.13"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.12 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.12");

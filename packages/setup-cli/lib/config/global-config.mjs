@@ -13,7 +13,6 @@ import {
 import { writeJson } from "../io/json.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
 import { readSmallRegularJsonIfExists } from "../io/safe-read.mjs";
-import { isFireworksShapedKey } from "../keys/key-type.mjs";
 import { HARNESS, HARNESSES } from "../harness/id.mjs";
 import { normalizeAutoSettings } from "./auto-providers.mjs";
 import { normalizeFeedbackSettings } from "../ratings/feedback-mode.mjs";
@@ -219,28 +218,6 @@ export async function withGlobalConfigLock(
 }
 
 /**
- * Sync resolver for env ref only (legacy callers/tests).
- * Prefer resolveStoredApiKeyValue() for keychain-aware resolution.
- * @param {string} stored
- */
-export function resolveStoredApiKey(stored) {
-  if (!stored) {
-    return "";
-  }
-  if (stored === FIREWORKS_API_KEY_ENV_REF) {
-    // env is not a credential source; the ref is dead
-    return "";
-  }
-  if (stored === FIREWORKS_API_KEY_KEYCHAIN_REF) {
-    return "";
-  }
-  if (isFireworksShapedKey(stored)) {
-    return stored.trim();
-  }
-  return stored.trim();
-}
-
-/**
  * @param {string} stored
  */
 export function resolveStoredAnthropicApiKey(stored) {
@@ -270,14 +247,6 @@ export function resolveStoredOpenaiApiKey(stored) {
  * @param {HarnessConfigMap} harnesses
  * @returns {string[]}
  */
-export function listRegisteredHarnesses(harnesses) {
-  return Object.keys(harnesses);
-}
-
-/**
- * @param {HarnessConfigMap} harnesses
- * @returns {string[]}
- */
 export function listEnabledHarnesses(harnesses) {
   return Object.entries(harnesses)
     .filter(([, entry]) => entry.enabled === true)
@@ -287,7 +256,7 @@ export function listEnabledHarnesses(harnesses) {
 const PATH_OVERRIDE_FIELDS = new Set(["configPath", "settingsPath", "dbPath", "providersPath", "vscodePath", "dataDir"]);
 
 /** One override set's fields, sorted, so equal sets compare equal. */
-function customPathKey(overrides) {
+export function customPathKey(overrides) {
   return JSON.stringify(Object.entries(overrides).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
@@ -338,6 +307,28 @@ export async function recordHarnessCustomPath(home, harnessId, overrides, connec
     const key = customPathKey(overrides);
     const others = (config.harnesses[harnessId]?.customPaths ?? []).filter((item) => customPathKey(item) !== key);
     await setHarnessStateUnlocked(home, harnessId, { customPaths: connected ? [...others, overrides] : others });
+  });
+}
+
+export async function removeHarnessCustomPaths(home, harnessId, shouldRemove) {
+  const existing = (await readGlobalConfig(home)).harnesses[harnessId]?.customPaths ?? [];
+  if (existing.length === 0) return [];
+  return withGlobalConfigLock(home, async () => {
+    const config = await readGlobalConfig(home);
+    const current = config.harnesses[harnessId]?.customPaths ?? [];
+    if (current.length === 0) return [];
+    const kept = [];
+    const removed = [];
+    for (const item of current) {
+      if (await shouldRemove(item)) {
+        removed.push(item);
+      } else {
+        kept.push(item);
+      }
+    }
+    if (removed.length === 0) return [];
+    await setHarnessStateUnlocked(home, harnessId, { customPaths: kept });
+    return removed;
   });
 }
 
@@ -563,7 +554,7 @@ export function readConfiguredProviderSync(home) {
  *   provider?: "azure" | "fireworks",
  *   azure?: { baseUrl?: string, apiKey?: string },
  *   auto?: { providers?: string[] | null },
- *   feedback?: { enabled?: boolean, cooldownMinutes?: number },
+ *   feedback?: { enabled?: boolean | null, cooldownMinutes?: number },
  *   harnesses?: HarnessConfigMap,
  * }} config
  */
@@ -574,7 +565,6 @@ async function writeGlobalConfigUnlocked(home, config) {
     followSymlinks: true,
   });
   const existingAzure = normalizeAzureSettings(existing.azure);
-  const existingFeedback = normalizeFeedbackSettings(existing.feedback);
   const apiKey = config.apiKey !== undefined ? config.apiKey : (existing.apiKey ?? "");
   const anthropicApiKey = config.anthropicApiKey !== undefined
     ? config.anthropicApiKey
@@ -610,13 +600,13 @@ async function writeGlobalConfigUnlocked(home, config) {
   const auto = config.auto !== undefined
     ? normalizeAutoSettings(config.auto)
     : normalizeAutoSettings(existing.auto);
-  const hasFeedback = config.feedback !== undefined || existing.feedback !== undefined;
-  const feedback = config.feedback !== undefined
-    ? normalizeFeedbackSettings({
-      ...existingFeedback,
-      ...config.feedback,
-    })
-    : existingFeedback;
+  // Only an explicit boolean opts in or out. Never persist the account default.
+  const mergedFeedback = { ...existing.feedback, ...config.feedback };
+  const { enabled, cooldownMinutes } = normalizeFeedbackSettings(mergedFeedback);
+  const feedback = {
+    ...(enabled !== null ? { enabled } : {}),
+    ...(mergedFeedback.cooldownMinutes !== undefined ? { cooldownMinutes } : {}),
+  };
   const payload = {
     apiKey,
     anthropicApiKey,
@@ -628,7 +618,7 @@ async function writeGlobalConfigUnlocked(home, config) {
     provider,
     azure,
     auto,
-    ...(hasFeedback ? { feedback } : {}),
+    ...(Object.keys(feedback).length ? { feedback } : {}),
     harnesses,
   };
   fitPendingProviderKeyCleanup(payload);
@@ -706,12 +696,4 @@ export async function setHarnessState(home, harnessId, patch) {
 export async function isHarnessEnabled(home, harnessId) {
   const config = await readGlobalConfig(home);
   return config.harnesses[harnessId]?.enabled === true;
-}
-
-/**
- * @param {string} home
- */
-export async function discoverHarnessesForUninstall(home) {
-  const config = await readGlobalConfig(home);
-  return listRegisteredHarnesses(config.harnesses);
 }

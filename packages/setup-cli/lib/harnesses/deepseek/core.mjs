@@ -2007,10 +2007,10 @@ async function readUnverifiedLegacyDeepseekReason(settingsPath, credentialsPath,
 
 export async function deepseekNeedsRestore({ settingsPath, profile = deepseekNexusProfile(settingsPath), credentialsPath, dataDir }) {
   if (await deepseekBackupMayExist(dataDir, settingsPath)) return true;
-  return await deepseekScopedNeedsRestore(settingsPath, profile) || deepseekLegacyNeedsRecovery(settingsPath, credentialsPath);
+  return await deepseekScopedNeedsRestore(profile) || deepseekLegacyNeedsRecovery(settingsPath, credentialsPath);
 }
 
-async function deepseekScopedNeedsRestore(settingsPath, profile = deepseekNexusProfile(settingsPath)) {
+async function deepseekScopedNeedsRestore(profile) {
   if (await mayExist(profile.ownerPath) || await mayExist(profile.credentialsPath)
     || await hasInterruptedDeepseekProfileWrite(profile, [profile.credentialsPath, profile.patchPath]).catch(() => true)) return true;
   if (await mayExist(profile.patchPath)) {

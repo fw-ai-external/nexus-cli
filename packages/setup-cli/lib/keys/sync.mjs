@@ -33,13 +33,26 @@ import {
   removeHermesSavedProviderKeys,
 } from "../harnesses/hermes/core.mjs";
 import {
+  DROID_MAX_BACKUP_BYTES,
   droidBackupPath,
   droidDataDir,
   droidHoldsKey,
   droidSettingsPath,
+  inspectDroidBackup,
   refreshDroidGatewayKey,
   removeDroidSavedProviderKeys,
 } from "../harnesses/droid/core.mjs";
+import {
+  piRoamBackupPath,
+  piRoamDataDir,
+  piRoamHasBackup,
+  piRoamHoldsKey,
+  PI_ROAM_MAX_BACKUP_BYTES,
+  piRoamRoutedByNexus,
+  readPiRoamModelsIfExists,
+  piRoamModelsPath,
+  refreshPiRoamGatewayKey,
+} from "../harnesses/pi-roam/core.mjs";
 import {
   opencodeConfigPath,
   opencodeBackupPath,
@@ -85,6 +98,7 @@ import {
   recordHarnessCustomPath,
   writeGlobalConfig,
 } from "../config/global-config.mjs";
+import { backupRank, prefersBackupCandidate } from "../harness/backup-rank.mjs";
 import { HARNESS, HARNESS_COMMANDS } from "../harness/id.mjs";
 import {
   claudePathsFor,
@@ -96,6 +110,7 @@ import {
   deepseekRecoveryTargets,
   deepseekRestoreOverrides,
   droidPathsFor,
+  piRoamPathsFor,
   hermesPathsFor,
   opencodePathsFor,
   pathOverrideFlags,
@@ -203,7 +218,7 @@ export async function syncBakedKeys(home, fireworksKey, { previousKey, readDeskt
   /** Files this run already re-pointed (or tried to), so a second record of one isn't counted twice. */
   const handled = new Set();
   const state = { piTrustRevoked: false, piTrustFailed: false };
-  for (const { id, label, hint, file, dedupKey, refresh, readsStoredKey, unresolvedLegacyKey, hasManagedRoute, unconfirmedNote } of targets) {
+  for (const { id, label, hint, file, dedupKey, refresh, readsStoredKey, unresolvedLegacyKey, hasManagedRoute, unconfirmedNote, liveReload } of targets) {
     if (!(hasManagedRoute ? await hasManagedRoute().catch(() => true) : shouldSyncFireworksHarness(harnesses, id))) {
       if (id === HARNESS.PI && harnesses[HARNESS.PI]?.enabled) {
         try {
@@ -227,7 +242,7 @@ export async function syncBakedKeys(home, fireworksKey, { previousKey, readDeskt
       const legacyUnconfirmed = await unresolvedLegacyKey?.().catch(() => true);
       const refreshed = await refresh({ legacyUnconfirmed });
       if (refreshed) {
-        notes.push(`Updated ${label}'s Fireworks settings with this key — restart ${label} to pick it up.`);
+        notes.push(`Updated ${label}'s Fireworks settings with this key${liveReload ? "." : ` — restart ${label} to pick it up.`}`);
       }
       if (legacyUnconfirmed || (!refreshed && !await readsStoredKey?.().catch(() => false))) {
         unconfirmed.push({ label, hint });
@@ -418,6 +433,36 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
       readsStoredKeyAtPath: true,
     },
     {
+      id: HARNESS.PI_ROAM,
+      label: "Pi Roam",
+      hint: "nexus pi-roam on",
+      file: piRoamPathsFor(ctx).modelsPath,
+      also: [piRoamBackupPath(piRoamPathsFor(ctx).dataDir, piRoamPathsFor(ctx).modelsPath)],
+      // The default file's own route, not the harness-wide flag a custom path
+      // also sets. `refresh` rewrites only a file with this install's backup;
+      // one without stays unconfirmed, so the old key isn't revoked under it.
+      hasManagedRoute: async () => {
+        const paths = piRoamPathsFor(ctx);
+        try {
+          return piRoamRoutedByNexus((await readPiRoamModelsIfExists(paths.modelsPath)).models);
+        } catch {
+          // Unreadable: it may hold the old key only if Nexus connected it.
+          return Object.keys(overrides).length > 0
+            || (await readGlobalConfig(home).catch(() => ({}))).harnesses?.[HARNESS.PI_ROAM]?.enabled === true
+            || piRoamHasBackup(paths);
+        }
+      },
+      liveReload: true,
+      refresh: () => refreshPiRoamGatewayKey({
+        modelsPath: piRoamPathsFor(ctx).modelsPath,
+        dataDir: piRoamPathsFor(ctx).dataDir,
+        fireworksKey,
+      }),
+      // An entry already holding the new key, or fetching it, is confirmed.
+      readsStoredKey: () => piRoamHoldsKey(piRoamPathsFor(ctx).modelsPath, fireworksKey, { home: ctx.home }),
+      readsStoredKeyAtPath: true,
+    },
+    {
       id: HARNESS.COPILOT_APP,
       label: "Copilot app",
       hint: "nexus copilot-app on",
@@ -463,16 +508,17 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
  * backup exists while Nexus is connected at that file, so it also finds a
  * custom path connected before `customPaths` was recorded.
  */
+// Cap backup scans for harnesses without a tighter per-harness settings cap.
+const DEFAULT_BACKUP_MAX_BYTES = 64 * 1024 * 1024;
+
 const BACKED_UP_CONFIGS = {
   [HARNESS.CODEX]: { dataDir: codexDataDir, configPath: codexConfigPath },
   [HARNESS.OPENCODE]: { dataDir: (home) => opencodeDataDir(home, ""), configPath: opencodeConfigPath },
   [HARNESS.HERMES]: { dataDir: hermesDataDir, configPath: hermesConfigPath },
-  [HARNESS.FACTORY]: { dataDir: droidDataDir, configPath: droidSettingsPath },
+  [HARNESS.FACTORY]: { dataDir: droidDataDir, configPath: droidSettingsPath, maxBytes: DROID_MAX_BACKUP_BYTES },
+  // No backup Nexus writes there exceeds the cap; skipping a larger one keeps sign-in from reading it.
+  [HARNESS.PI_ROAM]: { dataDir: piRoamDataDir, configPath: piRoamModelsPath, maxBytes: PI_ROAM_MAX_BACKUP_BYTES },
 };
-
-async function isRegularFile(file) {
-  return (await stat(file).catch(() => null))?.isFile() === true;
-}
 
 async function anyExists(files) {
   for (const file of files) {
@@ -636,11 +682,14 @@ async function backedUpCustomConfigs(home, harnessId, opencodeScan) {
   const defaultConfig = path.resolve(layout.configPath(home, ""));
   const names = await readdir(dir).catch(() => []);
   const found = [];
+  const maxBytes = layout.maxBytes ?? DEFAULT_BACKUP_MAX_BYTES;
   for (const name of names) {
     if (!/^config-backup\.[0-9a-f]{16}\.json$/.test(name)) continue;
-    // Only a regular file: reading a named pipe would block sign-in.
-    if (!await isRegularFile(path.join(dir, name))) continue;
-    const backup = await readJsonIfExists(path.join(dir, name)).catch(() => ({}));
+    const file = path.join(dir, name);
+    // Only a bounded regular file: a named pipe blocks sign-in and an oversized file exhausts memory.
+    const info = await stat(file).catch(() => null);
+    if (!info?.isFile() || info.size > maxBytes) continue;
+    const backup = await readJsonIfExists(file, { maxBytes }).catch(() => ({}));
     const configPath = backup?.configPath;
     if (typeof configPath === "string" && path.isAbsolute(configPath) && path.resolve(configPath) !== defaultConfig) {
       found.push({ configPath: path.resolve(configPath) });
@@ -655,11 +704,14 @@ async function backedUpCustomConfigs(home, harnessId, opencodeScan) {
  * name. Uninstall restores each, as key sync re-points each. Never throws.
  * @param {string} home
  * @param {import("../config/global-config.mjs").HarnessConfigMap} harnesses
+ * @param {{ harnessId?: string }} [options]
  * @returns {Promise<{ harnessId: string, overrides: Record<string, string> }[]>}
  */
-export async function harnessCustomConfigs(home, harnesses = {}) {
+export async function harnessCustomConfigs(home, harnesses = {}, { harnessId } = {}) {
   const found = [];
-  const ids = new Set([...Object.keys(harnesses ?? {}), ...Object.keys(BACKED_UP_CONFIGS), HARNESS.PI]);
+  const ids = harnessId
+    ? [harnessId]
+    : new Set([...Object.keys(harnesses ?? {}), ...Object.keys(BACKED_UP_CONFIGS), HARNESS.PI]);
   for (const id of ids) {
     const recorded = harnesses?.[id]?.customPaths;
     const seen = new Set();
@@ -769,7 +821,11 @@ async function syncCustomPathCopies(
       const hint = id === HARNESS.DEEPSEEK && process.platform === "win32"
         ? "nexus deepseek on with the original --config-path and, if used, --data-dir"
         : printable(flags ? `${baseHint} ${flags}` : baseHint);
-      const file = printable(Object.values(overrides)[0]);
+      const file = printable(
+        Object.entries(overrides).find(([field]) => field !== "dataDir")?.[1]
+        ?? target?.file
+        ?? Object.values(overrides)[0],
+      );
       if (!target) {
         unconfirmed.push({ label, hint });
         continue;
@@ -828,7 +884,7 @@ async function syncCustomPathCopies(
       }
       try {
         if (await target.refresh({ legacyUnconfirmed })) {
-          notes.push(`Updated ${label}'s Fireworks settings in ${file} with this key — restart ${label} to pick it up.`);
+          notes.push(`Updated ${label}'s Fireworks settings in ${file} with this key${target.liveReload ? "." : ` — restart ${label} to pick it up.`}`);
           if (legacyUnconfirmed) unconfirmed.push({ label, hint });
         } else {
           const recorded = recordedCustomPaths.some((item) => sameOverrides(item, overrides));
@@ -964,16 +1020,57 @@ async function removeCodexProviderKeysEverywhere(home, harnesses, headerNames) {
  */
 async function removeDroidProviderKeysEverywhere(home, harnesses, headerNames) {
   const customPaths = harnesses?.[HARNESS.FACTORY]?.customPaths ?? [];
-  const dataDirFor = new Map(customPaths
-    .filter((entry) => typeof entry?.configPath === "string" && entry.configPath)
-    .map((entry) => [path.resolve(droidSettingsPath(home, entry.configPath)), droidDataDir(home, entry.dataDir || "")]));
+  const rawCandidates = [
+    { settingsPath: droidSettingsPath(home, ""), dataDir: droidDataDir(home, ""), overrides: {} },
+  ];
+  for (const overrides of [
+    ...(Array.isArray(customPaths) ? customPaths : []),
+    ...await backedUpCustomConfigs(home, HARNESS.FACTORY),
+  ]) {
+    if (!overrides || typeof overrides !== "object") continue;
+    const settingsPath = droidSettingsPath(home, typeof overrides.configPath === "string" ? overrides.configPath : "");
+    const dataDir = droidDataDir(home, typeof overrides.dataDir === "string" ? overrides.dataDir : "");
+    rawCandidates.push({ settingsPath, dataDir, overrides });
+    rawCandidates.push({
+      settingsPath,
+      dataDir: droidDataDir(home, ""),
+      overrides: typeof overrides.configPath === "string" && overrides.configPath ? { configPath: settingsPath } : {},
+    });
+  }
+  const byFile = new Map();
+  const seen = new Set();
+  for (const candidate of rawCandidates) {
+    const resolvedSettings = path.resolve(candidate.settingsPath);
+    const resolvedDataDir = path.resolve(candidate.dataDir);
+    const pairKey = `${resolvedSettings}\0${resolvedDataDir}`;
+    if (seen.has(pairKey)) continue;
+    seen.add(pairKey);
+    const canonical = await realpath(resolvedSettings).catch(() => resolvedSettings);
+    const fileKey = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    let group = byFile.get(fileKey);
+    if (!group) {
+      group = [];
+      byFile.set(fileKey, group);
+    }
+    group.push({ ...candidate, settingsPath: resolvedSettings, dataDir: resolvedDataDir });
+  }
   let removed = false;
   let failure = null;
-  for (const file of await connectedConfigFiles(home, HARNESS.FACTORY, customPaths)) {
+  for (const group of byFile.values()) {
+    let best;
+    for (const candidate of group) {
+      const ranked = {
+        ...candidate,
+        rank: backupRank(await inspectDroidBackup({ settingsPath: candidate.settingsPath, dataDir: candidate.dataDir })),
+      };
+      if (!best || prefersBackupCandidate(ranked, best)) {
+        best = ranked;
+      }
+    }
     try {
       removed = await removeDroidSavedProviderKeys({
-        settingsPath: file,
-        dataDir: dataDirFor.get(file) ?? droidDataDir(home),
+        settingsPath: best.settingsPath,
+        dataDir: best.dataDir,
         headerNames,
       }) || removed;
     } catch (error) {

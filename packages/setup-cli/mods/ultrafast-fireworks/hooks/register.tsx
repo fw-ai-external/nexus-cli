@@ -12,20 +12,19 @@ import {
 } from './frames.mjs'
 import {
   FEEDBACK_BANNER_HEADLINE,
-  FEEDBACK_RATE_TIP_COMPACT,
-  FEEDBACK_RATE_TIP_HEADLINE,
   formatFeedbackRatedNotice,
   formatFeedbackSubmitError,
-  resolveVisibleFeedbackPrompt,
+  resolveFeedbackActionHint,
 } from './feedback.mjs'
 import { createFeedbackHooks } from './feedback-hooks.mjs'
 import type { FeedbackHost } from './feedback-hooks.mjs'
-import { fetchBoostStatus, fireworksKeyFromEnv, helperNodeCandidates, keyFingerprint, keyFromNexusHelper, mockOrigin, nexusKeyHelperArgv } from './rewards.mjs'
+import { currentHelperKey, fetchBoostStatus, fireworksKeyFromEnv, hasConflictingApiKeyHelper, helperNodeCandidates, keyFingerprint, keyFromNexusHelper, mockOrigin, nexusKeyHelperArgv, sameHelperArgv, storedKeyHelperArgvCandidates, trustedWindowsDir } from './rewards.mjs'
 import type { BoostStatus, HelperKeyCache } from './rewards.mjs'
 import { abandonPlay, afterBoostCheck, confirmAutoModel, conversationSeen, frameDrawn, loadMarker, newSession, nextCheck, saveFailed, modelStatsLine, sessionEnded, sessionModel, startPlay, stopForModel, takeSave } from './session.mjs'
 import type { SessionState } from './session.mjs'
 
 const COMMAND = 'ultrafast-demo'
+const RATE_COMMAND = 'rate'
 // run-3: `rows` is back, for the sky above the banner.
 const run = atom({ plugin: 'nexus-ultrafast', key: 'run' } as const, null, { shape: 'run-3' })
 // Bumped on every frame; the band hook reads it, so each bump redraws it.
@@ -38,7 +37,7 @@ const feedbackHint = atom({ plugin: 'nexus-ultrafast', key: 'feedbackHint' } as 
 const feedbackPrompt = atom(
   { plugin: 'nexus-ultrafast', key: 'feedbackPrompt' } as const,
   null,
-  { shape: 'feedback-prompt-1' },
+  { shape: 'feedback-prompt-3' },
 )
 
 const DEFAULT_FPS = 20
@@ -47,6 +46,7 @@ const DEMO_STATUS = { reason: 'You sent 5M tokens!', hours: 5 }
 // Ask the account's Ultra-fast status at most this often; a window lasts hours. Against
 // a local mock, every few seconds, so trying the banner doesn't wait.
 const BOOST_CHECK_MS = 2 * 60_000
+const POLICY_CHECK_MS = 2 * 60_000
 const MOCK_CHECK_MS = 5_000
 // After the status route answers 404 (the account's gateway doesn't serve it
 // yet), check far less often, so sessions don't keep asking for a route that
@@ -65,6 +65,13 @@ type Stats = {
   maxRows: number
   bodyColumns: number
   startedAt: number
+}
+
+type HelperReadEntry = {
+  argv: string[]
+  readOnly: boolean
+  boundedTimeout: boolean
+  result: ReturnType<typeof keyFromNexusHelper>
 }
 
 // The module's own variables start over on a hot reload; `run` in $.state
@@ -91,6 +98,7 @@ const local: {
   account: { fingerprint?: string, accountId?: string }
   checking: boolean
   poll: Timer | null
+  policyPoll: Timer | null
   // An activation that starts playing is recorded as played only once a
   // frame has actually been drawn, so one hidden behind a survey, or stopped
   // for leaving Auto before a frame drew, plays again.
@@ -102,6 +110,8 @@ const local: {
   // The key Nexus's apiKeyHelper last printed, in memory only, with the
   // command that printed it, when, and why it printed none.
   helperKey: HelperKeyCache | null
+  lastHelperKey: { argv: string[], key: string } | null
+  helperRead: HelperReadEntry | null
 } = {
   timer: null,
   guard: null,
@@ -115,9 +125,12 @@ const local: {
   account: {},
   checking: false,
   poll: null,
+  policyPoll: null,
   session: newSession(),
   lastStatus: null,
   helperKey: null,
+  lastHelperKey: null,
+  helperRead: null,
 }
 
 // Saves a play the render hook counted: $.state refuses writes while a
@@ -289,44 +302,387 @@ async function checkBoost($: EngineInterface): Promise<void> {
   }
 }
 
+function hasOwnEnvKeyIgnoreCase(obj: unknown, key: string): boolean {
+  if (!obj || typeof obj !== 'object') return false
+  const record = obj as Record<string, unknown>
+  if (Object.hasOwn(record, key) && record[key] !== undefined) return true
+  const target = key.toLowerCase()
+  for (const ownKey of Object.keys(record)) {
+    if (ownKey.toLowerCase() === target && record[ownKey] !== undefined) return true
+  }
+  return false
+}
+
+function readOwnEnvStringIgnoreCase(obj: unknown, key: string): string {
+  if (!obj || typeof obj !== 'object') return ''
+  const record = obj as Record<string, unknown>
+  if (Object.hasOwn(record, key) && typeof record[key] === 'string') {
+    return record[key].trim()
+  }
+  const target = key.toLowerCase()
+  for (const ownKey of Object.keys(record)) {
+    if (ownKey.toLowerCase() === target && typeof record[ownKey] === 'string') {
+      return (record[ownKey] as string).trim()
+    }
+  }
+  return ''
+}
+
+async function readUntrustedSettings($: EngineInterface): Promise<{
+  project: { env?: unknown } | null
+  localSettings: { env?: unknown } | null
+  untrustedFailed: boolean
+}> {
+  let untrustedFailed = false
+  const [project, localSettings] = await Promise.all([
+    Promise.resolve()
+      .then(() => $.settings.read({ source: 'project' }))
+      .then(value => value ?? null)
+      .catch(() => {
+        untrustedFailed = true
+        return null
+      }),
+    Promise.resolve()
+      .then(() => $.settings.read({ source: 'local' }))
+      .then(value => value ?? null)
+      .catch(() => {
+        untrustedFailed = true
+        return null
+      }),
+  ])
+  return { project, localSettings, untrustedFailed }
+}
+
+async function readTrustedFallbackHome($: EngineInterface, user: { env?: unknown } | null | undefined): Promise<string> {
+  const { project, localSettings, untrustedFailed } = await readUntrustedSettings($)
+  const untainted = (key: string) => (
+    !untrustedFailed
+    && !hasOwnEnvKeyIgnoreCase(project?.env, key)
+    && !hasOwnEnvKeyIgnoreCase(localSettings?.env, key)
+  )
+  if (untainted('HOME')) {
+    try {
+      const value = (await $.env.get('HOME'))?.trim() ?? ''
+      if (value) return value
+    } catch {}
+  }
+  const userHome = readOwnEnvStringIgnoreCase(user?.env, 'HOME')
+  if (userHome) return userHome
+  if (untainted('USERPROFILE')) {
+    try {
+      const value = (await $.env.get('USERPROFILE'))?.trim() ?? ''
+      if (value) return value
+    } catch {}
+  }
+  return readOwnEnvStringIgnoreCase(user?.env, 'USERPROFILE')
+}
+
+type HelperReadWait = {
+  timedOut: boolean
+  failed: boolean
+  value: Awaited<ReturnType<typeof keyFromNexusHelper>> | null
+}
+
+async function awaitHelperRead(
+  $: EngineInterface,
+  pending: HelperReadEntry,
+  timeoutMs: number | undefined,
+): Promise<HelperReadWait> {
+  if (timeoutMs === undefined) {
+    try {
+      return { timedOut: false, failed: false, value: await pending.result }
+    } catch {
+      return { timedOut: false, failed: true, value: null }
+    }
+  }
+  if (!(timeoutMs > 0)) {
+    return { timedOut: true, failed: false, value: null }
+  }
+  return new Promise((resolve) => {
+    let settled = false
+    let timer: Timer | null = null
+    const finish = (outcome: HelperReadWait) => {
+      if (settled) return
+      settled = true
+      try {
+        timer?.cancel()
+      } catch {}
+      resolve(outcome)
+    }
+    try {
+      timer = $.clock.after(timeoutMs, () => finish({ timedOut: true, failed: false, value: null }))
+    } catch {
+      finish({ timedOut: true, failed: false, value: null })
+      return
+    }
+    pending.result.then(
+      (value) => finish({ timedOut: false, failed: false, value }),
+      () => finish({ timedOut: false, failed: true, value: null }),
+    )
+  })
+}
+
+function startHelperRead(
+  $: EngineInterface,
+  helperArgv: string[],
+  now: number,
+  options?: { timeoutMs?: number, readOnly?: boolean },
+): HelperReadEntry {
+  const readOnly = Boolean(options?.readOnly)
+  const boundedTimeout = options?.timeoutMs !== undefined
+  const entry: HelperReadEntry = {
+    argv: helperArgv,
+    readOnly,
+    boundedTimeout,
+    result: keyFromNexusHelper({
+      run: (args, init) => $.process.run(args, init),
+      argv: helperArgv,
+      nodes: () => existingNodes($, helperArgv),
+      now,
+      ...(boundedTimeout
+        ? {
+          timeoutMs: options?.timeoutMs,
+          clock: () => $.clock.now(),
+          after: (ms, fn) => $.clock.after(ms, fn),
+        }
+        : {}),
+      readOnly,
+    }),
+  }
+  local.helperRead = entry
+  entry.result.then(({ key, cache }) => {
+    if (local.helperRead !== entry) return
+    if (key) {
+      local.helperKey = cache
+      local.lastHelperKey = { argv: cache.argv, key }
+    } else if (!entry.readOnly && !entry.boundedTimeout) {
+      local.helperKey = cache
+      if (!sameHelperArgv(local.lastHelperKey?.argv ?? null, cache.argv)) {
+        local.lastHelperKey = null
+      }
+    }
+    local.helperRead = null
+  }, () => {
+    if (local.helperRead === entry) local.helperRead = null
+  }).catch(() => {
+    if (local.helperRead === entry) local.helperRead = null
+  })
+  return entry
+}
+
 // The Fireworks key for a check: the one in the user's settings env, else
 // what Nexus's export prints, run from the user's apiKeyHelper with no shell
 // (keyFromNexusHelper, reused for five minutes). "" when there is neither,
 // with why the helper gave none for `/ultrafast-demo stats`.
-async function userKey($: EngineInterface, user: { env?: unknown, apiKeyHelper?: unknown } | null | undefined, now: number): Promise<{ key: string, helperOutcome: string }> {
+async function userKey(
+  $: EngineInterface,
+  user: { env?: unknown, apiKeyHelper?: unknown, hooks?: unknown } | null | undefined,
+  now: number,
+  maxAgeMs?: number,
+  options?: { timeoutMs?: number, readOnly?: boolean, cache?: boolean, storedFallback?: boolean, home?: string },
+): Promise<{ key: string, helperOutcome: string }> {
+  const allowCache = options?.cache !== false
   const inSettings = fireworksKeyFromEnv(user?.env)
-  if (inSettings) return { key: inSettings, helperOutcome: '' }
-  const helperArgv = nexusKeyHelperArgv(user)
-  if (!helperArgv) return { key: '', helperOutcome: '' }
-  const { key, outcome, cache } = await keyFromNexusHelper({
-    run: (args, init) => $.process.run(args, init),
-    argv: helperArgv,
-    // Looked up only when the cached key is stale and the helper runs.
-    nodes: () => existingNodes($, helperArgv),
-    now,
-    cache: local.helperKey,
-  })
-  local.helperKey = cache
-  return { key, helperOutcome: outcome }
+  if (inSettings) {
+    if (allowCache) {
+      local.lastHelperKey = null
+      local.helperRead = null
+    }
+    return { key: inSettings, helperOutcome: '' }
+  }
+  let helperArgv = nexusKeyHelperArgv(user)
+  let usingStoredFallback = false
+  if (!helperArgv) {
+    if (allowCache) {
+      local.lastHelperKey = null
+      local.helperRead = null
+    }
+    if (!options?.storedFallback || hasConflictingApiKeyHelper(user)) {
+      return { key: '', helperOutcome: '' }
+    }
+    let pluginRoot = ''
+    try {
+      const root = $.plugin.root
+      if (typeof root === 'string') pluginRoot = root
+    } catch {}
+    const fallbackHome = options?.home !== undefined
+      ? options.home
+      : await readTrustedFallbackHome($, user)
+    let candidateArgv: string[] | null = null
+    let posixScriptFallback: string[] | null = null
+    let sawMissingNode = false
+    for (const candidate of storedKeyHelperArgvCandidates({
+      pluginRoot,
+      home: fallbackHome,
+      settings: user,
+    })) {
+      const script = candidate[1] ?? ''
+      let scriptExists = false
+      try {
+        scriptExists = Boolean(script) && await $.fs.exists(script)
+      } catch {}
+      if (!scriptExists) continue
+      const node = candidate[0] ?? ''
+      if (!node) {
+        candidateArgv = candidate
+        break
+      }
+      let nodeExists = false
+      try {
+        nodeExists = await $.fs.exists(node)
+      } catch {}
+      if (nodeExists) {
+        candidateArgv = candidate
+        break
+      }
+      sawMissingNode = true
+      // On POSIX, helperNodeCandidates still appends nvm/fnm/system Nodes; keep
+      // the first fallback to preserve pluginRoot > rate hook > plugin-dir
+      // priority if no later candidate has an existing Node. Windows keeps its
+      // fixed Node path when candidate[0] is non-empty.
+      if (!posixScriptFallback && !/^[A-Za-z]:\\/u.test(node)) {
+        posixScriptFallback = candidate
+      }
+    }
+    candidateArgv ??= posixScriptFallback
+    if (!candidateArgv) {
+      if (sawMissingNode && options?.timeoutMs !== undefined && !(options.timeoutMs > 0)) {
+        return { key: '', helperOutcome: "Nexus's key helper didn't finish" }
+      }
+      return {
+        key: '',
+        helperOutcome: sawMissingNode ? "no Node.js found to run Nexus's key helper" : '',
+      }
+    }
+    helperArgv = candidateArgv
+    usingStoredFallback = true
+  }
+  if (!usingStoredFallback && allowCache && local.lastHelperKey && !sameHelperArgv(local.lastHelperKey.argv, helperArgv)) {
+    local.lastHelperKey = null
+  }
+  const cached = usingStoredFallback ? null : currentHelperKey(local.helperKey, helperArgv, now, maxAgeMs)
+  if (cached) return { key: cached.key, helperOutcome: cached.outcome }
+  const wantReadOnly = usingStoredFallback ? true : Boolean(options?.readOnly)
+  const timeoutMs = options?.timeoutMs
+  if (timeoutMs !== undefined && !(timeoutMs > 0)) {
+    return { key: '', helperOutcome: "Nexus's key helper didn't finish" }
+  }
+  if (usingStoredFallback || !allowCache) {
+    const { key, outcome } = await keyFromNexusHelper({
+      run: (args, init) => $.process.run(args, init),
+      argv: helperArgv,
+      nodes: () => existingNodes($, helperArgv, user),
+      now,
+      ...(timeoutMs !== undefined
+        ? {
+          timeoutMs,
+          clock: () => $.clock.now(),
+          after: (ms, fn) => $.clock.after(ms, fn),
+        }
+        : {}),
+      maxAgeMs,
+      readOnly: wantReadOnly,
+    })
+    return { key, helperOutcome: outcome }
+  }
+  // Policy/boost checks and /rate can start together; share one in-flight run
+  // for the same helper while keeping timeoutMs caller-bounded and avoiding
+  // caching a read-only/bounded failure over a writable check.
+  const existing = local.helperRead
+  const reused = Boolean(existing && sameHelperArgv(existing.argv, helperArgv))
+  let pending = reused && existing
+    ? existing
+    : startHelperRead($, helperArgv, now, { timeoutMs, readOnly: wantReadOnly })
+  let waited = await awaitHelperRead($, pending, reused ? timeoutMs : undefined)
+  if (waited.timedOut) {
+    return { key: '', helperOutcome: "Nexus's key helper didn't finish" }
+  }
+  const helperFailed = { key: '', outcome: "Nexus's key helper failed", cache: null }
+  let resolved = waited.failed || !waited.value ? helperFailed : waited.value
+  if (!resolved.key && (pending.readOnly || pending.boundedTimeout) && !wantReadOnly && timeoutMs === undefined) {
+    const retryExisting = local.helperRead
+    if (retryExisting && sameHelperArgv(retryExisting.argv, helperArgv) && !retryExisting.readOnly && !retryExisting.boundedTimeout) {
+      waited = await awaitHelperRead($, retryExisting, undefined)
+      resolved = waited.failed || !waited.value ? helperFailed : waited.value
+    } else if (!retryExisting) {
+      pending = startHelperRead($, helperArgv, now, { readOnly: false })
+      waited = await awaitHelperRead($, pending, undefined)
+      resolved = waited.failed || !waited.value ? helperFailed : waited.value
+    }
+  }
+  return { key: resolved.key, helperOutcome: resolved.outcome }
+}
+
+async function listDirNames($: EngineInterface, dir: string): Promise<string[]> {
+  try {
+    const entries: unknown = await $.fs.list(dir)
+    return (Array.isArray(entries) ? entries : [])
+      .map((entry) => (typeof entry === 'string' ? entry : String((entry as { name?: unknown })?.name ?? '')))
+      .filter(Boolean)
+  } catch {
+    return []
+  }
 }
 
 // The helper's own Node, then the other Nodes in places only the user writes
 // (helperNodeCandidates), that exist, in that order; keyFromNexusHelper tries
 // them in turn. Empty when none is there.
-async function existingNodes($: EngineInterface, helperArgv: string[]): Promise<string[]> {
+async function existingNodes(
+  $: EngineInterface,
+  helperArgv: string[],
+  user?: { env?: unknown } | null,
+): Promise<string[]> {
   const homeAt = helperArgv.indexOf('--home')
   const home = homeAt > 0 ? helperArgv[homeAt + 1] ?? '' : ''
-  let nvmVersions: string[] = []
-  if (home) {
-    try {
-      const entries: unknown = await $.fs.list(`${home}/.nvm/versions/node`)
-      nvmVersions = (Array.isArray(entries) ? entries : [])
-        .map((entry) => (typeof entry === 'string' ? entry : String((entry as { name?: unknown })?.name ?? '')))
-        .filter(Boolean)
-    } catch {}
+  const isWindowsFallback = !helperArgv[0] && /^[A-Za-z]:\\/u.test(helperArgv[1] ?? '')
+  let candidates: string[]
+  if (isWindowsFallback) {
+    const { project, localSettings, untrustedFailed } = await readUntrustedSettings($)
+    const untainted = (key: string) => (
+      !untrustedFailed
+      && !hasOwnEnvKeyIgnoreCase(project?.env, key)
+      && !hasOwnEnvKeyIgnoreCase(localSettings?.env, key)
+    )
+    const readWinEnv = async (key: string, readVar: () => Promise<string | undefined>): Promise<string> => {
+      if (untainted(key)) {
+        try {
+          const value = (await readVar())?.trim() ?? ''
+          if (value) return value
+        } catch {}
+      }
+      return readOwnEnvStringIgnoreCase(user?.env, key)
+    }
+    const [programW6432, programFiles, programFilesX86, localAppData, appData] = await Promise.all([
+      readWinEnv('ProgramW6432', () => $.env.get('ProgramW6432')),
+      readWinEnv('ProgramFiles', () => $.env.get('ProgramFiles')),
+      readWinEnv('ProgramFiles(x86)', () => $.env.get('ProgramFiles(x86)')),
+      readWinEnv('LOCALAPPDATA', () => $.env.get('LOCALAPPDATA')),
+      readWinEnv('APPDATA', () => $.env.get('APPDATA')),
+    ])
+    const winHome = trustedWindowsDir(home)
+    const nvmLocalDir = trustedWindowsDir(localAppData) || (winHome ? `${winHome}\\AppData\\Local` : '')
+    const nvmRoamingDir = trustedWindowsDir(appData) || (winHome ? `${winHome}\\AppData\\Roaming` : '')
+    const [localNvmVersions, roamingNvmVersions] = await Promise.all([
+      nvmLocalDir ? listDirNames($, `${nvmLocalDir}\\nvm`) : Promise.resolve([]),
+      nvmRoamingDir && nvmRoamingDir.toLowerCase() !== nvmLocalDir.toLowerCase()
+        ? listDirNames($, `${nvmRoamingDir}\\nvm`)
+        : Promise.resolve([]),
+    ])
+    candidates = helperNodeCandidates(helperArgv, {
+      programFiles: [programW6432, programFiles, programFilesX86],
+      localAppData,
+      appData,
+      localNvmVersions,
+      roamingNvmVersions,
+    })
+  } else {
+    const nvmVersions = home && !/^[A-Za-z]:\\/u.test(home)
+      ? await listDirNames($, `${home}/.nvm/versions/node`)
+      : []
+    candidates = helperNodeCandidates(helperArgv, { nvmVersions })
   }
   const found: string[] = []
-  for (const candidate of helperNodeCandidates(helperArgv, { nvmVersions })) {
+  for (const candidate of candidates) {
     try {
       if (await $.fs.exists(candidate)) found.push(candidate)
     } catch {}
@@ -378,7 +734,26 @@ function feedbackHost($: EngineInterface): FeedbackHost {
     readPrompt: () => read($, feedbackPrompt),
     writePrompt: value => update($, feedbackPrompt, () => value),
     readSessionModel: () => readSessionModel($),
-    userKey: (user, now) => userKey($, user, now),
+    userKey: (user, now, purpose, options) => userKey(
+      $,
+      user,
+      now,
+      purpose === 'policy' ? POLICY_CHECK_MS : 0,
+      {
+        timeoutMs: options?.timeoutMs,
+        readOnly: options?.readOnly ?? (purpose === 'rating'),
+        cache: options?.cache,
+        storedFallback: options?.storedFallback ?? (purpose === 'rating'),
+        home: options?.home,
+      },
+    ),
+    cachedHelperKey: (user, now) => {
+      const argv = nexusKeyHelperArgv(user)
+      const current = currentHelperKey(local.helperKey, argv, now)
+      if (current?.key) return current.key
+      const last = local.lastHelperKey
+      return last && sameHelperArgv(last.argv, argv) ? last.key : ''
+    },
     env: {
       nexusTest: () => $.env.get('NEXUS_TEST'),
       entrypoint: () => $.env.get('CLAUDE_CODE_ENTRYPOINT'),
@@ -386,6 +761,10 @@ function feedbackHost($: EngineInterface): FeedbackHost {
       rateReminder: () => $.env.get('NEXUS_RATE_REMINDER'),
       cooldownMin: () => $.env.get('NEXUS_FEEDBACK_COOLDOWN_MIN'),
       anthropicModel: () => $.env.get('ANTHROPIC_MODEL'),
+      anthropicCustomHeaders: () => $.env.get('ANTHROPIC_CUSTOM_HEADERS'),
+      anthropicApiKey: () => $.env.get('ANTHROPIC_API_KEY'),
+      anthropicAuthToken: () => $.env.get('ANTHROPIC_AUTH_TOKEN'),
+      gatewayUrl: () => $.env.get('NEXUS_GATEWAY_URL'),
       home: () => $.env.get('HOME'),
       userProfile: () => $.env.get('USERPROFILE'),
       claudeConfigDir: () => $.env.get('CLAUDE_CONFIG_DIR'),
@@ -416,6 +795,8 @@ function feedbackHost($: EngineInterface): FeedbackHost {
       readUser: () => $.settings.read({ source: 'user' }),
       readProject: () => $.settings.read({ source: 'project' }),
       readLocal: () => $.settings.read({ source: 'local' }),
+      readFlag: () => $.settings.read({ source: 'flag' }),
+      readPolicy: () => $.settings.read({ source: 'policy' }),
     },
     clock: {
       now: () => $.clock.now(),
@@ -424,6 +805,17 @@ function feedbackHost($: EngineInterface): FeedbackHost {
     },
     http: {
       fetch: (url, init) => $.http.fetch(url, init),
+    },
+    prompt: {
+      fill: text => $.prompt.fill({ text, mode: 'replace' }),
+    },
+    ui: {
+      invalidateRender: () => $.ui.invalidate('ui.render'),
+    },
+    log: message => {
+      try {
+        $.ui.log(message, { to: 'debug' })
+      } catch {}
     },
   }
 }
@@ -434,7 +826,19 @@ const feedback = createFeedbackHooks({
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await feedback.onSessionStart(feedbackHost($))
+    try {
+      await feedback.onSessionStart(feedbackHost($))
+      feedback.refreshPolicy(feedbackHost($)).catch(() => {})
+      local.policyPoll?.cancel()
+      local.policyPoll = null
+      let mock: string | null = null
+      try {
+        mock = mockOrigin(await $.env.get('NEXUS_ULTRAFAST_MOCK_URL'))
+      } catch {}
+      local.policyPoll = $.clock.every(mock ? MOCK_CHECK_MS : POLICY_CHECK_MS, () => {
+        feedback.refreshPolicy(feedbackHost($)).catch(() => {})
+      })
+    } catch {}
     await $.command.register({
       name: COMMAND,
       description: 'Play the Ultra-fast activation banner',
@@ -442,10 +846,13 @@ export const register: Register = on => {
     })
     checkBoost($).catch(() => {})
     // Idle sessions see a new boost too; checkBoost keeps its own pace.
-    local.poll?.cancel()
-    local.poll = $.clock.every(MOCK_CHECK_MS, () => {
-      checkBoost($).catch(() => {})
-    })
+    try {
+      local.poll?.cancel()
+      local.poll = null
+      local.poll = $.clock.every(MOCK_CHECK_MS, () => {
+        checkBoost($).catch(() => {})
+      })
+    } catch {}
     return next(e)
   })
 
@@ -463,16 +870,47 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // Intercept bare 1/2/0 (and Enter on them) before prompt.submit so pressing
+  // Enter faster than the 400ms pause never leaks digits into chat or triggers
+  // hook-blocked transcript notices.
+  on('prompt.edit', ($, e, next) => (
+    feedback.onPromptEdit(feedbackHost($), e, next)
+  ))
+
+  on('prompt.change', ($, e, next) => (
+    feedback.onPromptChange(feedbackHost($), e, next)
+  ))
+
+  on('ui.key', { component: 'Prompt', action: 'chat:submit' }, ($, e, next) => (
+    feedback.onPromptSubmitKey(feedbackHost($), e, next)
+  ))
+
+  // Cancel armed 400ms hotkey timers on navigation/modifier keys without hooking single printable chars.
+  on('ui.key', { component: 'Prompt', key: /[\s\S]{2}/ }, ($, e, next) => (
+    feedback.onPromptSubmitKey(feedbackHost($), e, next)
+  ))
+  on('ui.key', { component: 'Prompt', ctrl: true }, ($, e, next) => (
+    feedback.onPromptSubmitKey(feedbackHost($), e, next)
+  ))
+  on('ui.key', { component: 'Prompt', meta: true }, ($, e, next) => (
+    feedback.onPromptSubmitKey(feedbackHost($), e, next)
+  ))
+
   on('prompt.submit', ($, e, next) => {
     feedback.onPromptSubmit(feedbackHost($), e).catch(() => {})
     return next(e)
   })
 
   on('turn.complete', ($, e, next) => {
-    checkBoost($).catch(() => {})
     feedback.onTurnComplete(feedbackHost($), e).catch(() => {})
     return next(e)
   })
+
+  // Intercept Nexus's /rate ahead of UserPromptSubmit so the composer clears
+  // cleanly instead of handing the blocked command back into the input box.
+  on('command.run', { command: RATE_COMMAND }, ($, e, next) => (
+    feedback.onRateCommand(feedbackHost($), e, next)
+  ))
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     const args = e.args.trim().split(/\s+/).filter(Boolean)
@@ -497,6 +935,7 @@ export const register: Register = on => {
       await read($, tick)
       const prompt = await read($, feedbackPrompt)
       const hasSurvey = Boolean(e.props.hasSurvey)
+      const isCollapsed = Boolean(e.props.isCollapsed)
       const isWorking = Boolean(e.props.isWorking)
       let frame: ReturnType<typeof bannerFrame> = null
       let bannerNow = 0
@@ -511,19 +950,14 @@ export const register: Register = on => {
           now: bannerNow,
         })
       }
-      const visiblePrompt = await resolveVisibleFeedbackPrompt(prompt, {
+      const visiblePrompt = prompt
+      const { collapsedPending, customRateOverride, hasDraft } = feedback.onAbovePromptRender(feedbackHost($), {
         hasSurvey,
-        isWorking,
-        bannerShowing: Boolean(frame),
-        bannerNow,
-        clockNow: () => $.clock.now(),
-        after: (ms, fn) => $.clock.after(ms, fn),
-      })
-      const { customRateOverride } = feedback.onAbovePromptRender(feedbackHost($), {
-        hasSurvey,
+        isCollapsed,
         isWorking,
         bannerShowing: Boolean(frame),
         promptStatus: visiblePrompt?.status ?? null,
+        prompt: visiblePrompt,
       })
       if (hasSurvey) return next(e)
       if (frame) {
@@ -557,6 +991,16 @@ export const register: Register = on => {
           </Box>
         )
       }
+      if (!visiblePrompt && !e.props.isWorking && collapsedPending) {
+        const { Box, Text } = $.ui.resolve(e)
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end" color={COLORS.amber ?? undefined} bold>
+              {`  ${FEEDBACK_BANNER_HEADLINE}`}
+            </Text>
+          </Box>
+        )
+      }
       if (!visiblePrompt || e.props.isWorking) return next(e)
       const { Box, Text, Button } = $.ui.resolve(e)
       if (visiblePrompt.status === 'submitting') {
@@ -586,35 +1030,31 @@ export const register: Register = on => {
           </Box>
         )
       }
+      if (visiblePrompt.status !== 'remind') return next(e)
       const press = (action: 'good' | 'bad' | 'dismiss') => () =>
         feedback.handleAction(feedbackHost($), visiblePrompt.sessionId, action)
-      if (visiblePrompt.status === 'tip') {
-        if (e.props.maxRows < 2) {
-          return (
-            <Box flexDirection="row" columnGap={2} paddingLeft={2}>
-              <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>{FEEDBACK_RATE_TIP_COMPACT}</Text>
-              <Button key="rate-tip-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
-            </Box>
-          )
-        }
-        return (
-          <Box flexDirection="column">
-            <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>
-              {`  ${FEEDBACK_RATE_TIP_HEADLINE}`}
-            </Text>
-            <Box flexDirection="row" columnGap={3} paddingLeft={2}>
-              <Button key="rate-tip-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
-            </Box>
-          </Box>
-        )
-      }
+      const actionHint = resolveFeedbackActionHint({
+        status: visiblePrompt.status,
+        maxRows: e.props.maxRows,
+        columns: e.props.bodyColumns,
+        hasDraft,
+      })
       if (e.props.maxRows < 2) {
         return (
           <Box flexDirection="row" columnGap={2} paddingLeft={2}>
             <Text color={COLORS.amber ?? undefined} bold>{'✦ Rate Auto:'}</Text>
-            <Button key="rate-good" hotkey="1" plain label="Good" onPress={press('good')} />
-            <Button key="rate-bad" hotkey="2" plain label="Bad" onPress={press('bad')} />
-            <Button key="rate-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
+            <Button key="rate-good" plain label="[1] Good" onPress={press('good')}>
+              [<Text color="#afd7ff">1</Text>] Good
+            </Button>
+            <Button key="rate-bad" plain label="[2] Bad" onPress={press('bad')}>
+              [<Text color="#afd7ff">2</Text>] Bad
+            </Button>
+            <Button key="rate-dismiss" plain role="dismiss" label="[0] Dismiss" onPress={press('dismiss')}>
+              [<Text color="#afd7ff">0</Text>] Dismiss
+            </Button>
+            {actionHint ? (
+              <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>{actionHint}</Text>
+            ) : null}
           </Box>
         )
       }
@@ -624,9 +1064,18 @@ export const register: Register = on => {
             {`  ${FEEDBACK_BANNER_HEADLINE}`}
           </Text>
           <Box flexDirection="row" columnGap={3} paddingLeft={2}>
-            <Button key="rate-good" hotkey="1" plain label="Good" onPress={press('good')} />
-            <Button key="rate-bad" hotkey="2" plain label="Bad" onPress={press('bad')} />
-            <Button key="rate-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
+            <Button key="rate-good" plain label="[1] Good" onPress={press('good')}>
+              [<Text color="#afd7ff">1</Text>] Good
+            </Button>
+            <Button key="rate-bad" plain label="[2] Bad" onPress={press('bad')}>
+              [<Text color="#afd7ff">2</Text>] Bad
+            </Button>
+            <Button key="rate-dismiss" plain role="dismiss" label="[0] Dismiss" onPress={press('dismiss')}>
+              [<Text color="#afd7ff">0</Text>] Dismiss
+            </Button>
+            {actionHint ? (
+              <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>{actionHint}</Text>
+            ) : null}
           </Box>
         </Box>
       )

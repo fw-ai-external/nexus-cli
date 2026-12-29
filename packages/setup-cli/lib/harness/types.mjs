@@ -39,6 +39,8 @@ import { HARNESSES } from "./id.mjs";
  * @property {boolean} json
  * @property {string} [dbPath]   // cursor: explicit state.vscdb path
  * @property {boolean} [force]   // cursor/vscode: write even if the IDE is running
+ * @property {(opts: { force?: boolean, home?: string }) => Promise<void>} [ensureCursorStopped]
+ * @property {boolean} [explicitOff] // user requested off directly, outside uninstall
  * @property {boolean} [quiet]   // uninstall/upgrade: suppress per-harness on/off narration
  * @property {boolean} [preserveCustomCodexCatalog] // upgrade repairs must respect a user-selected picker
  * @property {boolean} [storedOnly] // key export: prefer secret store; env only when nothing stored
@@ -136,7 +138,7 @@ export async function dispatchHarnessCommand(adapter, route, ctx) {
     case "on":
       return adapter.on(ctx);
     case "off":
-      await adapter.off(ctx);
+      await adapter.off({ ...ctx, explicitOff: true });
       return;
     case "status":
       await adapter.status(ctx);

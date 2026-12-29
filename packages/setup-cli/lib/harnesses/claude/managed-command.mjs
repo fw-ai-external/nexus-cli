@@ -1274,21 +1274,6 @@ export async function inspectManagedClaudeCommandInDir(
   }
 }
 
-export async function inspectManagedClaudeCommand(
-  settingsPath,
-  { fileName, markers, maxBytes = DEFAULT_COMMAND_MAX_BYTES, home = "", env = process.env, platform = process.platform, uid },
-) {
-  const baseDir = claudeCommandBaseDir(settingsPath, { home, env, platform });
-  return inspectManagedClaudeCommandInDir(baseDir, {
-    fileName,
-    markers,
-    maxBytes,
-    allowSettingsDirSymlink: isUserClaudeConfigDir(baseDir, { home, env, platform }),
-    platform,
-    uid,
-  });
-}
-
 export async function hasUserOwnedClaudeCommandInDir(
   settingsDir,
   { fileName, markers, maxBytes = DEFAULT_COMMAND_MAX_BYTES, treatUnreadableAsOwned = true, allowSettingsDirSymlink = false, platform = process.platform, uid },
@@ -1320,23 +1305,6 @@ export async function hasUserOwnedClaudeCommandInDir(
     return file.status !== "ok" || !hasAnyMarker(file.content, markers);
   }
   return false;
-}
-
-export async function hasUserOwnedClaudeCommand(
-  settingsPath,
-  { fileName, markers, maxBytes = DEFAULT_COMMAND_MAX_BYTES, treatUnreadableAsOwned = true, home = "", env = process.env, platform = process.platform, uid },
-) {
-  if (!settingsPath || isWindowsUncPath(settingsPath, platform)) return false;
-  const baseDir = claudeCommandBaseDir(settingsPath, { home, env, platform });
-  return hasUserOwnedClaudeCommandInDir(baseDir, {
-    fileName,
-    markers,
-    maxBytes,
-    treatUnreadableAsOwned,
-    allowSettingsDirSymlink: isUserClaudeConfigDir(baseDir, { home, env, platform }),
-    platform,
-    uid,
-  });
 }
 
 export async function installManagedClaudeCommandWithStatus(

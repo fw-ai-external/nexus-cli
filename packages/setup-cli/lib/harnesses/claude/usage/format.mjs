@@ -1,14 +1,10 @@
-/** Shared cost / cache formatting for the live meter and session/agent pickers. */
-
 import { UNPRICED_TEXT } from "./cost.mjs";
 
 /**
- * Digits for a cost, without a currency sign. Four fixed decimals: a whole
- * session is routinely under a cent ($0.006891 quoted as `$0.01` is 45% high),
- * and the fixed width keeps a column of costs aligned.
- *
- * Zero or less reads `0`; a positive amount too small for four decimals reads
- * as an exponent (`4.0e-5`), never `0`, because that call did cost something.
+ * Four fixed decimals: a whole session is routinely under a cent ($0.006891
+ * quoted as `$0.01` is 45% high), and the fixed width keeps a column of costs
+ * aligned. A positive amount too small for four decimals reads as an exponent
+ * (`4.0e-5`), never `0`, because that call did cost something.
  *
  * @param {number} cost
  * @returns {string}
@@ -19,12 +15,12 @@ export function usageCostDigits(cost) {
 }
 
 /**
- * A cost with its currency sign. One function for a call, a model and a whole
- * session, so the live meter, the status line, the pickers and the
- * `claude usage` report quote the same figures.
+ * One function for a call, a model and a whole session, so the live meter,
+ * the status line, the pickers and the `claude usage` report quote the same
+ * figures.
  *
  * `null` (no rate found) reads `n/a`, never `$0`: an unpriced call is not a
- * free call. A free call is `$0`, matching the demo's `formatUsd`.
+ * free call.
  *
  * @param {number | null} cost
  * @returns {string}
@@ -37,8 +33,6 @@ export function formatUsageCost(cost) {
 }
 
 /**
- * Cache-hit ratio of prompt tokens, or null when there is no prompt.
- *
  * @param {{
  *   input?: number,
  *   cacheRead?: number,
@@ -60,7 +54,6 @@ export function usageCacheHitRatio(totals = {}) {
 }
 
 /**
- * Round a cache-hit ratio to whole percent without inventing 0% or 100%:
  * `Math.round` alone turns 99.85% into "100%" and prints "0%" for a cache
  * that did return tokens. 100% is reserved for `cacheRead === prompt` and 0%
  * for `cacheRead === 0`; everything between clamps to 1..99.
@@ -75,8 +68,6 @@ export function roundCachePct(ratio) {
 }
 
 /**
- * Cache-hit share as a display string (e.g. `90%`, or `—` when unknown).
- *
  * @param {{
  *   input?: number,
  *   cacheRead?: number,

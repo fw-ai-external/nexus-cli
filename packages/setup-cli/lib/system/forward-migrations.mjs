@@ -4,6 +4,7 @@ import {
   migrateClaudeExploreInheritCapOnUpgrade,
   migrateClaudeFirerouterOnUpgrade,
   migrateClaudeModelPickerOnUpgrade,
+  migrateClaudeModsOnUpgrade,
   migrateClaudeNativeWebSearchOnUpgrade,
   migrateClaudeRetiredAutoModeServerPinOnUpgrade,
   migrateClaudeRetiredAutoUpdatePinOnUpgrade,
@@ -29,7 +30,8 @@ import {
 import { migratePiExtensionOnUpgrade, refreshPiCatalogForHome } from "../harnesses/pi/upgrade-migrations.mjs";
 import { migrateCopilotCliFirerouterOnUpgrade } from "../harnesses/copilot-cli/upgrade-migrations.mjs";
 import { migrateCopilotAppFirerouterOnUpgrade } from "../harnesses/copilot-app/upgrade-migrations.mjs";
-import { migrateCursorFirerouterOnUpgrade } from "../harnesses/cursor/upgrade-migrations.mjs";
+import { GROK_BYOK_INVALID_OWNER_MESSAGE } from "../harnesses/cursor/grok-byok.mjs";
+import { migrateCursorFirerouterOnUpgrade, migrateCursorGrokByokOnUpgrade } from "../harnesses/cursor/upgrade-migrations.mjs";
 import { deepseekProfileMigrationFailure, migrateDeepseekFirerouterOnUpgrade, migrateDeepseekProfileOnUpgrade } from "../harnesses/deepseek/upgrade-migrations.mjs";
 import {
   migrateClaudeDesktopEgressOnUpgrade,
@@ -127,6 +129,11 @@ export const HARNESS_FORWARD_MIGRATIONS = [
     success: "Updated VS Code's Fireworks provider to the chat-completions API — restart VS Code to pick it up.",
     failure: "Couldn't migrate VS Code's Fireworks provider — restart VS Code, then re-run nexus update.",
     skipped: "Didn't update VS Code's Fireworks provider while VS Code is open — the update continues; quit VS Code, then run `nexus vscode` to apply it.",
+  },
+  {
+    run: migrateClaudeModsOnUpgrade,
+    success: "Updated the Nexus plugin for Claude Code. Restart Claude Code to apply it.",
+    failure: "Couldn't update the Nexus plugin for Claude Code. Re-run nexus claude on.",
   },
   {
     run: migrateClaudeToolSearchOnUpgrade,
@@ -288,10 +295,20 @@ export const HARNESS_FORWARD_MIGRATIONS = [
     skipped: "Didn't remove the FireRouter rows from the Copilot app while it's open — the update continues; quit it, then run `nexus copilot-app` to remove them.",
   },
   {
+    harness: HARNESS.CURSOR,
     run: migrateCursorFirerouterOnUpgrade,
     success: "FireRouter is now Nexus Auto: moved Cursor to `nexus/auto`. Quit and reopen Cursor (or Grok Build) to pick it up.",
     failure: "Couldn't move Cursor from FireRouter to Nexus Auto. Quit Cursor or Grok Build, then re-run nexus update.",
     skipped: "Didn't move Cursor from FireRouter to Nexus Auto while Cursor or Grok Build is open — the update continues; quit it, then run `nexus cursor` to apply it.",
+  },
+  {
+    harness: HARNESS.CURSOR,
+    run: migrateCursorGrokByokOnUpgrade,
+    success: "Updated Grok Build's agent window to use your Nexus key — restart Grok Build to pick it up.",
+    failure: (error) => error?.message === GROK_BYOK_INVALID_OWNER_MESSAGE
+      ? GROK_BYOK_INVALID_OWNER_MESSAGE
+      : "Couldn't update Grok Build's agent window settings. Quit Cursor or Grok Build, then run `nexus grok on`.",
+    skipped: "Didn't update Grok Build's agent window settings while Cursor or Grok Build is open — the update continues; quit it, then run `nexus grok on` to apply it.",
   },
   {
     run: migrateDeepseekFirerouterOnUpgrade,
@@ -404,9 +421,9 @@ export function formatNexusAutoMoves(moves) {
   return [NEXUS_AUTO_MOVES_HEADING, ...lines].join("\n");
 }
 
-async function migrationNote({ run, success, failure, skipped }, home) {
+async function migrationNote({ run, success, failure, skipped }, home, opts) {
   try {
-    const result = await run(home);
+    const result = await run(home, opts);
     if (!result) return "";
     return typeof success === "function" ? success(result) : success;
   } catch (error) {
@@ -419,18 +436,20 @@ async function migrationNote({ run, success, failure, skipped }, home) {
 
 /**
  * @param {string} home
- * @param {{ autoCatalog?: { isRunning?: () => boolean } }} [opts]
- *   `autoCatalog` reaches ensureAutoCatalogEntry: a test seam for the
- *   running-IDE guard. Production callers pass nothing.
+ * @param {{ autoCatalog?: { isRunning?: () => boolean }, isRunning?: () => boolean }} [opts]
+ *   `autoCatalog.isRunning` reaches ensureAutoCatalogEntry and `isRunning`
+ *   reaches the Cursor/Grok Build migrations: test seams for the running-IDE
+ *   guard. Production callers pass nothing.
  * @returns {Promise<string[]>}
  */
-export async function runHarnessForwardMigrations(home, { autoCatalog = {} } = {}) {
+export async function runHarnessForwardMigrations(home, { autoCatalog = {}, isRunning } = {}) {
   if (!home) {
     return [];
   }
   const notes = [];
   for (const migrate of HARNESS_FORWARD_MIGRATIONS) {
-    const note = await migrationNote(migrate, home);
+    const options = migrate.harness === HARNESS.CURSOR ? { isRunning } : undefined;
+    const note = await migrationNote(migrate, home, options);
     if (note) {
       notes.push(note);
     }

@@ -9,6 +9,8 @@ import { loadServerlessCatalog } from "../fireworks/models.mjs";
 import { refreshCodexStockModels } from "../harnesses/codex/stock-models.mjs";
 import { reapplyClaudeKeyHelperOnUpgrade } from "../harnesses/claude/upgrade-reon.mjs";
 import { reapplyCodexOnUpgrade } from "../harnesses/codex/upgrade-reon.mjs";
+import { reapplyDroidKeyHelperOnUpgrade } from "../harnesses/droid/core.mjs";
+import { reapplyPiRoamKeyCommandOnUpgrade } from "../harnesses/pi-roam/core.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../config/global-config.mjs";
 import { HARNESS } from "../harness/id.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
@@ -72,8 +74,11 @@ export async function refreshModelSources(home) {
  *   reconcile?: typeof reconcileHarnessConfigOnUpgrade,
  *   codexSignIn?: typeof reapplyCodexOnUpgrade,
  *   claudeKeyHelper?: typeof reapplyClaudeKeyHelperOnUpgrade,
+ *   piRoamKeyHelper?: typeof reapplyPiRoamKeyCommandOnUpgrade,
+ *   droidKeyHelper?: typeof reapplyDroidKeyHelperOnUpgrade,
  *   providerKeys?: typeof reapplySavedProviderKeysOnUpgrade,
  *   rename?: typeof runRenameMigration,
+ *   env?: NodeJS.ProcessEnv,
  * }} [options]
  * @returns {Promise<{ notes: string[], migrated: boolean, setupDir: string, renameBlocked: boolean }>}
  */
@@ -89,8 +94,11 @@ export async function finalizeInstallOrUpgrade({
   reconcile = reconcileHarnessConfigOnUpgrade,
   codexSignIn = reapplyCodexOnUpgrade,
   claudeKeyHelper = reapplyClaudeKeyHelperOnUpgrade,
+  piRoamKeyHelper = reapplyPiRoamKeyCommandOnUpgrade,
+  droidKeyHelper = reapplyDroidKeyHelperOnUpgrade,
   providerKeys = reapplySavedProviderKeysOnUpgrade,
   rename = runRenameMigration,
+  env = process.env,
 } = {}) {
   const notes = [];
   const nexusAutoMoves = [];
@@ -179,6 +187,22 @@ export async function finalizeInstallOrUpgrade({
     // Before the provider-keys re-`on`, which would move the key silently.
     for (const note of await claudeKeyHelper(home)) {
       emit(note);
+    }
+
+    if (env.NEXUS_TEST !== "1") {
+      const piRoamNotes = piRoamKeyHelper === reapplyPiRoamKeyCommandOnUpgrade
+        ? await piRoamKeyHelper(home, { env })
+        : await piRoamKeyHelper(home);
+      for (const note of piRoamNotes) {
+        emit(note);
+      }
+
+      const droidNotes = droidKeyHelper === reapplyDroidKeyHelperOnUpgrade
+        ? await droidKeyHelper(home, { env })
+        : await droidKeyHelper(home);
+      for (const note of droidNotes) {
+        emit(note);
+      }
     }
 
     for (const note of await providerKeys(home)) {

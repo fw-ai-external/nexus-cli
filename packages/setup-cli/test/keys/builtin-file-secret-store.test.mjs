@@ -11,7 +11,6 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import {
   builtinGetPassword,
   builtinDeletePassword,
-  builtinHasPassword,
   builtinSetPassword,
   fileDataRoot,
   secretsFilePath,
@@ -57,7 +56,6 @@ describe("builtin-file-secret-store", () => {
     assert.ok(raw.length > 32);
     assert.doesNotMatch(raw.toString("utf8"), /fw_test_secret_value/);
     assert.equal(await builtinGetPassword(SERVICE, ACCOUNT), "fw_test_secret_value");
-    assert.equal(await builtinHasPassword(SERVICE, ACCOUNT), true);
   });
 
   it("uses HOME for data and config when XDG paths are unset", async () => {

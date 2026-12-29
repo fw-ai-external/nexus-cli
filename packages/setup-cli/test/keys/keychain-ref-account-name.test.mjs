@@ -3,10 +3,7 @@ import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import {
-  FIREWORKS_API_KEY_KEYCHAIN_REF,
-  resolveStoredApiKey,
-} from "../../lib/config/global-config.mjs";
+import { FIREWORKS_API_KEY_KEYCHAIN_REF } from "../../lib/config/global-config.mjs";
 import {
   isKeychainConfigRef,
   resolveStoredApiKeyValue,
@@ -57,8 +54,6 @@ describe("keychain config ref names the account", () => {
     assert.equal(isKeychainConfigRef(FIREWORKS_API_KEY_KEYCHAIN_REF), true);
     assert.equal(isKeychainConfigRef("{env:FIREWORKS_API_KEY}"), false);
     assert.equal(isKeychainConfigRef("fw_literal_key_123"), false);
-    // The sync resolver never surfaces the sentinel as if it were a key.
-    assert.equal(resolveStoredApiKey(FIREWORKS_API_KEY_KEYCHAIN_REF), "");
   });
 
   it("resolves the stored key from a config that uses the keychain ref", async () => {

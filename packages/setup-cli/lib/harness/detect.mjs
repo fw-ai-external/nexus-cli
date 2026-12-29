@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import process from "node:process";
 import { HARNESS } from "./id.mjs";
+import { isWindowsUncPath } from "../io/safe-read.mjs";
 import { appUserDataDir } from "../io/user-data-dir.mjs";
 import { desktopDataDir } from "../harnesses/claude-desktop/lineup.mjs";
 import { vscodeInstallCandidates } from "../harnesses/vscode/install.mjs";
@@ -31,15 +32,310 @@ import { windowsProgramFilesRoots, withDefaultWindowsProgramFilesRoots } from ".
  * @typedef {"installed" | "missing" | "unknown"} InstallState
  */
 
+const NODE_MODULES_BIN_RE = /(?:^|\/)node_modules\/\.bin(?:\/|$)/i;
+const CHECKOUT_MARKERS = [".git", ".hg", ".svn", ".jj"];
+
+function isWithin(parent, file) {
+  if (!parent || !file) return false;
+  const relative = path.relative(parent, file);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function isWithinForPlatform(parent, file, platform) {
+  if (!parent || !file) return false;
+  const pathMod = platform === "win32" ? path.win32 : path;
+  const relative = pathMod.relative(parent, file);
+  return relative !== ".." && !relative.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(relative);
+}
+
+function sameCanonicalDir(a, b, platform) {
+  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function canonicalPath(filePath) {
+  if (!filePath) return "";
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Whether `bin` is an absolute, non-UNC path for `platform`.
+ * @param {unknown} bin
+ * @param {string} [platform]
+ */
+export function isAbsoluteHarnessCommand(bin, platform = process.platform) {
+  if (typeof bin !== "string" || !bin) return false;
+  if (isWindowsUncPath(bin, platform) || isWindowsUncPath(bin, process.platform)) return false;
+  return platform === "win32" ? isAbsoluteWindowsPath(bin) : path.isAbsolute(bin);
+}
+
+function isAbsoluteFallbackPath(value, platform = process.platform) {
+  if (typeof value !== "string" || !value) return false;
+  if (isWindowsUncPath(value, platform) || isWindowsUncPath(value, process.platform)) return false;
+  if (platform === "win32") {
+    return isAbsoluteWindowsPath(value) || (path.sep !== "\\" && path.posix.isAbsolute(value));
+  }
+  return path.isAbsolute(value);
+}
+
+function isInsideCheckout(dir, realHome = "", platform = process.platform, { ignoreRealHomeMarker = false } = {}) {
+  if (!dir) return false;
+  let current = dir;
+  for (;;) {
+    // Do not treat a dotfiles repo at the login home as a checkout covering
+    // trusted bins in realHome (when allowed) or standalone dirs below it,
+    // while still checking strict ancestors above realHome.
+    const canonicalCurrent = realHome ? (canonicalPath(current) || current) : current;
+    const skipThisDir = Boolean(
+      realHome
+      && sameCanonicalDir(canonicalCurrent, realHome, platform)
+      && (ignoreRealHomeMarker || current !== dir),
+    );
+    if (!skipThisDir) {
+      for (const marker of CHECKOUT_MARKERS) {
+        try {
+          lstatSync(path.join(current, marker));
+          return true;
+        } catch {
+          // marker not present at this ancestor
+        }
+      }
+    }
+    const next = path.dirname(current);
+    if (next === current) return false;
+    current = next;
+  }
+}
+
+function isPathThroughDir(filePath, canonicalRoot, platform) {
+  if (!filePath || !canonicalRoot) return false;
+  let current = filePath;
+  for (;;) {
+    const canonicalCurrent = canonicalPath(current);
+    if (canonicalCurrent && sameCanonicalDir(canonicalCurrent, canonicalRoot, platform)) return true;
+    const next = path.dirname(current);
+    if (next === current) return false;
+    current = next;
+  }
+}
+
+function isAllowedRealHomePathDir(dir, canonicalDir, realHome, platform) {
+  if (!realHome || !canonicalDir) return false;
+  if (isWithin(realHome, canonicalDir) && isInsideCheckout(canonicalDir, realHome, platform, { ignoreRealHomeMarker: true })) {
+    return false;
+  }
+  const resolvedDir = path.resolve(dir);
+  const parentDir = path.dirname(resolvedDir);
+  if (
+    isPathThroughDir(parentDir, realHome, platform)
+    && isInsideCheckout(parentDir, realHome, platform, { ignoreRealHomeMarker: true })
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function standaloneHomeFallbackAllowance(home, workspaceCwd, { env = process.env, platform = process.platform } = {}) {
+  if (!isAbsoluteFallbackPath(home, platform) || !workspaceCwd) return null;
+  const canonicalAltHome = canonicalPath(home);
+  if (!canonicalAltHome || !sameCanonicalDir(canonicalAltHome, workspaceCwd, platform)) return null;
+  let realHome = "";
+  try {
+    const rawRealHome = os.homedir();
+    realHome = isAbsoluteFallbackPath(rawRealHome, platform) ? canonicalPath(rawRealHome) : "";
+  } catch {
+    realHome = "";
+  }
+  const isRealLoginHome = Boolean(realHome && sameCanonicalDir(canonicalAltHome, realHome, platform));
+  if (isInsideCheckout(canonicalAltHome, realHome, platform, { ignoreRealHomeMarker: isRealLoginHome })) return null;
+  if (isRealLoginHome) {
+    return { realHome, allowRealHomeDirs: true, binDirs: [], targetRoots: [] };
+  }
+  const binDirs = platform === "win32"
+    ? commandFallbackDirs(canonicalAltHome, { env, platform }).map((dir) => canonicalPath(dir) || path.resolve(dir))
+    : [
+      path.join(canonicalAltHome, ".local", "bin"),
+      path.join(canonicalAltHome, ".npm-global", "bin"),
+      path.join(canonicalAltHome, ".volta", "bin"),
+      path.join(canonicalAltHome, ".bun", "bin"),
+    ];
+  const targetRoots = platform === "win32"
+    ? [
+      ...binDirs,
+      path.join(canonicalAltHome, ".local"),
+      path.join(canonicalAltHome, ".claude", "local"),
+    ]
+    : [
+      path.join(canonicalAltHome, ".local"),
+      path.join(canonicalAltHome, ".npm-global"),
+      path.join(canonicalAltHome, ".volta"),
+      path.join(canonicalAltHome, ".bun"),
+      path.join(canonicalAltHome, ".claude", "local"),
+    ];
+  return { realHome: "", allowRealHomeDirs: false, binDirs, targetRoots };
+}
+
+function resolveWorkspaceCwd({ home, env = process.env, platform = process.platform, root = "/" } = {}) {
+  let rawCwd = "";
+  try {
+    rawCwd = process.cwd();
+  } catch {
+    return "";
+  }
+  const cwd = canonicalPath(rawCwd);
+  if (!cwd || path.dirname(cwd) === cwd) return "";
+  // Never disable workspace filtering inside a VCS checkout, even if HOME sits inside it.
+  if (isInsideCheckout(cwd, "", platform)) return cwd;
+  let realHome = "";
+  try {
+    realHome = os.homedir();
+  } catch {
+    realHome = "";
+  }
+  const canonicalRealHome = isAbsoluteFallbackPath(realHome, platform) ? canonicalPath(realHome) : "";
+  const canonicalCallerHome = home === undefined
+    ? canonicalRealHome
+    : (isAbsoluteFallbackPath(home, platform) ? canonicalPath(home) : "");
+  const sameHome = Boolean(canonicalRealHome && canonicalCallerHome
+    && sameCanonicalDir(canonicalRealHome, canonicalCallerHome, platform));
+  // Exempt cwd as a home directory only when the process home and caller --home
+  // match and sit at/under cwd, so neither --home nor HOME inside a workspace
+  // disables filtering.
+  if (sameHome && isWithin(cwd, canonicalRealHome)) {
+    return "";
+  }
+  const sysFallbackDirs = platform === "win32"
+    ? []
+    : commandFallbackDirs("", { env, platform, root });
+  const userFallbackDirs = sameHome && isWithin(canonicalRealHome, cwd)
+    ? commandFallbackDirs(realHome, { env, platform, root })
+    : [];
+  for (const fallback of [...sysFallbackDirs, ...userFallbackDirs]) {
+    if (!isAbsoluteFallbackPath(fallback, platform)) continue;
+    const canonicalFallback = canonicalPath(fallback);
+    if (canonicalFallback && isWithin(cwd, canonicalFallback)) return "";
+  }
+  return cwd;
+}
+
+/** One line on stderr with NEXUS_DEBUG=1, as elsewhere in Nexus; silent otherwise. Never throws. */
+function debug(message, env) {
+  try {
+    if ((env?.NEXUS_DEBUG ?? process.env.NEXUS_DEBUG) === "1") {
+      process.stderr.write(`[nexus] ${message}\n`);
+    }
+  } catch {
+    // Diagnostics must never break harness detection.
+  }
+}
+
+function untrustedExecutableAncestryReason(parentDir, trustedUid, uid) {
+  if (!parentDir) return "untrusted parent directory (empty)";
+  const parentInfo = lstatSync(parentDir);
+  if (!parentInfo.isDirectory()) return `untrusted parent directory (${parentDir} is not a directory)`;
+  if (!trustedUid(parentInfo.uid)) {
+    return `untrusted parent directory ownership (${parentDir} owned by uid ${parentInfo.uid}, expected 0 or ${uid})`;
+  }
+  if ((parentInfo.mode & 0o002) !== 0) {
+    return `world-writable parent directory (${parentDir})`;
+  }
+  let current = path.dirname(parentDir);
+  for (;;) {
+    const info = lstatSync(current);
+    if (!info.isDirectory()) return `untrusted ancestor directory (${current} is not a directory)`;
+    if ((info.mode & 0o002) !== 0 && (info.mode & 0o1000) === 0) {
+      return `world-writable ancestor directory without sticky bit (${current})`;
+    }
+    const next = path.dirname(current);
+    if (next === current) break;
+    current = next;
+  }
+  return "";
+}
+
+function harnessExecutableRejectReason(candidate, dir, { platform, workspaceCwd, workspaceAllowance }) {
+  if (isWindowsUncPath(dir, platform) || isWindowsUncPath(candidate, platform)) {
+    return "Windows UNC path";
+  }
+  const resolved = path.resolve(candidate);
+  const realBin = canonicalPath(resolved);
+  if (!realBin) {
+    return "could not resolve canonical path";
+  }
+  if (isWindowsUncPath(realBin, platform)) {
+    return "resolved target is a Windows UNC path";
+  }
+  if (
+    NODE_MODULES_BIN_RE.test(dir.replaceAll("\\", "/"))
+    || NODE_MODULES_BIN_RE.test(path.dirname(realBin).replaceAll("\\", "/"))
+  ) {
+    return "node_modules/.bin shim";
+  }
+  if (workspaceCwd) {
+    const sameHostStyle = (platform === "win32") === (process.platform === "win32");
+    const crossPlatformWinDrive = !sameHostStyle && platform === "win32" && isAbsoluteWindowsPath(dir);
+    const resolvedDir = crossPlatformWinDrive ? path.win32.resolve(dir) : path.resolve(dir);
+    const canonicalDir = crossPlatformWinDrive ? resolvedDir : (canonicalPath(resolvedDir) || resolvedDir);
+    const checkWithin = crossPlatformWinDrive
+      ? (parent, target) => isWithinForPlatform(parent, target, platform)
+      : isWithin;
+    const dirInWorkspace = checkWithin(workspaceCwd, canonicalDir)
+      || (sameHostStyle && isPathThroughDir(path.dirname(resolvedDir), workspaceCwd, platform));
+    const binInWorkspace = checkWithin(workspaceCwd, realBin);
+    if (dirInWorkspace || binInWorkspace) {
+      const allowedDir = !dirInWorkspace
+        || (workspaceAllowance?.allowRealHomeDirs
+          ? isAllowedRealHomePathDir(resolvedDir, canonicalDir, workspaceAllowance.realHome, platform)
+          : Boolean(workspaceAllowance?.binDirs.some((allowed) => sameCanonicalDir(allowed, canonicalDir, platform))));
+      const allowedBin = !binInWorkspace
+        || (workspaceAllowance?.allowRealHomeDirs
+          ? (isWithin(workspaceAllowance.realHome, realBin)
+            && !isInsideCheckout(path.dirname(realBin), workspaceAllowance.realHome, platform, { ignoreRealHomeMarker: true }))
+          : Boolean(workspaceAllowance?.targetRoots.some((rootDir) => isWithin(rootDir, realBin))));
+      if (!allowedDir || !allowedBin) {
+        return `inside workspace cwd (${workspaceCwd})`;
+      }
+    }
+  }
+  if (platform !== "win32" && process.platform !== "win32") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const trustedUid = (owner) => uid === null || owner === 0 || owner === uid;
+    const linkInfo = lstatSync(resolved);
+    if (!trustedUid(linkInfo.uid)) {
+      return `untrusted ownership (uid ${linkInfo.uid}, expected 0 or ${uid})`;
+    }
+    const realInfo = statSync(realBin);
+    if (!realInfo.isFile()) return "resolved target is not a regular file";
+    if (!trustedUid(realInfo.uid)) {
+      return `untrusted target ownership (${realBin} owned by uid ${realInfo.uid}, expected 0 or ${uid})`;
+    }
+    if ((realInfo.mode & 0o002) !== 0) {
+      return "world-writable executable";
+    }
+    const candidateParent = canonicalPath(path.dirname(resolved));
+    const parentReason = untrustedExecutableAncestryReason(candidateParent, trustedUid, uid);
+    if (parentReason) return parentReason;
+    const realParent = path.dirname(realBin);
+    if (realParent !== candidateParent) {
+      const realParentReason = untrustedExecutableAncestryReason(realParent, trustedUid, uid);
+      if (realParentReason) return realParentReason;
+    }
+  }
+  return "";
+}
+
 /**
  * The first executable named `name` in `dirs` (trying each `PATHEXT`
  * extension on Windows), or "".
  *
  * @param {string[]} dirs
  * @param {string} name
- * @param {DetectOptions} [options]
+ * @param {DetectOptions & { accept?: (candidate: string, dir: string) => boolean | string }} [options]
  */
-function findCommandIn(dirs, name, { env = process.env, platform = process.platform } = {}) {
+function findCommandIn(dirs, name, { env = process.env, platform = process.platform, accept } = {}) {
   const exts = platform === "win32"
     ? String(env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
     : [""];
@@ -49,6 +345,15 @@ function findCommandIn(dirs, name, { env = process.env, platform = process.platf
       try {
         if (!statSync(candidate).isFile()) continue;
         if (platform !== "win32") accessSync(candidate, constants.X_OK);
+        if (accept) {
+          const verdict = accept(candidate, dir);
+          if (verdict !== true) {
+            if (typeof verdict === "string" && verdict) {
+              debug(`skipped harness executable ${candidate}: ${verdict}`, env);
+            }
+            continue;
+          }
+        }
         return candidate;
       } catch {
         // not here; keep looking
@@ -82,13 +387,32 @@ export function resolveHarnessCommand(name, home = os.homedir(), options = {}) {
     const executableEnv = platform === "win32"
       ? { ...env, PATHEXT: String(env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter((ext) => !/^\.(cmd|bat)$/i.test(ext)).join(";") || ".EXE" }
       : env;
-    const search = { ...options, env: executableEnv, platform };
+    const baseSearch = { ...options, env: executableEnv, platform };
+    const fallbackDirs = commandFallbackDirs(home, baseSearch).filter((dir) => {
+      if (isWindowsUncPath(dir, platform)) {
+        debug(`skipped harness fallback dir ${dir}: Windows UNC path`, executableEnv);
+        return false;
+      }
+      return isAbsoluteFallbackPath(dir, platform);
+    });
+    const workspaceCwd = resolveWorkspaceCwd({ home, env: executableEnv, platform, root: options.root });
+    const workspaceAllowance = standaloneHomeFallbackAllowance(home, workspaceCwd, { env: executableEnv, platform });
+    const search = {
+      ...baseSearch,
+      accept: (candidate, dir) => harnessExecutableRejectReason(candidate, dir, { platform, workspaceCwd, workspaceAllowance }) || true,
+    };
     // Callers run what this returns; never select an executable relative to the checkout.
     const dirs = platform === "win32"
-      ? windowsPathEntries(env).filter(isAbsoluteWindowsPath)
+      ? windowsPathEntries(env).filter((dir) => {
+          if (isWindowsUncPath(dir, platform)) {
+            debug(`skipped harness PATH entry ${dir}: Windows UNC path`, executableEnv);
+            return false;
+          }
+          return isAbsoluteWindowsPath(dir);
+        })
       : splitPath(env.PATH ?? env.Path, platform).filter(path.isAbsolute);
     const bin = findCommandIn(dirs, name, search)
-      || findCommandIn(commandFallbackDirs(home, search), name, search);
+      || findCommandIn(fallbackDirs, name, search);
     return bin ? path.resolve(bin) : "";
   } catch {
     return "";
@@ -107,11 +431,18 @@ export async function resolveHarnessCommandAsync(name, home = os.homedir(), opti
   try {
     const bin = resolveHarnessCommand(name, home, options);
     if (bin) return bin;
+    let processHome = "";
+    try {
+      processHome = os.homedir();
+    } catch {
+      processHome = "";
+    }
     const useCache = options.env === undefined && options.shell === undefined
-      && options.platform === undefined && options.timeoutMs === undefined;
+      && options.platform === undefined && options.timeoutMs === undefined
+      && home === processHome;
     const loginPath = await (useCache
-      ? (loginShellPathPromise ??= readLoginShellPath())
-      : readLoginShellPath(options));
+      ? (loginShellPathPromise ??= readLoginShellPath({ home }))
+      : readLoginShellPath({ ...options, home }));
     if (!loginPath) return "";
     return resolveHarnessCommand(name, home, { ...options, env: { ...(options.env || process.env), PATH: loginPath } });
   } catch {
@@ -119,13 +450,86 @@ export async function resolveHarnessCommandAsync(name, home = os.homedir(), opti
   }
 }
 
+function harnessPathDirRejectReason(dir, { platform, workspaceCwd, realHomePathRoot = "" }) {
+  if (!dir) return "empty PATH entry";
+  if (isWindowsUncPath(dir, platform)) return "Windows UNC path";
+  if (!(platform === "win32" ? isAbsoluteWindowsPath(dir) : path.isAbsolute(dir))) {
+    return "relative PATH entry";
+  }
+  if (NODE_MODULES_BIN_RE.test(dir.replaceAll("\\", "/"))) {
+    return "node_modules/.bin directory";
+  }
+  const pathMod = platform === "win32" ? path.win32 : path;
+  const resolved = pathMod.resolve(dir);
+  const sameHostStyle = (platform === "win32") === (process.platform === "win32");
+  const realDir = sameHostStyle ? canonicalPath(resolved) : "";
+  if (realDir) {
+    if (isWindowsUncPath(realDir, platform)) {
+      return "resolved target is a Windows UNC path";
+    }
+    if (NODE_MODULES_BIN_RE.test(realDir.replaceAll("\\", "/"))) {
+      return "resolved target is node_modules/.bin";
+    }
+  }
+  if (workspaceCwd) {
+    const resolvedInWorkspace = isWithinForPlatform(workspaceCwd, resolved, platform);
+    const realInWorkspace = Boolean(realDir && isWithinForPlatform(workspaceCwd, realDir, platform));
+    const pathThroughWorkspace = sameHostStyle && isPathThroughDir(path.dirname(resolved), workspaceCwd, platform);
+    if (resolvedInWorkspace || realInWorkspace || pathThroughWorkspace) {
+      if (!isAllowedRealHomePathDir(resolved, realDir, realHomePathRoot, platform)) {
+        return `inside workspace cwd (${workspaceCwd})`;
+      }
+    }
+  }
+  if (realDir && platform !== "win32" && process.platform !== "win32") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const trustedUid = (owner) => uid === null || owner === 0 || owner === uid;
+    const linkInfo = lstatSync(resolved);
+    if (!trustedUid(linkInfo.uid)) {
+      return `untrusted ownership (uid ${linkInfo.uid}, expected 0 or ${uid})`;
+    }
+    const dirReason = untrustedExecutableAncestryReason(realDir, trustedUid, uid);
+    if (dirReason) return dirReason;
+  }
+  return "";
+}
+
 /** Give resolved scripts access to their sibling executables and this Node runtime. */
-export function harnessCommandEnv(bin, env = process.env, platform = process.platform) {
-  if (!path.isAbsolute(bin)) return env;
+export function harnessCommandEnv(bin, env = process.env, platform = process.platform, { home, root = "/" } = {}) {
+  if (!isAbsoluteHarnessCommand(bin, platform)) return env;
+  let resolvedHome = home;
+  if (resolvedHome === undefined) {
+    resolvedHome = env.HOME;
+    if (!resolvedHome) {
+      try {
+        resolvedHome = os.homedir();
+      } catch {
+        resolvedHome = "";
+      }
+    }
+  }
   const key = platform === "win32" ? Object.keys(env).find((name) => name.toLowerCase() === "path") || "PATH" : "PATH";
   const delimiter = platform === "win32" ? ";" : ":";
-  const dirs = String(env[key] || "").split(delimiter).filter(platform === "win32" ? isAbsoluteWindowsPath : path.isAbsolute);
-  for (const dir of [path.dirname(bin), path.dirname(stableNodeExec(process.execPath))]) {
+  const workspaceCwd = resolveWorkspaceCwd({ home: resolvedHome, env, platform, root });
+  const workspaceAllowance = standaloneHomeFallbackAllowance(resolvedHome, workspaceCwd, { env, platform });
+  const realHomePathRoot = workspaceAllowance?.allowRealHomeDirs ? workspaceAllowance.realHome : "";
+  const rawDirs = platform === "win32"
+    ? windowsPathEntries(env)
+    : String(env[key] || "").split(delimiter).filter(Boolean);
+  const dirs = rawDirs.filter((dir) => {
+    try {
+      const reason = harnessPathDirRejectReason(dir, { platform, workspaceCwd, realHomePathRoot });
+      if (reason) {
+        debug(`stripped harness child PATH entry ${dir}: ${reason}`, env);
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const pathMod = platform === "win32" ? path.win32 : path;
+  for (const dir of [pathMod.dirname(bin), pathMod.dirname(stableNodeExec(process.execPath))]) {
     if (!dirs.includes(dir)) dirs.push(dir);
   }
   return { ...env, [key]: dirs.join(delimiter) };
@@ -142,20 +546,31 @@ export function harnessCommandEnv(bin, env = process.env, platform = process.pla
  */
 export function commandFallbackDirs(home, { env = process.env, platform = process.platform, root = "/" } = {}) {
   if (platform === "win32") {
-    // A relative APPDATA would resolve against the current directory.
-    const appData = env.APPDATA && isAbsoluteWindowsPath(env.APPDATA) ? env.APPDATA : path.join(home, "AppData", "Roaming");
-    return [path.join(appData, "npm")];
+    // A relative or UNC APPDATA/home would resolve against cwd or a remote share.
+    const appData = isAbsoluteFallbackPath(env.APPDATA, platform)
+      ? env.APPDATA
+      : isAbsoluteFallbackPath(home, platform)
+        ? path.join(home, "AppData", "Roaming")
+        : "";
+    return appData ? [path.join(appData, "npm")] : [];
   }
   const sys = (...parts) => path.join(root, ...parts);
-  return [
-    path.join(home, ".local", "bin"),
-    path.join(home, ".npm-global", "bin"),
-    path.join(home, ".volta", "bin"),
-    path.join(home, ".bun", "bin"),
-    sys("opt", "homebrew", "bin"),
-    sys("usr", "local", "bin"),
-    sys("usr", "bin"),
-  ];
+  const userDirs = isAbsoluteFallbackPath(home, platform)
+    ? [
+        path.join(home, ".local", "bin"),
+        path.join(home, ".npm-global", "bin"),
+        path.join(home, ".volta", "bin"),
+        path.join(home, ".bun", "bin"),
+      ]
+    : [];
+  const sysDirs = isAbsoluteFallbackPath(root, platform)
+    ? [
+        sys("opt", "homebrew", "bin"),
+        sys("usr", "local", "bin"),
+        sys("usr", "bin"),
+      ]
+    : [];
+  return [...userDirs, ...sysDirs];
 }
 
 export { hasFootprint };
@@ -366,6 +781,14 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
     // The Droid CLI and the Factory desktop app both keep sessions under
     // ~/.factory/sessions. Not settings.json: that's the file `on` writes.
     [HARNESS.FACTORY]: spec("the `droid` command or Factory's sessions", ["droid"], [path.join(home, ".factory", "sessions")]),
+    // Not models.json: that's the file `on` writes.
+    // The app is macOS-only: elsewhere there's nothing reliable to look for.
+    [HARNESS.PI_ROAM]: darwin
+      ? spec("the Pi Roam app or its data", [], [
+        ...apps("Pi Roam"),
+        path.join(home, "Library", "Application Support", "Pi", "pis"),
+      ])
+      : null,
   };
 }
 
@@ -404,17 +827,6 @@ export function checkHarnessInstall(home, harnessId, options = {}) {
 }
 
 /**
- * Whether `on` may run for `harnessId`: anything but a confirmed miss.
- *
- * @param {string} home
- * @param {string} harnessId
- * @param {DetectOptions} [options]
- */
-export function isHarnessInstalled(home, harnessId, options = {}) {
-  return checkHarnessInstall(home, harnessId, options).state !== "missing";
-}
-
-/**
  * Which harnesses are confirmed installed on this machine, for the launcher's
  * status column. `unknown` ones aren't listed as detected.
  *
@@ -440,10 +852,17 @@ const LOGIN_PATH_END = "__NEXUS_LOGIN_PATH_END__";
  * failure or timeout, under `NEXUS_TEST` (unless `shell` is passed), or with
  * `NEXUS_DETECT_LOGIN_SHELL=0`. Never throws.
  *
- * @param {{ env?: NodeJS.ProcessEnv, platform?: string, shell?: string, timeoutMs?: number }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: string, shell?: string, timeoutMs?: number, root?: string, home?: string }} [options]
  * @returns {Promise<string>}
  */
-export function readLoginShellPath({ env = process.env, platform = process.platform, shell, timeoutMs = 2000 } = {}) {
+export function readLoginShellPath({
+  env = process.env,
+  platform = process.platform,
+  shell,
+  timeoutMs = 2000,
+  root = "/",
+  home,
+} = {}) {
   if (platform === "win32" || env.NEXUS_DETECT_LOGIN_SHELL === "0") {
     return Promise.resolve("");
   }
@@ -451,8 +870,34 @@ export function readLoginShellPath({ env = process.env, platform = process.platf
     return Promise.resolve("");
   }
   const shellPath = shell || env.SHELL || "/bin/sh";
-  if (!path.isAbsolute(shellPath)) return Promise.resolve("");
-  const loginEnv = { ...env, PATH: splitPath(env.PATH ?? env.Path, platform).filter(path.isAbsolute).join(":") || "/usr/bin:/bin" };
+  if (!isAbsoluteHarnessCommand(shellPath, platform)) return Promise.resolve("");
+  let resolvedHome = home;
+  if (resolvedHome === undefined) {
+    resolvedHome = env.HOME;
+    if (resolvedHome === undefined) {
+      try {
+        resolvedHome = os.homedir();
+      } catch {
+        resolvedHome = "";
+      }
+    }
+  }
+  const workspaceCwd = resolveWorkspaceCwd({ home: resolvedHome, env, platform, root });
+  const workspaceAllowance = standaloneHomeFallbackAllowance(resolvedHome, workspaceCwd, { env, platform });
+  const realHomePathRoot = workspaceAllowance?.allowRealHomeDirs ? workspaceAllowance.realHome : "";
+  const safePathDirs = splitPath(env.PATH ?? env.Path, platform).filter((dir) => {
+    try {
+      const reason = harnessPathDirRejectReason(dir, { platform, workspaceCwd, realHomePathRoot });
+      if (reason) {
+        debug(`stripped login shell PATH entry ${dir}: ${reason}`, env);
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const loginEnv = { ...env, PATH: safePathDirs.join(":") || "/usr/bin:/bin" };
   return new Promise((resolve) => {
     let settled = false;
     let output = "";
@@ -483,6 +928,7 @@ export function readLoginShellPath({ env = process.env, platform = process.platf
           ? `[Console]::WriteLine('${LOGIN_PATH_START}'); [Console]::WriteLine([string]$env:PATH); [Console]::WriteLine('${LOGIN_PATH_END}')`
           : `echo ${LOGIN_PATH_START}; ${printPath}; echo ${LOGIN_PATH_END}`;
       child = spawn(shellPath, ["-l", "-c", script], {
+        cwd: path.parse(shellPath).root,
         env: loginEnv,
         stdio: ["ignore", "pipe", "ignore"],
       });

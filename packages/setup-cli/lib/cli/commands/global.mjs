@@ -15,7 +15,7 @@ import {
   resolveDataDir,
   userSettingsPath,
 } from "../../harnesses/claude/core.mjs";
-import { isWindowsUncPath, readSmallRegularJsonIfExists } from "../../io/safe-read.mjs";
+import { canonicalConfigPath, isWindowsUncPath, readSmallRegularJsonIfExists } from "../../io/safe-read.mjs";
 import {
   OPENCODE_DATA_RELATIVE_DIR,
 } from "../../harnesses/opencode/core.mjs";
@@ -29,9 +29,14 @@ import {
   DEEPSEEK_DATA_RELATIVE_DIR,
 } from "../../harnesses/deepseek/constants.mjs";
 import { disableDeepseekFireworks, hasDeepseekSettingsBackups, unverifiedLegacyDeepseekReason } from "../../harnesses/deepseek/core.mjs";
-import { deepseekCanonicalPathOverride, deepseekEnvironmentPathOverride, deepseekPathsFor, deepseekRecoveryInventory, deepseekRecoveryTargets, deepseekRestoreOverrides } from "../../harness/context.mjs";
+import { CUSTOM_PATH_RESTORE_HARNESSES, backupRank, prefersBackupCandidate } from "../../harness/backup-rank.mjs";
+import { deepseekCanonicalPathOverride, deepseekEnvironmentPathOverride, deepseekPathsFor, deepseekRecoveryInventory, deepseekRecoveryTargets, deepseekRestoreOverrides, droidPathsFor, hermesPathsFor, piRoamPathsFor } from "../../harness/context.mjs";
+import { droidHasBackup, inspectDroidBackup } from "../../harnesses/droid/core.mjs";
+import { hermesHasBackup, inspectHermesBackup } from "../../harnesses/hermes/core.mjs";
+import { inspectPiRoamBackup, piRoamHasBackup } from "../../harnesses/pi-roam/core.mjs";
 import { HERMES_DATA_RELATIVE_DIR } from "../../harnesses/hermes/constants.mjs";
 import { DROID_DATA_RELATIVE_DIR } from "../../harnesses/droid/constants.mjs";
+import { PI_ROAM_DATA_RELATIVE_DIR } from "../../harnesses/pi-roam/constants.mjs";
 import {
   PI_DATA_RELATIVE_DIR,
 } from "../../harnesses/pi/core.mjs";
@@ -39,7 +44,10 @@ import {
   CURSOR_DATA_RELATIVE_DIR,
   CURSOR_FIREWORKS_ONLY_NOTE,
   cursorFireworksOnlyNote,
+  ensureCursorStopped as cursorEnsureCursorStopped,
+  restorePendingCursorGrokByok,
 } from "../../harnesses/cursor/core.mjs";
+import { grokByokRestoreFailure } from "../../harnesses/cursor/grok-byok.mjs";
 import {
   VSCODE_DATA_RELATIVE_DIR,
 } from "../../harnesses/vscode/core.mjs";
@@ -56,17 +64,18 @@ import { codexRecoveryInventory, harnessCustomConfigs } from "../../keys/sync.mj
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
 import { runConfigureCommand } from "./configure.mjs";
 import { runAutoCommand } from "./auto.mjs";
-import { runFeedbackCommand } from "./feedback.mjs";
+import { formatMinGapLabel, runFeedbackCommand } from "./feedback.mjs";
 import {
   DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
   DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
   DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
   DEFAULT_FEEDBACK_MAX_TURNS,
   DEFAULT_FEEDBACK_MIN_TURNS,
+  FEEDBACK_CHOICES_SUMMARY,
   FEEDBACK_MODE_SUMMARY,
   MAX_FEEDBACK_COOLDOWN_MINUTES,
   MIN_FEEDBACK_COOLDOWN_MINUTES,
-  formatRateTipWindowLabel,
+  computeFeedbackMinGapMs,
 } from "../../ratings/feedback-mode.mjs";
 import { runHarnessesCommand } from "./harnesses.mjs";
 import { runGlobalModelListCommand } from "./model.mjs";
@@ -104,6 +113,7 @@ const HARNESS_DATA_DIR = {
   [HARNESS.OPENCODE]: OPENCODE_DATA_RELATIVE_DIR,
   [HARNESS.CODEX]: CODEX_DATA_RELATIVE_DIR,
   [HARNESS.PI]: PI_DATA_RELATIVE_DIR,
+  [HARNESS.PI_ROAM]: PI_ROAM_DATA_RELATIVE_DIR,
   [HARNESS.DEEPSEEK]: DEEPSEEK_DATA_RELATIVE_DIR,
   [HARNESS.HERMES]: HERMES_DATA_RELATIVE_DIR,
   [HARNESS.FACTORY]: DROID_DATA_RELATIVE_DIR,
@@ -224,7 +234,7 @@ function configHarnessHelp(id, label, {
 } = {}) {
   const onOpts = standardOnOpts({
     azure: Boolean(getHarness(id).azure),
-    modelNote: id === "deepseek" ? "default: auto" : id === "hermes" ? "default: Nexus Auto" : id === "factory" ? "default: Nexus Auto; a re-on keeps the current model" : id === "codex" ? "default: auto; a re-on keeps the current model" : "",
+    modelNote: id === "deepseek" ? "default: auto" : id === "hermes" ? "default: Nexus Auto" : id === "factory" || id === "pi-roam" ? "default: Nexus Auto; a re-on keeps the current model" : id === "codex" ? "default: auto; a re-on keeps the current model" : "",
   });
   onOpts.push(...extraOnOpts);
   if (force) {
@@ -334,6 +344,10 @@ export function printHelp(topic = "") {
     return;
   }
 
+  const defaultFeedbackMinGap = formatMinGapLabel(computeFeedbackMinGapMs({
+    windowMs: DEFAULT_FEEDBACK_COOLDOWN_MINUTES * 60_000,
+    answersPerWindow: DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
+  }));
   const codexHelpOpts = {
     configPath: "--config-path <path>",
     configPathNote: "Use this config.toml instead of CODEX_HOME or ~/.codex.",
@@ -367,6 +381,18 @@ export function printHelp(topic = "") {
       }),
       "",
       "  --config-path <path>      Alias for --settings-path.",
+    ),
+    "pi-roam": helpLines(
+      configHarnessHelp("pi-roam", "Pi Roam", {
+        configPath: "--config-path <path>",
+        configPathNote: "Explicit models.json path (default: ~/.config/pi/server/default/models.json).",
+      }),
+      "",
+      "Adds a Fireworks (Nexus) provider to Pi Roam's models.json with one model per Fireworks",
+      "model your account can call, Nexus Auto first. Pi Roam reads the file live; pick a model",
+      "in a session's model picker. Pi Roam fetches your key from Nexus on each request where",
+      "it can (NEXUS_PI_ROAM_KEY_HELPER=0 saves the key in models.json instead).",
+      "For the `pi` command-line tool, use `nexus pi`.",
     ),
     cursor: ideHarnessHelp("cursor", "Cursor", {
       pathFlag: "--db-path <path>",
@@ -561,28 +587,30 @@ export function printHelp(topic = "") {
       ]),
     ),
     feedback: helpLines(
-      `Usage: ${CLI_NAME} feedback [on|off|status] [options]`,
+      `Usage: ${CLI_NAME} feedback [on|off|reset|status] [options]`,
       "",
       FEEDBACK_MODE_SUMMARY,
-      "Off by default. Manual /rate always works even while feedback mode is off.",
+      "Follows your account default (off if unset). Account policy can disable prompts.",
+      "Manual /rate still works when prompts are off, unless NEXUS_RATINGS=0.",
       "",
       cmdBlock("Commands", [
-        ["on", "Enable 1-keystroke /rate surveys and daily /rate tips in Claude Code."],
-        ["off", "Disable rating surveys and daily /rate tips immediately."],
-        ["status", "Show current feedback mode state and window activity (default)."],
+        ["on", "Opt in locally to quick /rate surveys (press 1/2/0 on empty prompt or click) in Claude Code."],
+        ["off", "Opt out locally, even if your account defaults to on."],
+        ["reset", "Follow your account default again. Keep your cooldown."],
+        ["status", "Show whether prompts are on, why, and recent activity (default)."],
       ]),
       "",
       optBlock("Options", [
-        ["--cooldown <minutes>", `Cooldown window in minutes after answering ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} ratings, ${MIN_FEEDBACK_COOLDOWN_MINUTES}-${MAX_FEEDBACK_COOLDOWN_MINUTES} (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}). Tunable with \`on\` or bare \`feedback\` while on.`],
+        ["--cooldown <minutes>", `Rolling window for the ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW}-rating cap and ignore backoff, with --cooldown / ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} prompt spacing, ${MIN_FEEDBACK_COOLDOWN_MINUTES}-${MAX_FEEDBACK_COOLDOWN_MINUTES} (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}, ${defaultFeedbackMinGap} between prompts). Use without \`on\` to change timing only.`],
         ["--json", "Machine-readable output."],
         OPT_HOME,
       ]),
       "",
       cmdBlock("Anti-fatigue rules", [
-        ["Random turns", `Prompts every ${DEFAULT_FEEDBACK_MIN_TURNS}-${DEFAULT_FEEDBACK_MAX_TURNS} random completed turns on Nexus Auto sessions (1: Good, 2: Bad, 0: Dismiss).`],
-        ["Hourly cap", `No cooldown between prompts until you answer ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} within --cooldown minutes (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}); no daily cap.`],
+        ["Random turns", `Prompts every ${DEFAULT_FEEDBACK_MIN_TURNS}-${DEFAULT_FEEDBACK_MAX_TURNS} random completed turns on Nexus Auto sessions (${FEEDBACK_CHOICES_SUMMARY}).`],
+        ["Prompt pacing", `At least --cooldown / ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} between prompts (default ${defaultFeedbackMinGap} at --cooldown ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}), shared across surveys, dismissals, and ratings.`],
+        ["Hourly cap", `Up to ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} answered ratings within --cooldown minutes (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}); no daily cap.`],
         ["Ignore backoff", `After ${DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK} ignored surveys in a row, pauses surveys for --cooldown minutes (resets immediately on /rate).`],
-        ["Daily /rate tip", `While feedback mode is on, Nexus Auto sessions also show a dismiss-only /rate good|bad tip at most once per day during a random 1-hour window (${formatRateTipWindowLabel()} local time; silence with NEXUS_RATE_REMINDER=0).`],
       ]),
       "",
       cmdBlock("Environment", [
@@ -597,6 +625,7 @@ export function printHelp(topic = "") {
       `  ${CLI_NAME} feedback --cooldown 90`,
       `  ${CLI_NAME} feedback status --json`,
       `  ${CLI_NAME} feedback off`,
+      `  ${CLI_NAME} feedback reset`,
     ),
     demo: demoHelpText(CLI_NAME, { deprecatedTopLevel: true }),
     uninstall: helpLines(
@@ -643,7 +672,7 @@ export function printHelp(topic = "") {
       ["models", "Alias for model list."],
       ["configure", "Set the provider (Fireworks or Microsoft Foundry)."],
       ["auto", "Customize the auto router: providers, and Anthropic and OpenAI keys."],
-      ["feedback", "Opt-in /rate feedback reminders for Claude Code."],
+      ["feedback", "Manage /rate feedback reminders for Claude Code."],
       ["update", "Update Nexus CLI."],
       ["upgrade", "Alias for update."],
       ["uninstall", "Remove Nexus CLI."],
@@ -1319,30 +1348,6 @@ function customConfigCtx(ctx, home, overrides = {}) {
 }
 
 /**
- * Harnesses whose backup is keyed to the config it was taken from (it records
- * that config's path), and whose `off` checks that, keeps edits made since
- * `on`, and removes only what Nexus wrote. Uninstall restores their
- * custom-path configs. It leaves every other custom-path config as it is and
- * names it in a note:
- * - Claude, Copilot CLI and the rest keep one backup per data dir, so `off`
- *   at a custom path could restore another config's snapshot over it, and
- *   their routed check can't tell a Nexus setup from the user's own.
- * - Codex uses a separate inventory because an inactive provider table
- *   or a missing config may still have a backup that needs restoring.
- * - OpenCode restores the snapshot taken at `on` without checking
- *   for later edits, which `nexus uninstall` must not discard unasked
- *   (`<harness> off --config-path` still restores it on request).
- * - Pi decides whether a `fireworks` settings file is Nexus's from one
- *   profile per HOME, so a hand-written custom file selecting Pi's own
- *   Fireworks provider would look routed while the default config is on,
- *   and `off` would overwrite its model choice with the default's.
- */
-const CUSTOM_PATH_RESTORE_HARNESSES = new Set([
-  HARNESS.HERMES,
-  HARNESS.FACTORY,
-]);
-
-/**
  * The non-default configs uninstall finds still routed: each one `on`
  * recorded or a backup names (lib/keys/sync.mjs, the same list key sync
  * re-points). `restore` holds the ones it restores; `leave` the ones it
@@ -1368,6 +1373,8 @@ async function customConfigsToRestore(ctx, home) {
       continue;
     }
     const restorable = CUSTOM_PATH_RESTORE_HARNESSES.has(entry.harnessId);
+    const hasConfigOverride = Object.keys(entry.overrides).some((field) => field !== "dataDir");
+    if (!restorable && !hasConfigOverride) continue;
     if (!restorable && await customConfigHasNonRegularFile(entry.overrides)) {
       leave.push({ ...entry, reason: "non-regular" });
       continue;
@@ -1375,13 +1382,95 @@ async function customConfigsToRestore(ctx, home) {
     // A deleted config reads as unrouted, but its backup may hold the only
     // copy of the original: `off` puts that back, or does nothing when there
     // is no backup, so a restorable harness's missing config goes to `off`.
-    if ((restorable && await customConfigMissing(entry.overrides))
-      || await customConfigRouted(getHarness(entry.harnessId), customConfigCtx(ctx, home, entry.overrides))) {
+    const entryCtx = customConfigCtx(ctx, home, entry.overrides);
+    // A re-pointed Pi Roam entry reads as unrouted, but `off` still takes it
+    // back by its backup, which uninstall then deletes.
+    if ((restorable && await customConfigMissing(entry.harnessId, entryCtx, entry.overrides))
+      || (entry.harnessId === HARNESS.FACTORY && await droidHasBackup(droidPathsFor(entryCtx)))
+      || (entry.harnessId === HARNESS.HERMES && await hermesHasBackup(hermesPathsFor(entryCtx)))
+      || (entry.harnessId === HARNESS.PI_ROAM && await piRoamHasBackup(piRoamPathsFor(entryCtx)))
+      || await customConfigRouted(getHarness(entry.harnessId), entryCtx)) {
       (restorable ? restore : leave).push(entry);
     }
   }
   const codex = await codexRecoveryInventory(home, harnesses.codex?.customPaths);
   return { restore, leave, codex };
+}
+
+function restorableConfigTarget(ctx, home, harnessId, overrides) {
+  const entryCtx = customConfigCtx(ctx, home, overrides);
+  if (harnessId === HARNESS.FACTORY) {
+    const paths = droidPathsFor(entryCtx);
+    return {
+      configPath: path.resolve(paths.settingsPath),
+      inspect: () => inspectDroidBackup(paths),
+    };
+  }
+  if (harnessId === HARNESS.PI_ROAM) {
+    const paths = piRoamPathsFor(entryCtx);
+    return {
+      configPath: path.resolve(paths.modelsPath),
+      inspect: () => inspectPiRoamBackup(paths),
+    };
+  }
+  if (harnessId === HARNESS.HERMES) {
+    const paths = hermesPathsFor(entryCtx);
+    return {
+      configPath: path.resolve(paths.configPath),
+      inspect: () => inspectHermesBackup(paths),
+    };
+  }
+  return null;
+}
+
+export async function dedupeRestoreJobs(
+  ctx,
+  home,
+  harnessId,
+  rawJobs,
+  { restorableHarnesses = CUSTOM_PATH_RESTORE_HARNESSES, configTarget = restorableConfigTarget } = {},
+) {
+  if (!restorableHarnesses.has(harnessId) || rawJobs.length <= 1) {
+    return rawJobs;
+  }
+  const entries = [];
+  const byConfig = new Map();
+  for (const overrides of rawJobs) {
+    const target = configTarget(ctx, home, harnessId, overrides);
+    if (!target) {
+      entries.push({ overrides });
+      continue;
+    }
+    const key = await canonicalConfigPath(target.configPath);
+    let group = byConfig.get(key);
+    if (!group) {
+      group = [];
+      byConfig.set(key, group);
+      entries.push({ group });
+    }
+    group.push({ overrides, target });
+  }
+  const planned = [];
+  for (const entry of entries) {
+    if (!entry.group) {
+      planned.push(entry.overrides);
+      continue;
+    }
+    const { group } = entry;
+    if (group.length === 1) {
+      planned.push(group[0].overrides);
+      continue;
+    }
+    let best = { ...group[0], rank: backupRank(await group[0].target.inspect()) };
+    for (let i = 1; i < group.length; i += 1) {
+      const candidate = { ...group[i], rank: backupRank(await group[i].target.inspect()) };
+      if (prefersBackupCandidate(candidate, best)) {
+        best = candidate;
+      }
+    }
+    planned.push(best.overrides);
+  }
+  return planned;
 }
 
 async function customConfigHasNonRegularFile(overrides) {
@@ -1394,8 +1483,9 @@ async function customConfigHasNonRegularFile(overrides) {
 }
 
 /** Whether a custom config's file is gone (a dangling link counts as gone). */
-async function customConfigMissing(overrides) {
-  const file = Object.values(overrides)[0];
+async function customConfigMissing(harnessId, entryCtx, overrides) {
+  const target = restorableConfigTarget(entryCtx, entryCtx.home, harnessId, overrides);
+  const file = target?.configPath ?? Object.entries(overrides).find(([field]) => field !== "dataDir")?.[1];
   if (typeof file !== "string") return false;
   return stat(file).then(() => false, (error) => error?.code === "ENOENT");
 }
@@ -1451,9 +1541,23 @@ function printCustomConfigsLeft(leave) {
  * one when `includeDefault`, then each custom one. Stops at the first
  * failure, so a backup still needed is never reported as done with.
  */
-async function restoreHarnessConfigs(ctx, home, harnessId, force, { quiet = false, includeDefault = true, customs = [] } = {}) {
+export async function restoreHarnessConfigs(
+  ctx,
+  home,
+  harnessId,
+  force,
+  { quiet = false, includeDefault = true, customs = [], restorableHarnesses = CUSTOM_PATH_RESTORE_HARNESSES } = {},
+) {
   let touched = false;
-  const jobs = [...(includeDefault ? [{}] : []), ...customs];
+  // Deduplicate by resolved config path before any `off` writes so a recorded
+  // `--data-dir` backup is used directly instead of stripping without it first.
+  const jobs = await dedupeRestoreJobs(
+    ctx,
+    home,
+    harnessId,
+    [...(includeDefault ? [{}] : []), ...customs],
+    { restorableHarnesses },
+  );
   for (const overrides of jobs) {
     const result = await restoreHarness(ctx, home, harnessId, force, { quiet, overrides });
     if (!result.ok) {
@@ -1698,7 +1802,11 @@ function printUninstallSummary({ offErrors, removalFailures }) {
  *
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
-export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallPaths, checkProcesses = assertWindowsUninstallSafe } = {}) {
+export async function runUninstallCommand(ctx, {
+  cleanupPaths = removeUninstallPaths,
+  checkProcesses = assertWindowsUninstallSafe,
+  ensureCursorStopped = cursorEnsureCursorStopped,
+} = {}) {
   const home = process.env.HOME ?? "";
   if (!home) {
     throw new Error("HOME is not set; uninstall requires HOME to be set.");
@@ -1755,7 +1863,9 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
         message: `Could not verify Codex recovery files. Check ${codex.failed.map(printable).join(", ")} and retry uninstall.`,
       } };
     }
-    return restoreHarnessConfigs(ctx, home, harnessId, force, {
+    // The default Cursor restore and custom window recovery share the same process check.
+    const restoreCtx = harnessId === HARNESS.CURSOR ? { ...ctx, ensureCursorStopped } : ctx;
+    return restoreHarnessConfigs(restoreCtx, home, harnessId, force, {
       ...opts,
       includeDefault: harnessId !== HARNESS.CODEX && defaultIds.includes(harnessId),
       customs: harnessId === HARNESS.CODEX ? codexJobs : customsFor(harnessId),
@@ -1769,6 +1879,8 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
   const removedHarnessDirs = new Set();
 
   const restoredLabels = [];
+  let pendingCursorLabel = "";
+  let restoredCursorDb = "";
 
   if (interactive) {
     if (harnessIds.length === 0 && !routingUnverified) {
@@ -1800,7 +1912,12 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
 
         if (result.ok) {
           const touched = result.outcome === "restored" || result.outcome === "stripped";
-          console.log(`    ${checkGlyph()} ${label}  ${touched ? "restored" : "wasn't connected"}`);
+          // A custom Cursor database may still be restored by owner recovery below.
+          if (harnessId === HARNESS.CURSOR && !touched) {
+            pendingCursorLabel = label;
+          } else {
+            console.log(`    ${checkGlyph()} ${label}  ${touched ? "restored" : "wasn't connected"}`);
+          }
           if (touched) {
             restoredLabels.push(adapter.label);
           }
@@ -1808,7 +1925,10 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
           // the backup only goes away once `off` has succeeded.
           const dir = HARNESS_DATA_DIR[harnessId];
           // Codex may still need its hooks backup in the final sweep below.
-          if (dir && !routingUnverified && harnessId !== HARNESS.CODEX) {
+          // Cursor's dir holds the home-level agent-window owner record and any
+          // custom database's pending snapshot: it is removed in the final
+          // sweep, after restorePendingCursorGrokByok has run.
+          if (dir && !routingUnverified && harnessId !== HARNESS.CODEX && harnessId !== HARNESS.CURSOR) {
             await removePath(path.join(home, dir));
             removedHarnessDirs.add(dir);
           }
@@ -1875,6 +1995,42 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     }
   }
 
+  // A pending agent-window snapshot may belong to a custom --db-path or
+  // --data-dir Cursor session that the default `off` above did not touch.
+  // Restore its owner before any data directory is deleted. This runs even
+  // when another harness failed to restore (uninstall still aborts below):
+  // putting the window back is a non-destructive restore of the user's own
+  // settings, and leaving it pending only hides the recovery. Skip it when
+  // Cursor itself already failed so one failure is not reported twice.
+  if (!offErrors.some((entry) => entry.harnessId === HARNESS.CURSOR)) {
+    let grokByok;
+    let restoreError = "";
+    try {
+      grokByok = await restorePendingCursorGrokByok({
+        home,
+        force: !interactive || Boolean(ctx.force),
+        ensureStopped: ensureCursorStopped,
+        onEditorRestored: (dbPath) => { restoredCursorDb = path.resolve(dbPath); },
+      });
+    } catch (error) {
+      grokByok = "unavailable";
+      restoreError = error?.message || "";
+    }
+    const failure = restoreError || grokByokRestoreFailure(grokByok);
+    if (failure) {
+      const adapter = getHarness(HARNESS.CURSOR);
+      offErrors.push({
+        harnessId: HARNESS.CURSOR,
+        label: adapter.label,
+        message: failure,
+      });
+    } else if (pendingCursorLabel) {
+      const touched = grokByok === "restored" || grokByok === "stripped";
+      console.log(`    ${checkGlyph()} ${pendingCursorLabel}  ${touched ? "restored" : "wasn't connected"}`);
+      if (touched) restoredLabels.push(getHarness(HARNESS.CURSOR).label);
+    }
+  }
+
   // A harness that failed to restore is still routed through Fireworks, and
   // its backup under ~/.nexus/<id> is the only way back. Stop before any
   // destructive cleanup so the backup, the config and the CLI survive for a
@@ -1886,7 +2042,10 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     process.exitCode = 1;
     return;
   }
-  printCustomConfigsLeft(customConfigsLeft);
+  printCustomConfigsLeft(customConfigsLeft.filter(({ harnessId, overrides }) => (
+    harnessId !== HARNESS.CURSOR || !restoredCursorDb || !overrides.dbPath
+      || path.resolve(overrides.dbPath) !== restoredCursorDb
+  )));
 
   // Codex off already restored or removed the owned picker. Sweeping it
   // again by filename would delete a user catalog it just restored.

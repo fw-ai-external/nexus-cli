@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { FIREWORKS_GATEWAY_URL as CLI_GATEWAY_URL } from "../../lib/fireworks/models.mjs";
+import { RESIDENCY_INFERENCE_ORIGINS } from "../../lib/fireworks/residency-regions.mjs";
 import { isAutoModelId } from "../../lib/fireworks/model-id.mjs";
 import { AUTO_INSTANT_MODEL_ID, AUTO_MODEL_ID, KNOWN_AUTO_MODEL_IDS, NEXUS_AUTO_MODEL_ID, NON_GATEWAY_AUTO_IDS } from "../../lib/fireworks/model-specs.mjs";
 import { harnessCommandEnv, resolveHarnessCommand } from "../../lib/harness/detect.mjs";
@@ -22,7 +23,7 @@ import {
 } from "../../lib/harnesses/claude/ultrafast-badge.mjs";
 import { NEXUS_OWNED_FILENAMES } from "../../lib/system/data-dir.mjs";
 import { FLAG_MAX_AGE_MS, boostsModel, formatRemaining } from "../../mods/ultrafast-fireworks/hooks/frames.mjs";
-import { FIREWORKS_GATEWAY_URL, WINDOWS_BARE as MOD_WINDOWS_BARE, WINDOWS_NODE_ENV_CLEAR as MOD_WINDOWS_NODE_ENV_CLEAR, fireworksKeyFromEnv, keyFromHelperOutput, nexusKeyHelperArgv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
+import { FIREWORKS_GATEWAY_URL, WINDOWS_BARE as MOD_WINDOWS_BARE, WINDOWS_NODE_ENV_CLEAR as MOD_WINDOWS_NODE_ENV_CLEAR, fireworksKeyFromEnv, hasConflictingApiKeyHelper, keyFromHelperOutput, nexusKeyHelperArgv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
 import { keyExportArgv } from "../../lib/cli/path.mjs";
 import { claudeKeyHelperCommand } from "../../lib/harnesses/claude/key-helper.mjs";
 import { WINDOWS_NODE_ENV_CLEAR, nodeFinderArgv } from "../../lib/system/node-finder.mjs";
@@ -33,7 +34,14 @@ import { feedbackStateLockPath, feedbackStatePath } from "../../lib/ratings/feed
 import { RATE_COMMAND_MARKER as CLI_RATE_COMMAND_MARKER, hasNexusRateHook as cliHasNexusRateHook, withClaudeRateHook } from "../../lib/harnesses/claude/rate-hook.mjs";
 import { CLAUDE_CODE_MODS_MIN_VERSION } from "../../lib/harnesses/claude/mods.mjs";
 import { compareVersions } from "../../lib/system/release-notes.mjs";
-import { normalizeSignalsGatewayUrl } from "../../lib/ratings/rate-core.mjs";
+import {
+  SESSION_ID_RE as CLI_SESSION_ID_RE,
+  USAGE_MESSAGE as CLI_RATE_USAGE_MESSAGE,
+  formatSubmitMessage as cliFormatSubmitMessage,
+  normalizeSignalsGatewayUrl,
+  parseRateArgs as cliParseRateArgs,
+  rateSession as cliRateSession,
+} from "../../lib/ratings/rate-core.mjs";
 import * as modFeedback from "../../mods/ultrafast-fireworks/hooks/feedback.mjs";
 import { isolatedProfileEnv, withTempHome } from "../helpers.mjs";
 import { MAX_MOD_VALIDATE_REPORT_BYTES, checkModValidateReport, runBoundedCommand } from "./validate-report.mjs";
@@ -121,8 +129,16 @@ describe("the banner mod's copies of CLI rules", () => {
     assert.ok(windows.startsWith(WINDOWS_NODE_ENV_CLEAR));
     for (const [apiKeyHelper, argv, why] of rows) {
       assert.deepEqual(nexusKeyHelperArgv({ apiKeyHelper }), argv, why);
-      if (argv) assert.equal(isNexusApiKeyHelper(apiKeyHelper), true, `${why}: the CLI counts it as Nexus's too`);
+      if (argv) {
+        assert.equal(isNexusApiKeyHelper(apiKeyHelper), true, `${why}: the CLI counts it as Nexus's too`);
+        assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper }), false, `${why}: not a conflicting helper`);
+      }
     }
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "" }), false);
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "/home/me/.local/bin/nexus --home /home/me key export --stored-only" }), false);
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "/home/me/.local/bin/fireconnect key export" }), false);
+    assert.equal(hasConflictingApiKeyHelper({ apiKeyHelper: "/usr/local/bin/my-key-helper" }), true);
+    assert.equal(isNexusApiKeyHelper("/usr/local/bin/my-key-helper"), false);
     assert.equal(nexusKeyHelperArgv(null), null);
     assert.equal(keyFromHelperOutput("fw_from_helper\n"), "fw_from_helper");
     assert.equal(keyFromHelperOutput("No Fireworks API key found."), "");
@@ -172,7 +188,7 @@ describe("the banner mod's copies of CLI rules", () => {
     }
   });
 
-  it("shares identical feedback-mode defaults, file paths, and decision rules with the CLI", () => {
+  it("shares identical feedback-mode defaults, file paths, and decision rules with the CLI", async () => {
     assert.equal(modFeedback.DEFAULT_FEEDBACK_COOLDOWN_MINUTES, cliFeedback.DEFAULT_FEEDBACK_COOLDOWN_MINUTES);
     assert.equal(modFeedback.MIN_FEEDBACK_COOLDOWN_MINUTES, cliFeedback.MIN_FEEDBACK_COOLDOWN_MINUTES);
     assert.equal(modFeedback.MAX_FEEDBACK_COOLDOWN_MINUTES, cliFeedback.MAX_FEEDBACK_COOLDOWN_MINUTES);
@@ -180,16 +196,33 @@ describe("the banner mod's copies of CLI rules", () => {
     assert.equal(modFeedback.DEFAULT_FEEDBACK_MAX_TURNS, cliFeedback.DEFAULT_FEEDBACK_MAX_TURNS);
     assert.equal(modFeedback.DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW, cliFeedback.DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW);
     assert.equal(modFeedback.DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK, cliFeedback.DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK);
-    assert.equal(modFeedback.DEFAULT_RATE_TIP_WINDOW_START_HOUR, cliFeedback.DEFAULT_RATE_TIP_WINDOW_START_HOUR);
-    assert.equal(modFeedback.DEFAULT_RATE_TIP_WINDOW_END_HOUR, cliFeedback.DEFAULT_RATE_TIP_WINDOW_END_HOUR);
-    assert.equal(modFeedback.DEFAULT_RATE_TIP_MIN_TURNS, cliFeedback.DEFAULT_RATE_TIP_MIN_TURNS);
     assert.equal(modFeedback.FEEDBACK_SESSION_TTL_MS, cliFeedback.FEEDBACK_SESSION_TTL_MS);
     assert.equal(modFeedback.FEEDBACK_MAX_RETAINED_SESSIONS, cliFeedback.FEEDBACK_MAX_RETAINED_SESSIONS);
-    assert.equal(modFeedback.FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS, cliFeedback.FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
     assert.equal(modFeedback.FEEDBACK_BANNER_HEADLINE, cliFeedback.FEEDBACK_BANNER_HEADLINE);
-    assert.equal(modFeedback.FEEDBACK_RATE_TIP_HEADLINE, cliFeedback.FEEDBACK_RATE_TIP_HEADLINE);
-    assert.equal(modFeedback.FEEDBACK_RATE_TIP_COMPACT, cliFeedback.FEEDBACK_RATE_TIP_COMPACT);
     assert.equal(modFeedback.FEEDBACK_PROMPT_HINT, cliFeedback.FEEDBACK_PROMPT_HINT);
+    const modWideRemindHint = modFeedback.resolveFeedbackActionHint({
+      status: "remind",
+      maxRows: 4,
+      columns: 80,
+    });
+    for (const phrase of ["press 1/2/0", "or click", "$0 tokens"]) {
+      assert.ok(modWideRemindHint.includes(phrase), `mod wide remind hint missing "${phrase}": ${modWideRemindHint}`);
+      assert.ok(cliFeedback.FEEDBACK_CHOICES_SUMMARY.includes(phrase), `CLI choices summary missing "${phrase}": ${cliFeedback.FEEDBACK_CHOICES_SUMMARY}`);
+    }
+    assert.ok(
+      cliFeedback.FEEDBACK_CHOICES_SUMMARY.includes("on empty prompt"),
+      `CLI choices summary missing "on empty prompt": ${cliFeedback.FEEDBACK_CHOICES_SUMMARY}`,
+    );
+    const modWideDraftRemindHint = modFeedback.resolveFeedbackActionHint({
+      status: "remind",
+      maxRows: 4,
+      columns: 80,
+      hasDraft: true,
+    });
+    for (const phrase of ["click", "$0 tokens"]) {
+      assert.ok(modWideDraftRemindHint.includes(phrase), `mod draft remind hint missing "${phrase}": ${modWideDraftRemindHint}`);
+    }
+    assert.doesNotMatch(modWideDraftRemindHint, /1\/2\/0|press|key/i);
     assert.equal(modFeedback.MAX_FEEDBACK_CONFIG_BYTES, GLOBAL_CONFIG_MAX_BYTES);
     assert.equal(
       path.join("/home/example", modFeedback.FEEDBACK_STATE_FILE),
@@ -222,33 +255,6 @@ describe("the banner mod's copies of CLI rules", () => {
         cliFeedback.pickFeedbackTurnTarget({ random: () => r }),
         `random=${r}`,
       );
-      assert.equal(
-        modFeedback.pickRateTipWindowHour({ random: () => r }),
-        cliFeedback.pickRateTipWindowHour({ random: () => r }),
-        `windowHour random=${r}`,
-      );
-    }
-    for (const dayStr of [
-      "",
-      "2026-06-15",
-      "2026-6-15",
-      "2026/06/15",
-      "abcd-ef-gh",
-      "2026-04-16\n",
-      "2026-04-16\r\n",
-      "2026-04-16\r",
-      "2026-04-16\u2028",
-      null,
-      42,
-    ]) {
-      assert.equal(modFeedback.isValidLocalDayKey(dayStr), cliFeedback.isValidLocalDayKey(dayStr), `day=${String(dayStr)}`);
-    }
-    for (const h of [-1, 0, 8, 9, 13, 17, 18, 23, 9.5, Number.NaN, "10"]) {
-      assert.equal(modFeedback.isValidRateTipWindowHour(h), cliFeedback.isValidRateTipWindowHour(h), `hour=${String(h)}`);
-    }
-    for (const ts of [Date.parse("2026-01-01T00:00:00Z"), Date.parse("2026-06-15T18:00:00Z"), Number.NaN]) {
-      assert.equal(modFeedback.localDayKeyFromMs(ts), cliFeedback.localDayKeyFromMs(ts), `day ts=${String(ts)}`);
-      assert.equal(modFeedback.localHourFromMs(ts), cliFeedback.localHourFromMs(ts), `hour ts=${String(ts)}`);
     }
     assert.equal(
       modFeedback.pickFeedbackTurnTarget({ minTurns: 3, maxTurns: 3, random: () => 0.5 }),
@@ -318,30 +324,164 @@ describe("the banner mod's copies of CLI rules", () => {
         url || "(default)",
       );
     }
+
+    for (const origin of Object.values(RESIDENCY_INFERENCE_ORIGINS)) {
+      assert.equal(modFeedback.normalizeFeedbackPolicyGatewayUrl(origin), CLI_GATEWAY_URL, origin);
+    }
+    assert.equal(
+      modFeedback.normalizeFeedbackPolicyGatewayUrl("https://eu.api.fireworks.ai/"),
+      "https://eu.api.fireworks.ai",
+    );
+
+    for (const [windowMs, answersPerWindow] of [
+      [0, 3],
+      [60_000, 3],
+      [30 * 60_000, 3],
+      [60 * 60_000, 3],
+      [120 * 60_000, 3],
+      [60 * 60_000, 4],
+      [60 * 60_000, 0],
+    ]) {
+      assert.equal(
+        modFeedback.computeFeedbackMinGapMs({ windowMs, answersPerWindow }),
+        cliFeedback.computeFeedbackMinGapMs({ windowMs, answersPerWindow }),
+        `minGap(${windowMs}, ${answersPerWindow})`,
+      );
+    }
+
+    assert.equal(modFeedback.RATE_USAGE_MESSAGE, CLI_RATE_USAGE_MESSAGE);
+    const overLimitAscii = `good ${"a".repeat(5000)}`;
+    const overLimitMultibyte = `bad ${"火".repeat(1400)} ${"🚀".repeat(500)}`;
+    const controlReason = "good fast\x00and\x07clean\nline2\tindented";
+    for (const rawArgs of [
+      undefined,
+      null,
+      "",
+      "   ",
+      "good",
+      "GOOD",
+      "bad",
+      "BAD",
+      "maybe",
+      "goodness",
+      "good fast and accurate",
+      "bad   multi\nline\treason  ",
+      controlReason,
+      overLimitAscii,
+      overLimitMultibyte,
+    ]) {
+      assert.deepEqual(
+        modFeedback.parseRateArgs(rawArgs),
+        cliParseRateArgs(rawArgs),
+        `parseRateArgs(${String(rawArgs).slice(0, 40)})`,
+      );
+    }
+
+    for (const result of [
+      { ok: true, status: 200, reasonRecorded: false, reasonUnsupported: false },
+      { ok: true, status: 200, reasonRecorded: true, reasonUnsupported: false },
+      { ok: true, status: 200, reasonRecorded: false, reasonUnsupported: true },
+      { ok: true, status: 409, reasonRecorded: false, reasonUnsupported: false },
+      { ok: false, reason: "invalid-gateway", status: 0 },
+      { ok: false, reason: "rejected", status: 401 },
+      { ok: false, reason: "forbidden", status: 403 },
+      { ok: false, reason: "http", status: 404 },
+      { ok: false, reason: "http", status: 429 },
+      { ok: false, reason: "http", status: 500 },
+      { ok: false, reason: "timeout", status: 0 },
+      { ok: false, reason: "network", status: 0 },
+    ]) {
+      assert.equal(
+        modFeedback.formatRateCommandSubmitMessage(result),
+        cliFormatSubmitMessage(result),
+        `formatRateCommandSubmitMessage(${JSON.stringify(result)})`,
+      );
+    }
+
+    for (const sessionId of [
+      undefined,
+      null,
+      42,
+      "",
+      "   ",
+      "a",
+      "sess-1",
+      "session_01.ab:cd-ef",
+      "A".repeat(128),
+      "A".repeat(129),
+      "-leading-dash",
+      ".leading-dot",
+      "has space",
+      "has/slash",
+      "has\nnewline",
+      " sess-1 ",
+    ]) {
+      const expected = typeof sessionId === "string" && CLI_SESSION_ID_RE.test(sessionId);
+      assert.equal(
+        modFeedback.isValidRateSessionId(sessionId),
+        expected,
+        `isValidRateSessionId(${JSON.stringify(sessionId)})`,
+      );
+    }
+
+    const missingKeyRes = await cliRateSession({
+      args: "good",
+      sessionId: "sess-parity",
+      apiKey: "",
+      env: {},
+    });
+    assert.equal(modFeedback.formatRateCommandKeyError(""), missingKeyRes.message);
+    assert.equal(
+      modFeedback.formatRateCommandSubmitMessage({ ok: false, reason: "missing-key", status: 0 }),
+      missingKeyRes.message,
+    );
+
+    const offlineVerifyRes = await cliRateSession({
+      args: "good",
+      sessionId: "sess-parity",
+      apiKey: "fw_test_parity",
+      fetchFn: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      env: {},
+    });
+    assert.equal(
+      modFeedback.formatRateCommandSubmitMessage({ ok: false, reason: "network", stage: "verify", status: 0 }),
+      offlineVerifyRes.message,
+    );
+
+    const rejectedVerifyRes = await cliRateSession({
+      args: "good",
+      sessionId: "sess-parity",
+      apiKey: "fw_test_parity",
+      fetchFn: async () => ({ ok: false, status: 401, headers: new Headers() }),
+      env: {},
+    });
+    assert.equal(
+      modFeedback.formatRateCommandSubmitMessage({ ok: false, reason: "rejected", stage: "verify", status: 401 }),
+      rejectedVerifyRes.message,
+    );
   });
 
   it("matches CLI active-nudge decisions across gates, rated/repeat sessions, window & day rollover, clock skew, and malformed state", () => {
     const now = Date.parse("2026-06-15T18:00:00Z");
     const dayMs = 24 * 60 * 60 * 1000;
     const onSettings = { enabled: true, cooldownMinutes: 60 };
-    const threeRated = [now - 30 * 60_000, now - 20 * 60_000, now - 10 * 60_000];
-    const fourRated = [now - 35 * 60_000, ...threeRated];
-    const fiveRated = [now - 45 * 60_000, ...fourRated];
+    const twoRated = [now - 45 * 60_000, now - 25 * 60_000];
+    const threeRated = [now - 45 * 60_000, now - 35 * 60_000, now - 25 * 60_000];
+    const fourRated = [now - 55 * 60_000, ...threeRated];
     const midnightBase = Date.parse("2026-06-15T23:45:00Z");
-    const midnightFour = [
+    const midnightThree = [
       midnightBase,
       midnightBase + 3 * 60_000,
       midnightBase + 6 * 60_000,
-      midnightBase + 10 * 60_000,
     ];
-    const sameDayEight = [
+    const sameDaySix = [
       now - 120 * 60_000,
-      now - 110 * 60_000,
       now - 100 * 60_000,
-      now - 90 * 60_000,
-      now - 30 * 60_000,
-      now - 20 * 60_000,
-      now - 10 * 60_000,
+      now - 80 * 60_000,
+      now - 45 * 60_000,
+      now - 25 * 60_000,
       now - 5 * 60_000,
     ];
 
@@ -357,15 +497,14 @@ describe("the banner mod's copies of CLI rules", () => {
       ["NaN turns", { settings: onSettings, state: null, sessionId: "s1", isAutoSession: true, completedTurns: Number.NaN, minTurns: 2 }, "below-min-turns"],
       ["eligible baseline", { settings: onSettings, state: null, sessionId: "s1", isAutoSession: true, completedTurns: 3, minTurns: 3 }, "eligible"],
       [
-        "rated session remains eligible below window cap",
+        "rated session remains eligible below window cap once min-gap has elapsed",
         {
           settings: onSettings,
           state: {
-            ratedTimestamps: threeRated,
+            ratedTimestamps: twoRated,
             consecutiveIgnored: 0,
             backoffUntil: 0,
-            lastRateTipAt: 0,
-            sessions: { s1: { nudgedAt: now - 12 * 60_000, ratedAt: now - 10 * 60_000, grade: "good" } },
+            sessions: { s1: { nudgedAt: now - 26 * 60_000, ratedAt: now - 25 * 60_000, grade: "good" } },
           },
           sessionId: "s1",
           isAutoSession: true,
@@ -375,14 +514,47 @@ describe("the banner mod's copies of CLI rules", () => {
         "eligible",
       ],
       [
-        "repeat nudged session remains eligible before ignore streak cap",
+        "recent rating within min-gap defers next survey",
+        {
+          settings: onSettings,
+          state: {
+            ratedTimestamps: [now - 10 * 60_000],
+            consecutiveIgnored: 0,
+            backoffUntil: 0,
+            sessions: {},
+          },
+          sessionId: "s1",
+          isAutoSession: true,
+          completedTurns: 3,
+          minTurns: 2,
+        },
+        "min-gap",
+      ],
+      [
+        "repeat nudged session remains eligible before ignore streak cap once min-gap has elapsed",
         {
           settings: onSettings,
           state: {
             ratedTimestamps: [],
             consecutiveIgnored: 2,
             backoffUntil: 0,
-            lastRateTipAt: 0,
+            sessions: { s1: { nudgedAt: now - 20 * 60_000, ratedAt: 0, grade: "" } },
+          },
+          sessionId: "s1",
+          isAutoSession: true,
+          completedTurns: 3,
+          minTurns: 2,
+        },
+        "eligible",
+      ],
+      [
+        "legacy session nudgedAt within min-gap paces next survey",
+        {
+          settings: onSettings,
+          state: {
+            ratedTimestamps: [],
+            consecutiveIgnored: 2,
+            backoffUntil: 0,
             sessions: { s1: { nudgedAt: now - 5 * 60_000, ratedAt: 0, grade: "" } },
           },
           sessionId: "s1",
@@ -390,13 +562,69 @@ describe("the banner mod's copies of CLI rules", () => {
           completedTurns: 3,
           minTurns: 2,
         },
+        "min-gap",
+      ],
+      [
+        "future lastNudgedAt beyond 24h skew self-heals and falls back to valid ratedTimestamps",
+        {
+          settings: onSettings,
+          state: {
+            ratedTimestamps: [now - 5 * 60_000],
+            consecutiveIgnored: 0,
+            backoffUntil: 0,
+            lastNudgedAt: now + dayMs + 1,
+            sessions: {},
+          },
+          sessionId: "s1",
+          isAutoSession: true,
+          completedTurns: 3,
+          minTurns: 2,
+        },
+        "min-gap",
+      ],
+      [
+        "legacy >24h future-skewed session nudgedAt does not mask a valid recent session nudge",
+        {
+          settings: onSettings,
+          state: {
+            ratedTimestamps: [],
+            consecutiveIgnored: 0,
+            backoffUntil: 0,
+            sessions: {
+              sSkewed: { nudgedAt: now + dayMs + 1, ratedAt: 0, grade: "" },
+              sRecent: { nudgedAt: now - 60_000, ratedAt: 0, grade: "" },
+            },
+          },
+          sessionId: "s1",
+          isAutoSession: true,
+          completedTurns: 3,
+          minTurns: 2,
+        },
+        "min-gap",
+      ],
+      [
+        "future lastNudgedAt beyond 24h skew with no other recent activity self-heals to eligible",
+        {
+          settings: onSettings,
+          state: {
+            ratedTimestamps: [],
+            consecutiveIgnored: 0,
+            backoffUntil: 0,
+            lastNudgedAt: now + dayMs + 1,
+            sessions: {},
+          },
+          sessionId: "s1",
+          isAutoSession: true,
+          completedTurns: 3,
+          minTurns: 2,
+        },
         "eligible",
       ],
       [
-        "window cap at 4 ratings",
+        "window cap at 3 ratings",
         {
           settings: onSettings,
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: threeRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -408,7 +636,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "answersPerWindow=0 with empty history enters cooldown without NaN",
         {
           settings: onSettings,
-          state: { ratedTimestamps: [], consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: [], consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -421,7 +649,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "answersPerWindow=0 with recent rating enters cooldown without NaN",
         {
           settings: onSettings,
-          state: { ratedTimestamps: [now - 10_000], consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: [now - 10_000], consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -431,10 +659,10 @@ describe("the banner mod's copies of CLI rules", () => {
         "cooldown",
       ],
       [
-        "window cap with 5 ratings uses 4th-most-recent cutoff",
+        "window cap with 4 ratings uses 3rd-most-recent cutoff",
         {
           settings: onSettings,
-          state: { ratedTimestamps: fiveRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -446,7 +674,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "shorter cooldown window reopens eligibility",
         {
           settings: { enabled: true, cooldownMinutes: 25 },
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: threeRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -458,7 +686,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "env cooldown override tightens window",
         {
           settings: onSettings,
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: threeRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -471,7 +699,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "env cooldown override widens window",
         {
           settings: { enabled: true, cooldownMinutes: 25 },
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: threeRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
@@ -484,12 +712,12 @@ describe("the banner mod's copies of CLI rules", () => {
         "window rollover 1ms before expiry stays in cooldown",
         {
           settings: onSettings,
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: threeRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
           minTurns: 2,
-          now: fourRated[0] + 60 * 60_000 - 1,
+          now: threeRated[0] + 60 * 60_000 - 1,
         },
         "cooldown",
       ],
@@ -497,12 +725,12 @@ describe("the banner mod's copies of CLI rules", () => {
         "window rollover at exact expiry reopens",
         {
           settings: onSettings,
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: threeRated, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s1",
           isAutoSession: true,
           completedTurns: 3,
           minTurns: 2,
-          now: fourRated[0] + 60 * 60_000,
+          now: threeRated[0] + 60 * 60_000,
         },
         "eligible",
       ],
@@ -510,7 +738,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "day rollover across UTC midnight still enforces rolling window",
         {
           settings: onSettings,
-          state: { ratedTimestamps: midnightFour, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: midnightThree, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s-midnight",
           isAutoSession: true,
           completedTurns: 3,
@@ -523,7 +751,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "day rollover opens once rolling window ages past midnight",
         {
           settings: onSettings,
-          state: { ratedTimestamps: midnightFour, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: midnightThree, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s-midnight",
           isAutoSession: true,
           completedTurns: 3,
@@ -536,7 +764,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "no daily cap when earlier same-day window has aged out",
         {
           settings: onSettings,
-          state: { ratedTimestamps: sameDayEight.slice(0, 7), consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: sameDaySix.slice(0, 5), consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s-day",
           isAutoSession: true,
           completedTurns: 3,
@@ -545,10 +773,10 @@ describe("the banner mod's copies of CLI rules", () => {
         "eligible",
       ],
       [
-        "second rolling window on same day caps at 4 recent ratings",
+        "second rolling window on same day caps at 3 recent ratings",
         {
           settings: onSettings,
-          state: { ratedTimestamps: sameDayEight, consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: sameDaySix, consecutiveIgnored: 0, backoffUntil: 0, sessions: {} },
           sessionId: "s-day",
           isAutoSession: true,
           completedTurns: 3,
@@ -560,7 +788,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "active ignore backoff blocks",
         {
           settings: onSettings,
-          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now + 20 * 60_000, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now + 20 * 60_000, sessions: {} },
           sessionId: "s4",
           isAutoSession: true,
           completedTurns: 3,
@@ -572,7 +800,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "ignore backoff takes precedence over rolling cooldown",
         {
           settings: onSettings,
-          state: { ratedTimestamps: fourRated, consecutiveIgnored: 3, backoffUntil: now + 20 * 60_000, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: fourRated, consecutiveIgnored: 3, backoffUntil: now + 20 * 60_000, sessions: {} },
           sessionId: "s4",
           isAutoSession: true,
           completedTurns: 3,
@@ -584,7 +812,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "ignore backoff expires at exact boundary",
         {
           settings: onSettings,
-          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now, sessions: {} },
           sessionId: "s4",
           isAutoSession: true,
           completedTurns: 3,
@@ -600,7 +828,6 @@ describe("the banner mod's copies of CLI rules", () => {
             ratedTimestamps: [now + 10_000, now + 20_000, now + 30_000, now + dayMs],
             consecutiveIgnored: 0,
             backoffUntil: 0,
-            lastRateTipAt: 0,
             sessions: {},
           },
           sessionId: "s-skew",
@@ -618,7 +845,6 @@ describe("the banner mod's copies of CLI rules", () => {
             ratedTimestamps: [now + dayMs + 1, now + dayMs + 2, now + dayMs + 3, now + dayMs + 4],
             consecutiveIgnored: 0,
             backoffUntil: 0,
-            lastRateTipAt: 0,
             sessions: {},
           },
           sessionId: "s-skew",
@@ -632,7 +858,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "clock skew: backoff at exact 24h boundary remains active",
         {
           settings: onSettings,
-          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now + dayMs, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now + dayMs, sessions: {} },
           sessionId: "s-skew",
           isAutoSession: true,
           completedTurns: 3,
@@ -644,7 +870,7 @@ describe("the banner mod's copies of CLI rules", () => {
         "clock skew: backoff past 24h self-heals to eligible",
         {
           settings: onSettings,
-          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now + dayMs + 1, lastRateTipAt: 0, sessions: {} },
+          state: { ratedTimestamps: [], consecutiveIgnored: 3, backoffUntil: now + dayMs + 1, sessions: {} },
           sessionId: "s-skew",
           isAutoSession: true,
           completedTurns: 3,
@@ -665,7 +891,6 @@ describe("the banner mod's copies of CLI rules", () => {
             ratedTimestamps: [null, -5, 0, Number.NaN, Number.POSITIVE_INFINITY, "123", ...fourRated],
             consecutiveIgnored: "nan",
             backoffUntil: -100,
-            lastRateTipAt: "bad",
             sessions: ["bad"],
           },
           sessionId: "s1",
@@ -686,7 +911,7 @@ describe("the banner mod's copies of CLI rules", () => {
     }
   });
 
-  it("matches CLI state normalization, transitions, pruning, and rate-tip decisions", () => {
+  it("matches CLI state normalization, transitions, and pruning", () => {
     const now = Date.parse("2026-06-15T18:00:00Z");
     const dayMs = 24 * 60 * 60 * 1000;
     const ttlMs = cliFeedback.FEEDBACK_SESSION_TTL_MS;
@@ -706,30 +931,21 @@ describe("the banner mod's copies of CLI rules", () => {
         ratedTimestamps: "bad",
         consecutiveIgnored: -3,
         backoffUntil: Number.NaN,
-        lastRateTipAt: Number.POSITIVE_INFINITY,
-        lastRateTipDay: "bad-day",
-        rateTipWindowDay: "2026-06-15",
-        rateTipWindowHour: 8,
+        lastNudgedAt: Number.POSITIVE_INFINITY,
         sessions: [],
       },
       {
         ratedTimestamps: [],
         consecutiveIgnored: 0,
         backoffUntil: 0,
-        lastRateTipAt: 0,
-        lastRateTipDay: "2026-06-15",
-        rateTipWindowDay: "bad",
-        rateTipWindowHour: 13,
+        lastNudgedAt: 0,
         sessions: {},
       },
       {
         ratedTimestamps: [null, -5, 0, Number.NaN, Number.POSITIVE_INFINITY, "100", now - 10.7, now - 50.2],
         consecutiveIgnored: 2.9,
         backoffUntil: 1000.8,
-        lastRateTipAt: 2000.4,
-        lastRateTipDay: "2026-06-14",
-        rateTipWindowDay: "2026-06-15",
-        rateTipWindowHour: 14,
+        lastNudgedAt: 2000.4,
         sessions: {
           "": { nudgedAt: now, ratedAt: 0, grade: "" },
           badNull: null,
@@ -739,20 +955,8 @@ describe("the banner mod's copies of CLI rules", () => {
           badGrade: { nudgedAt: now, ratedAt: 0, grade: "meh" },
         },
       },
-      { ratedTimestamps: [...oversizedTimestamps].reverse(), consecutiveIgnored: 1, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
-      { ratedTimestamps: [], consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: now - 30_000, sessions: {} },
-      {
-        ratedTimestamps: [],
-        consecutiveIgnored: 0,
-        backoffUntil: 0,
-        lastRateTipAt: now,
-        lastRateTipDay: "2026-06-16",
-        rateTipShownDays: ["bad", "2026-06-15", "2026-06-16", "2026-06-15"],
-        rateTipWindowDay: "2026-06-16",
-        rateTipWindowHour: 10,
-        rateTipWindows: [null, { day: "bad", hour: 13 }, { day: "2026-06-15", hour: 13 }, { day: "2026-06-16", hour: 8 }],
-        sessions: {},
-      },
+      { ratedTimestamps: [...oversizedTimestamps].reverse(), consecutiveIgnored: 1, backoffUntil: 0, lastNudgedAt: 0, sessions: {} },
+      { ratedTimestamps: [], consecutiveIgnored: 0, backoffUntil: 0, sessions: { s1: { nudgedAt: now - 30_000, ratedAt: 0, grade: "" } } },
     ];
     for (const raw of malformedStates) {
       assert.deepEqual(
@@ -793,7 +997,6 @@ describe("the banner mod's copies of CLI rules", () => {
       ratedTimestamps: oversizedTimestamps,
       consecutiveIgnored: 0,
       backoffUntil: 0,
-      lastRateTipAt: 0,
       sessions: {},
     };
     const ratedCapped = cliFeedback.applySessionRated(cappedTimestampsState, { sessionId: "cap", grade: "good", now });
@@ -814,7 +1017,6 @@ describe("the banner mod's copies of CLI rules", () => {
       ],
       consecutiveIgnored: 0,
       backoffUntil: 0,
-      lastRateTipAt: now - 30 * 60_000,
       sessions: {
         expired: { nudgedAt: now - ttlMs - 1, ratedAt: 0, grade: "" },
         s1: { nudgedAt: now - 60_000, ratedAt: now - 50_000, grade: "good" },
@@ -828,12 +1030,34 @@ describe("the banner mod's copies of CLI rules", () => {
     assert.equal(nudged1.sessions.s1.ratedAt, now - 50_000);
     assert.deepEqual(nudged1.ratedTimestamps, [now - dayMs, now - 10_000, now + dayMs]);
 
+    const dismissedAfk = cliFeedback.applyFeedbackDismissed(nudged1, { now: now + 15 * 60_000 });
+    assert.deepEqual(modFeedback.applyFeedbackDismissed(nudged1, { now: now + 15 * 60_000 }), dismissedAfk);
+    assert.equal(dismissedAfk.lastNudgedAt, now + 15 * 60_000);
+    assert.equal(dismissedAfk.consecutiveIgnored, 1);
+    assert.equal(dismissedAfk.backoffUntil, 0);
+
+    const dismissedSkewed = cliFeedback.applyFeedbackDismissed(
+      { ...nudged1, lastNudgedAt: now + dayMs + 1 },
+      { now },
+    );
+    assert.deepEqual(
+      modFeedback.applyFeedbackDismissed({ ...nudged1, lastNudgedAt: now + dayMs + 1 }, { now }),
+      dismissedSkewed,
+    );
+    assert.equal(dismissedSkewed.lastNudgedAt, now);
+
     const nudged2 = cliFeedback.applyActiveFeedbackNudge(nudged1, { sessionId: "s1", now: now + 1_000, cooldownMinutes: 0 });
     assert.deepEqual(modFeedback.applyActiveFeedbackNudge(nudged1, { sessionId: "s1", now: now + 1_000, cooldownMinutes: 0 }), nudged2);
     const nudged3 = cliFeedback.applyActiveFeedbackNudge(nudged2, { sessionId: "s2", now: now + 2_000, cooldownMinutes: 30 });
     assert.deepEqual(modFeedback.applyActiveFeedbackNudge(nudged2, { sessionId: "s2", now: now + 2_000, cooldownMinutes: 30 }), nudged3);
     assert.equal(nudged3.consecutiveIgnored, 3);
     assert.equal(nudged3.backoffUntil, now + 2_000 + 30 * 60_000);
+
+    const dismissedBackedOff = cliFeedback.applyFeedbackDismissed(nudged3, { now: now + 10 * 60_000 });
+    assert.deepEqual(modFeedback.applyFeedbackDismissed(nudged3, { now: now + 10 * 60_000 }), dismissedBackedOff);
+    assert.equal(dismissedBackedOff.consecutiveIgnored, 3);
+    assert.equal(dismissedBackedOff.backoffUntil, nudged3.backoffUntil);
+    assert.equal(dismissedBackedOff.lastNudgedAt, now + 10 * 60_000);
 
     const afterBackoffExpiry = cliFeedback.applyActiveFeedbackNudge(nudged3, {
       sessionId: "s3",
@@ -906,83 +1130,10 @@ describe("the banner mod's copies of CLI rules", () => {
       modFeedback.applyActiveFeedbackNudge("corrupt", { sessionId: "s1", now, cooldownMinutes: 60 }),
       cliFeedback.applyActiveFeedbackNudge("corrupt", { sessionId: "s1", now, cooldownMinutes: 60 }),
     );
-
-    const day1 = "2026-06-15";
-    const day2 = "2026-06-16";
-    const onSettings = { enabled: true, cooldownMinutes: 60 };
-    const offSettings = { enabled: false, cooldownMinutes: 60 };
-
-    const tipBaseState = { ...historyState, lastRateTipAt: 0 };
-    const assigned1 = cliFeedback.assignDailyRateTipWindow(tipBaseState, { localDay: day1, random: () => 0.5 });
     assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow(tipBaseState, { localDay: day1, random: () => 0.5 }),
-      assigned1,
+      modFeedback.applyFeedbackDismissed("corrupt", { now }),
+      cliFeedback.applyFeedbackDismissed("corrupt", { now }),
     );
-    assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow(historyState, { localDay: day1, random: () => 0.5 }),
-      cliFeedback.assignDailyRateTipWindow(historyState, { localDay: day1, random: () => 0.5 }),
-    );
-    assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day1, random: () => 0 }),
-      cliFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day1, random: () => 0 }),
-    );
-    assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day2, random: () => 0 }),
-      cliFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day2, random: () => 0 }),
-    );
-    assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow("corrupt", { localDay: day1, random: () => 0.25 }),
-      cliFeedback.assignDailyRateTipWindow("corrupt", { localDay: day1, random: () => 0.25 }),
-    );
-    assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow(historyState, { localDay: "bad-day", random: () => 0.25 }),
-      cliFeedback.assignDailyRateTipWindow(historyState, { localDay: "bad-day", random: () => 0.25 }),
-    );
-
-    const tipped = cliFeedback.applyRateTipShown(assigned1.state, { now, localDay: day1 });
-    assert.deepEqual(modFeedback.applyRateTipShown(assigned1.state, { now, localDay: day1 }), tipped);
-    assert.deepEqual(modFeedback.applyRateTipShown("corrupt", { now, localDay: day1 }), cliFeedback.applyRateTipShown("corrupt", { now, localDay: day1 }));
-
-    const nextDayAssigned = cliFeedback.assignDailyRateTipWindow(tipped, { localDay: day2, random: () => 0 }).state;
-    const bothDaysTipped = cliFeedback.applyRateTipShown(nextDayAssigned, { now: now + dayMs, localDay: day2 });
-    assert.deepEqual(
-      modFeedback.assignDailyRateTipWindow(bothDaysTipped, { localDay: day1, windowHour: 17 }),
-      cliFeedback.assignDailyRateTipWindow(bothDaysTipped, { localDay: day1, windowHour: 17 }),
-    );
-    const localTodayMs = new Date(2026, 5, 15, 10, 0, 0, 0).getTime();
-    const legacySameDay = { lastRateTipAt: localTodayMs, rateTipWindowDay: day1, rateTipWindowHour: 13 };
-
-    const tipCases = [
-      ["disabled explicit", { settings: offSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "disabled"],
-      ["disabled omitted settings", { state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "disabled"],
-      ["disabled malformed settings", { settings: "bad", state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "disabled"],
-      ["silenced reminder", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13, env: { NEXUS_RATE_REMINDER: "0" } }, "silenced"],
-      ["silenced ratings", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13, env: { NEXUS_RATINGS: "0" } }, "silenced"],
-      ["not auto", { settings: onSettings, state: assigned1.state, isAutoSession: false, completedTurns: 1, localDay: day1, localHour: 13 }, "not-auto"],
-      ["below min turns", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 0, localDay: day1, localHour: 13 }, "below-min-turns"],
-      ["NaN turns", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: Number.NaN, localDay: day1, localHour: 13 }, "below-min-turns"],
-      ["unassigned empty state", { settings: onSettings, state: null, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "outside-window"],
-      ["malformed state", { settings: onSettings, state: "corrupt", isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "outside-window"],
-      ["before 9am", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 8 }, "outside-window"],
-      ["at 6pm", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 18 }, "outside-window"],
-      ["wrong hour same day", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 14 }, "outside-window"],
-      ["stale window day", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day2, localHour: 13 }, "outside-window"],
-      ["invalid day key", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: "bad", localHour: 13 }, "outside-window"],
-      ["eligible in assigned hour", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "eligible"],
-      ["already shown today", { settings: onSettings, state: tipped, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "shown-today"],
-      ["shown today blocks other hour too", { settings: onSettings, state: tipped, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 9 }, "shown-today"],
-      ["legacy same-day lastRateTipAt", { settings: onSettings, state: legacySameDay, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "shown-today"],
-      ["revisited earlier shown day", { settings: onSettings, state: bothDaysTipped, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "shown-today"],
-      ["next day outside new window", { settings: onSettings, state: nextDayAssigned, isAutoSession: true, completedTurns: 1, localDay: day2, localHour: 13 }, "outside-window"],
-      ["next day eligible in new window", { settings: onSettings, state: nextDayAssigned, isAutoSession: true, completedTurns: 1, localDay: day2, localHour: 9 }, "eligible"],
-    ];
-    for (const [label, input, expectedReason] of tipCases) {
-      const full = { now, ...input };
-      const modRes = modFeedback.evaluateRateTip(full);
-      const cliRes = cliFeedback.evaluateRateTip(full);
-      assert.deepEqual(modRes, cliRes, `tip: ${label}`);
-      assert.equal(cliRes.reason, expectedReason, `tip reason: ${label}`);
-    }
   });
 });
 
@@ -1038,15 +1189,15 @@ function findStaticScannerViolations(source) {
     }
   }
 
-  for (const match of code.matchAll(/\$\.env\.get\s*\(([^)]*)\)/g)) {
+  for (const match of code.matchAll(/\$\.env\.get\s*\(\s*('[^']*'|"[^"]*"|[^)]*)\s*\)/g)) {
     const arg = match[1].trim();
-    if (!/^(['"])[A-Z0-9_]+\1$/.test(arg)) {
+    if (!/^(['"])[A-Za-z0-9_()]+\1$/.test(arg)) {
       violations.push(`non-literal $.env.get(${arg})`);
     }
   }
   for (const match of code.matchAll(/\$\.settings\.read\s*\(([^)]*)\)/g)) {
     const arg = match[1].trim();
-    if (!/^\{\s*source:\s*(['"])(user|project|local)\1\s*\}$/.test(arg)) {
+    if (!/^\{\s*source:\s*(['"])(user|project|local|flag|policy)\1\s*\}$/.test(arg)) {
       violations.push(`non-literal $.settings.read(${arg})`);
     }
   }
@@ -1184,15 +1335,17 @@ describe("the banner mod's Claude Code static-scanner contract", () => {
     const feedbackSource = readFileSync(FEEDBACK, "utf8");
     assert.deepEqual(findMissingFeedbackHostCapabilities(registerSource, hooksSource, feedbackSource), []);
     assert.match(registerSource, /on\(\s*['"]ui\.render['"]\s*,\s*\{\s*component:\s*['"]AbovePrompt['"]\s*\}/);
-    assert.match(registerSource, /const\s+visiblePrompt\s*=\s*await\s+resolveVisibleFeedbackPrompt\(\s*prompt\s*,/);
+    assert.match(registerSource, /shape:\s*['"]feedback-prompt-3['"]/);
     assert.match(registerSource, /onAbovePromptRender\(\s*feedbackHost\(\$\)/);
     assert.match(registerSource, /promptStatus:\s*visiblePrompt\?\.status/);
     assert.match(registerSource, /if\s*\(\s*!visiblePrompt\s*\|\|/);
-    assert.match(registerSource, /visiblePrompt\.status\s*===\s*['"]tip['"]/);
+    assert.doesNotMatch(registerSource, /visiblePrompt\.status\s*===\s*['"]tip['"]/);
     assert.doesNotMatch(registerSource, /\bprompt\??\.(status|grade|message|sessionId)\b/);
     assert.match(registerSource, /handleAction\(\s*feedbackHost\(\$\)/);
     assert.match(registerSource, /on\(\s*['"]ui\.render['"]\s*,\s*\{\s*component:\s*['"]PromptHint['"]\s*\}/);
     assert.match(registerSource, /onPromptHintRender\(\s*\{\s*readHint:\s*\(\)\s*=>\s*read\(\$,\s*feedbackHint\)\s*\}/);
+    assert.match(registerSource, /on\(\s*['"]command\.run['"]\s*,\s*\{\s*command:\s*RATE_COMMAND\s*\}/);
+    assert.match(registerSource, /onRateCommand\(\s*feedbackHost\(\$\)/);
 
     assert.ok(
       findMissingFeedbackHostCapabilities(

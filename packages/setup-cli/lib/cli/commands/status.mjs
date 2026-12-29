@@ -136,7 +136,7 @@ export async function runStatusCommand(ctx) {
   // The key was verified above, so its account ID skips a second check.
   const [residency, creditIndicator] = auth.signedIn
     ? await Promise.all([
-      refreshAccountResidency(active, { accountId: auth.accountId }),
+      refreshAccountResidency(active, { accountId: auth.accountId, home }),
       loadCreditStanding({ home, apiKey: active }),
     ])
     : [null, null];

@@ -1,4 +1,4 @@
-import { ensurePrivateParent } from "../../io/private-files.mjs";
+import { ensurePrivateParent, readPrivateFileIfExists } from "../../io/private-files.mjs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { mkdir, readdir, rename, unlink } from "node:fs/promises";
@@ -18,7 +18,7 @@ import {
 } from "../../fireworks/model-id.mjs";
 import { isCachedServerlessModelRef } from "../../fireworks/serverless-catalog-cache.mjs";
 import { planCatalogRefresh } from "../../harness/catalog-refresh.mjs";
-import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { writeJson } from "../../io/json.mjs";
 import { appUserDataDir } from "../../io/user-data-dir.mjs";
 import {
   isFireworksShapedKey,
@@ -35,6 +35,7 @@ import {
 } from "../../fireworks/azure-core.mjs";
 import {
   applyCursorWrites,
+  ensureCursorStopped,
   ensureCursorTable,
   readCursorValue,
 } from "./sqlite.mjs";
@@ -47,6 +48,19 @@ import {
   storedSecretHasCiphertext,
 } from "../vscode/safestorage.mjs";
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
+import {
+  GROK_BYOK_AZURE_KEYS,
+  GROK_BYOK_CLEANUP_FAILED_MESSAGE,
+  GROK_BYOK_FIREWORKS_KEYS,
+  disableGrokByok,
+  enableGrokByok,
+  grokByokKeyHash,
+  grokByokRestoreFailure,
+  inspectGrokByokOwner,
+  mergeGrokByokAzure,
+  mergeGrokByokFireworks,
+  releaseGrokByokRecovery,
+} from "./grok-byok.mjs";
 
 /**
  * Cursor stores AI settings in a SQLite DB (`state.vscdb`), not a JSON file.
@@ -150,7 +164,7 @@ export function cursorStateDbPath({ home = "", dbPath = "" } = {}) {
  * @param {string} dbPath
  * @returns {string}
  */
-function cursorLocalStatePath(dbPath) {
+export function cursorLocalStatePath(dbPath) {
   return path.join(path.dirname(path.dirname(path.dirname(path.resolve(dbPath)))), "Local State");
 }
 
@@ -779,13 +793,119 @@ export function cursorBackupPath(dataDir, dbPath) {
   return path.join(dataDir, `cursor-backup.${key}.json`);
 }
 
+const CURSOR_BACKUP_MAX_BYTES = 8 * 1024 * 1024;
+
 /**
+ * Read a Cursor backup through the private-file reader: it can hold the user's
+ * prior API key, so it must be a regular owner-owned file with no symlink or
+ * writable parent directory. An unreadable or malformed snapshot throws
+ * instead of being restored.
  * @param {string} dataDir
  * @param {string} dbPath
  * @returns {Promise<object>} the backup for this DB; `{}` (no `.snapshot`) when none
  */
 export async function readCursorBackup(dataDir, dbPath) {
-  return readJsonIfExists(cursorBackupPath(dataDir, dbPath));
+  const backupPath = cursorBackupPath(dataDir, dbPath);
+  let text;
+  try {
+    text = readPrivateFileIfExists(backupPath, { maxBytes: CURSOR_BACKUP_MAX_BYTES });
+  } catch (error) {
+    throw new Error(`${backupPath} could not be read safely`, { cause: error });
+  }
+  if (text === null) {
+    return {};
+  }
+  let backup;
+  try {
+    backup = JSON.parse(text);
+  } catch {
+    throw new Error(`${backupPath} is not valid JSON`);
+  }
+  const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!isRecord(backup) || !isRecord(backup.snapshot)) {
+    throw new Error(`Cursor backup at ${backupPath} is malformed; refusing to restore.`);
+  }
+  return backup;
+}
+
+/**
+ * Locate the data dir holding this database's editor snapshot. A `--data-dir`
+ * change moves the window snapshot without moving the editor snapshot, so the
+ * owner record remembers where the editor snapshot still lives.
+ * @param {string} home
+ * @param {string} dataDir
+ * @param {string} dbPath
+ * @param {string} [explicit]
+ * @returns {string} resolved directory to read/remove the editor snapshot from
+ */
+export function cursorBackupDirFor(home, dataDir, dbPath, explicit = "") {
+  const resolvedDb = path.resolve(dbPath);
+  const candidates = [];
+  let pendingEditorDir;
+  if (explicit) {
+    candidates.push(explicit);
+  }
+  candidates.push(dataDir);
+  if (home) {
+    const state = inspectGrokByokOwner(home);
+    if (state.state === "ok" && state.owner.dbPath === resolvedDb) {
+      if (state.owner.editorDataDir) {
+        candidates.push(state.owner.editorDataDir);
+      }
+      candidates.push(state.owner.dataDir);
+      // A deferred window restore outlives the editor backup. Keep a fresh
+      // editor snapshot discoverable even if re-on changes the data dir
+      // while sync is disabled or the window already matches.
+      if (existsSync(state.owner.backupPath)) {
+        pendingEditorDir = state.owner.editorDataDir ?? state.owner.dataDir;
+      }
+    }
+  }
+  for (const dir of candidates) {
+    if (existsSync(cursorBackupPath(dir, dbPath))) {
+      return path.resolve(dir);
+    }
+  }
+  return path.resolve(explicit || pendingEditorDir || dataDir);
+}
+
+/**
+ * Prefer the recorded first-launch import. For older installs, a matching
+ * endpoint and key are evidence only when Nexus also managed this editor.
+ * @param {object} blob
+ * @param {string} editorKey
+ * @param {object} [snapshot]
+ * @returns {"" | { route: "fireworks" | "azure", apiKeyHash: string, baseUrl: string, deployment?: string }}
+ */
+export function grokEditorRoute(blob, editorKey, snapshot) {
+  const importedRoute = snapshot?.grokByokImportRoute ?? snapshot?.grokByokMissing;
+  if (importedRoute !== undefined) return importedRoute;
+  if (!editorKey || !cursorHasFireconnectMarkers(blob)) {
+    return "";
+  }
+  const baseUrl = typeof blob?.openAIBaseUrl === "string" ? blob.openAIBaseUrl : "";
+  if (!baseUrl) {
+    return "";
+  }
+  const apiKeyHash = grokByokKeyHash(editorKey);
+  if (isFireworksInferenceUrl(baseUrl, CURSOR_FIREWORKS_BASE_URL)) {
+    return { route: "fireworks", apiKeyHash, baseUrl };
+  }
+  return {
+    route: "azure",
+    apiKeyHash,
+    baseUrl,
+    deployment: cursorCurrentModelId(blob, CURSOR_DEFAULT_MODE) || "",
+  };
+}
+
+/** @param {string} dbPath @returns {Promise<string>} the editor's OpenAI key, or "" */
+async function readEditorKeyQuietly(dbPath) {
+  try {
+    return await readCursorOpenAiKey(dbPath);
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -836,6 +956,32 @@ async function writeCursorBackup(dataDir, dbPath, snapshot) {
   await writeJson(backupPath, { dbPath: path.resolve(dbPath), snapshot }, { mode: 0o600 });
 }
 
+/**
+ * Remember on the editor snapshot that the agent-window store did not exist
+ * when `on` ran, together with the exact route the editor was given. The app
+ * imports that route on first launch, so `off` may still find it in a store
+ * created since and strip it — but only while the store still holds exactly
+ * that route, never a personal key the user configured there afterwards.
+ * @param {string} dataDir
+ * @param {string} dbPath
+ * @param {{ route: "fireworks" | "azure", apiKeyHash: string, baseUrl: string, deployment?: string }} descriptor
+ */
+async function markCursorBackupGrokMissing(dataDir, dbPath, descriptor) {
+  const backup = await readCursorBackup(dataDir, dbPath);
+  if (backup.snapshot === undefined) {
+    return;
+  }
+  const previous = backup.snapshot.grokByokImportRoute ?? backup.snapshot.grokByokMissing;
+  if (previous && typeof previous === "object"
+    && previous.route === descriptor.route
+    && previous.apiKeyHash === descriptor.apiKeyHash
+    && previous.baseUrl === descriptor.baseUrl
+    && previous.deployment === descriptor.deployment) {
+    return;
+  }
+  await writeCursorBackup(dataDir, dbPath, { ...backup.snapshot, grokByokImportRoute: descriptor });
+}
+
 /** @param {string} dataDir @param {string} dbPath @returns {Promise<void>} */
 export async function removeCursorBackup(dataDir, dbPath) {
   try {
@@ -854,10 +1000,30 @@ export async function removeCursorBackup(dataDir, dbPath) {
  * Re-`on` without a prior backup does not overwrite the original snapshot
  * (so `off` can still restore it).
  *
- * @param {{ dbPath: string, dataDir: string, apiKey: string, modelId?: string, catalogUnavailable?: boolean }} opts
- * @returns {Promise<{ model: string }>}
+ * Also syncs Grok Build's agent window store; grok-byok.mjs explains why and
+ * what `grokByok` reports.
+ *
+ * @param {{
+ *   dbPath: string,
+ *   dataDir: string,
+ *   home?: string,
+ *   apiKey: string,
+ *   modelId?: string,
+ *   catalogUnavailable?: boolean,
+ *   markGrokMissing?: typeof markCursorBackupGrokMissing,
+ * }} opts
+ * @returns {Promise<{ model: string, grokByok: string }>}
  */
-export async function enableCursorFireworks({ dbPath, dataDir, apiKey, modelId, extraModels = [], catalogUnavailable = false }) {
+export async function enableCursorFireworks({
+  dbPath,
+  dataDir,
+  home = "",
+  apiKey,
+  modelId,
+  extraModels = [],
+  catalogUnavailable = false,
+  markGrokMissing = markCursorBackupGrokMissing,
+}) {
   if (!apiKey) {
     throw new Error(MISSING_FIREWORKS_API_KEY_MESSAGE);
   }
@@ -869,17 +1035,17 @@ export async function enableCursorFireworks({ dbPath, dataDir, apiKey, modelId, 
   let blob = appUserRaw ? JSON.parse(appUserRaw) : {};
   normalizeAiSettingsInPlace(blob);
 
-  const backup = await readCursorBackup(dataDir, dbPath);
+  const editorBackupDir = cursorBackupDirFor(home, dataDir, dbPath);
+  const backup = await readCursorBackup(editorBackupDir, dbPath);
+  const priorRoute = grokEditorRoute(blob, priorKey, backup.snapshot);
   const hasBackup = backup.snapshot !== undefined;
-  // Only snapshot pre-Fireconnect state. If routing is already active and a
-  // backup exists, keep it; if routing is active with no backup, the original
-  // is unrecoverable and we must not snapshot the Fireworks config (or `off`
-  // would "restore" routing).
+  // Keep an existing backup. A Fireworks key without Nexus markers can
+  // belong to the user, so preserve that editor configuration as well.
   const providerStatus = cursorProviderStatus(blob, priorKey);
-  const alreadyManaged = providerStatus !== "none";
+  const alreadyManaged = providerStatus !== "none" && cursorHasFireconnectMarkers(blob);
   const shouldSnapshot = !hasBackup && !alreadyManaged;
   if (shouldSnapshot) {
-    await writeCursorBackup(dataDir, dbPath, { appUserExisted, appUserRaw, openAIKey: priorKey });
+    await writeCursorBackup(editorBackupDir, dbPath, { appUserExisted, appUserRaw, openAIKey: priorKey });
   }
 
   if (providerStatus === "azure") {
@@ -1003,12 +1169,39 @@ export async function enableCursorFireworks({ dbPath, dataDir, apiKey, modelId, 
   await ensureCursorTable(dbPath);
   await applyCursorWrites(dbPath, writes);
 
+  const localStatePath = cursorLocalStatePath(dbPath);
+  let grokByok = await enableGrokByok({
+    home,
+    dataDir,
+    dbPath,
+    localStatePath,
+    editorDataDir: editorBackupDir,
+    priorRoute,
+    patch: (settings) => mergeGrokByokFireworks(settings, { apiKey, baseUrl: next.openAIBaseUrl }),
+    ownedKeys: GROK_BYOK_FIREWORKS_KEYS,
+    clearedKey: "openAIKey",
+  });
+  if (grokByok === "missing") {
+    try {
+      await markGrokMissing(editorBackupDir, dbPath, {
+        route: "fireworks",
+        apiKeyHash: grokByokKeyHash(apiKey),
+        baseUrl: next.openAIBaseUrl,
+      });
+    } catch {
+      // Without the descriptor `off` cannot prove a store created later
+      // holds the imported route; report it instead of silently losing cleanup.
+      grokByok = "unmarked";
+    }
+  }
+
   return {
     model: resolvedModel,
     replacedModel,
     modelsAdded: fireconnectRegisteredModels(next),
-    encrypted: isSecretEncryptionAvailable({ variant: "cursor", localStatePath: cursorLocalStatePath(dbPath) }),
+    encrypted: isSecretEncryptionAvailable({ variant: "cursor", localStatePath }),
     obfuscatedKey,
+    grokByok,
   };
 }
 
@@ -1049,10 +1242,26 @@ function cursorKeyWrites(dbPath, blobRaw, apiKey) {
  * key literally in its own DB cell, so an env-provided key is resolved and
  * written literally. `off` reuses the shared snapshot/strip path.
  *
- * @param {{ dbPath: string, dataDir: string, apiKey: string, baseUrl: string, modelId?: string }} opts
- * @returns {Promise<{ model: string, baseUrl: string, apiKeyMode: "literal" }>}
+ * @param {{
+ *   dbPath: string,
+ *   dataDir: string,
+ *   home?: string,
+ *   apiKey: string,
+ *   baseUrl: string,
+ *   modelId?: string,
+ *   markGrokMissing?: typeof markCursorBackupGrokMissing,
+ * }} opts
+ * @returns {Promise<{ model: string, baseUrl: string, apiKeyMode: "literal", grokByok: string }>}
  */
-export async function enableCursorAzure({ dbPath, dataDir, apiKey, baseUrl, modelId = "" }) {
+export async function enableCursorAzure({
+  dbPath,
+  dataDir,
+  home = "",
+  apiKey,
+  baseUrl,
+  modelId = "",
+  markGrokMissing = markCursorBackupGrokMissing,
+}) {
   const normalizedBaseUrl = normalizeAzureBaseUrl(baseUrl);
   if (!normalizedBaseUrl) {
     throw new Error(MISSING_AZURE_BASE_URL_MESSAGE);
@@ -1072,16 +1281,18 @@ export async function enableCursorAzure({ dbPath, dataDir, apiKey, baseUrl, mode
 
   // Only reuse a deployment when Azure is already the active provider — never
   // carry over a Fireworks gateway catalog id (Foundry has no such deployment).
-  const azureActive = cursorProviderStatus(blob, priorKey) === "azure";
+  const priorStatus = cursorProviderStatus(blob, priorKey);
+  const azureActive = priorStatus === "azure";
   const currentDeployment = azureActive ? (cursorCurrentModelId(blob, CURSOR_DEFAULT_MODE) || "") : "";
   const resolvedModel = modelId || currentDeployment || DEFAULT_AZURE_MODEL;
-
-  const backup = await readCursorBackup(dataDir, dbPath);
+  const editorBackupDir = cursorBackupDirFor(home, dataDir, dbPath);
+  const backup = await readCursorBackup(editorBackupDir, dbPath);
+  const priorRoute = grokEditorRoute(blob, priorKey, backup.snapshot);
   const hasBackup = backup.snapshot !== undefined;
-  const alreadyManaged = cursorProviderStatus(blob, priorKey) !== "none";
+  const alreadyManaged = priorStatus !== "none" && cursorHasFireconnectMarkers(blob);
   const shouldSnapshot = !hasBackup && !alreadyManaged;
   if (shouldSnapshot) {
-    await writeCursorBackup(dataDir, dbPath, { appUserExisted, appUserRaw, openAIKey: priorKey });
+    await writeCursorBackup(editorBackupDir, dbPath, { appUserExisted, appUserRaw, openAIKey: priorKey });
   }
 
   // Drop any previously registered nexus models (e.g. a prior Fireworks
@@ -1101,7 +1312,35 @@ export async function enableCursorAzure({ dbPath, dataDir, apiKey, baseUrl, mode
   await ensureCursorTable(dbPath);
   await applyCursorWrites(dbPath, cursorKeyWrites(dbPath, blobRaw, effectiveApiKey).writes);
 
-  return { model: resolvedModel, baseUrl: normalizedBaseUrl, apiKeyMode: "literal" };
+  let grokByok = await enableGrokByok({
+    home,
+    dataDir,
+    dbPath,
+    localStatePath: cursorLocalStatePath(dbPath),
+    editorDataDir: editorBackupDir,
+    priorRoute,
+    patch: (settings) => mergeGrokByokAzure(settings, {
+      apiKey: effectiveApiKey,
+      baseUrl: normalizedBaseUrl,
+      deployment: resolvedModel,
+    }),
+    ownedKeys: GROK_BYOK_AZURE_KEYS,
+    clearedKey: "azureApiKey",
+  });
+  if (grokByok === "missing") {
+    try {
+      await markGrokMissing(editorBackupDir, dbPath, {
+        route: "azure",
+        apiKeyHash: grokByokKeyHash(effectiveApiKey),
+        baseUrl: normalizedBaseUrl,
+        deployment: resolvedModel,
+      });
+    } catch {
+      grokByok = "unmarked";
+    }
+  }
+
+  return { model: resolvedModel, baseUrl: normalizedBaseUrl, apiKeyMode: "literal", grokByok };
 }
 
 /**
@@ -1109,16 +1348,51 @@ export async function enableCursorAzure({ dbPath, dataDir, apiKey, baseUrl, mode
  * the applicationUser blob + OpenAI key cell byte-for-byte; otherwise strip
  * only what nexus owns (legacy/no-backup case).
  *
- * @param {{ dbPath: string, dataDir: string }} opts
+ * An explicit off may defer the window restore when sync is disabled.
+ * Uninstall requires both stores to be restored before removing backups.
+ * @param {{
+ *   dbPath: string,
+ *   dataDir: string,
+ *   home?: string,
+ *   editorDataDir?: string,
+ *   onDeferred?: () => void,
+ *   onAzureDisabled?: () => void,
+ *   onEditorRestored?: (dbPath: string) => void,
+ * }} opts
  * @returns {Promise<"restored" | "stripped" | "none">}
  */
-export async function disableCursorFireworks({ dbPath, dataDir }) {
-  const backup = await readCursorBackup(dataDir, dbPath);
+export async function disableCursorFireworks({
+  dbPath, dataDir, home = "", editorDataDir = "", onDeferred, onAzureDisabled, onEditorRestored,
+}) {
+  const backupDir = cursorBackupDirFor(home, dataDir, dbPath, editorDataDir);
+  const backup = await readCursorBackup(backupDir, dbPath);
   const hasBackup = backup.snapshot !== undefined;
 
   const appUserRaw = await readCursorValue(dbPath, APPLICATION_USER_KEY);
   const blob = appUserRaw ? JSON.parse(appUserRaw) : {};
   normalizeAiSettingsInPlace(blob);
+  const localStatePath = cursorLocalStatePath(dbPath);
+
+  async function restoreWindow(legacyStrip, keepRecovery = false) {
+    const status = await disableGrokByok({
+      home, dataDir, dbPath, localStatePath, legacyStrip, keepRecovery,
+      deferIfDisabled: Boolean(onDeferred),
+      onAzureDisabled,
+    });
+    const failure = grokByokRestoreFailure(status);
+    if (failure) throw new Error(failure);
+    return status;
+  }
+
+  async function commitEditor(writes, grokByok) {
+    await applyCursorWrites(dbPath, writes);
+    if (grokByok === "restored" && !await releaseGrokByokRecovery({ home, dataDir, dbPath })) {
+      throw new Error(GROK_BYOK_CLEANUP_FAILED_MESSAGE);
+    }
+    if (hasBackup) await removeCursorBackup(backupDir, dbPath);
+    if (grokByok === "deferred") onDeferred();
+    onEditorRestored?.(dbPath);
+  }
 
   if (hasBackup) {
     if (backup.dbPath !== undefined && backup.dbPath !== path.resolve(dbPath)) {
@@ -1126,8 +1400,22 @@ export async function disableCursorFireworks({ dbPath, dataDir }) {
         `Cursor backup was taken for ${backup.dbPath}, not ${dbPath}; refusing to restore.`,
       );
     }
-    const localStatePath = cursorLocalStatePath(dbPath);
     const { appUserExisted, appUserRaw: savedRaw, openAIKey } = backup.snapshot;
+    if (typeof appUserExisted !== "boolean"
+      || (savedRaw !== undefined && typeof savedRaw !== "string")
+      || (openAIKey !== undefined && typeof openAIKey !== "string")) {
+      throw new Error(`Cursor backup at ${cursorBackupPath(backupDir, dbPath)} is malformed; refusing to restore.`);
+    }
+    // Restore the agent-window store first: if it can't be read or written,
+    // both snapshots stay in place and a later `off` retries the whole thing.
+    // Recovery metadata is retained until the editor transaction commits, so
+    // a failed editor write can still be discovered and retried (including by
+    // uninstall) instead of losing the custom database's snapshot.
+    // A snapshotless legacy store is cleaned only while it still holds exactly
+    // the route this routed editor was given (or the descriptor recorded when
+    // the store was missing at `on`); a personal route is left alone.
+    const editorKey = await readEditorKeyQuietly(dbPath);
+    const grokByok = await restoreWindow(grokEditorRoute(blob, editorKey, backup.snapshot), true);
     const writes = [];
     if (appUserExisted && savedRaw) {
       writes.push({ op: "set", key: APPLICATION_USER_KEY, value: savedRaw });
@@ -1149,8 +1437,7 @@ export async function disableCursorFireworks({ dbPath, dataDir }) {
       writes.push({ op: "set", key: CURSOR_AUTH_OPENAI_KEY_SECRET, value: EMPTY_SAFE_STORAGE_CIPHERTEXT });
       writes.push({ op: "del", key: CURSOR_AUTH_OPENAI_KEY });
     }
-    await applyCursorWrites(dbPath, writes);
-    await removeCursorBackup(dataDir, dbPath);
+    await commitEditor(writes, grokByok);
     return "restored";
   }
 
@@ -1160,12 +1447,23 @@ export async function disableCursorFireworks({ dbPath, dataDir }) {
   // a setup we didn't create.
   const hasFireconnectMarkers = cursorHasFireconnectMarkers(blob);
   if (!hasFireconnectMarkers) {
-    return "none";
+    // Nothing in the editor, but the agent-window store may still have a
+    // pending snapshot, a non-owner marker, or another owner to respect.
+    const recovered = await restoreWindow("");
+    if (recovered === "deferred") onDeferred();
+    return recovered === "restored" || recovered === "stripped" ? "restored" : "none";
   }
 
   // The markers are the only gate; Cursor need not look "active". A teardown
   // that cleared the key cell without finishing the blob strip leaves no
   // readable key while still routed, and must remain repairable here.
+
+  // The window store goes first: if it can't be written, the editor markers
+  // stay so `off` can be retried. Only a snapshotless store holding exactly
+  // the route this routed editor was given may be stripped; a personal route
+  // at the same endpoint is left alone.
+  const legacyStrip = grokEditorRoute(blob, await readEditorKeyQuietly(dbPath));
+  const grokByok = await restoreWindow(legacyStrip, true);
 
   let next = removeFireconnectModels(blob);
   next = resetFireconnectModelConfig(next);
@@ -1173,12 +1471,12 @@ export async function disableCursorFireworks({ dbPath, dataDir }) {
   next = setUseOpenAiKey(next, false);
   next = setOpenAiBaseUrl(next, null);
   const blobRaw = JSON.stringify(next);
-  await applyCursorWrites(dbPath, [
+  await commitEditor([
     { op: "set", key: APPLICATION_USER_KEY, value: blobRaw },
     // Cursor's own "no key" shape, as in the restore path above.
     { op: "set", key: CURSOR_AUTH_OPENAI_KEY_SECRET, value: EMPTY_SAFE_STORAGE_CIPHERTEXT },
     { op: "del", key: CURSOR_AUTH_OPENAI_KEY },
-  ]);
+  ], grokByok);
   return "stripped";
 }
 
@@ -1190,4 +1488,48 @@ function normalizeAiSettingsInPlace(blob) {
   if (!blob.aiSettings || typeof blob.aiSettings !== "object") {
     blob.aiSettings = {};
   }
+}
+
+/**
+ * Finish a restore whose owning database is not the default one an uninstall's
+ * Cursor `off` restored (e.g. a custom `--db-path` or `--data-dir` session).
+ * Uninstall calls this before deleting any data: when the owner database still
+ * exists its editor snapshot is restored too, otherwise the pending
+ * agent-window snapshot is restored on its own.
+ * @param {{ home?: string, force?: boolean, ensureStopped?: Function, onEditorRestored?: (dbPath: string) => void }} [opts]
+ * @returns {Promise<"restored" | "stripped" | "none" | "unreadable" | "unavailable" | "blocked" | "invalid-owner">}
+ */
+export async function restorePendingCursorGrokByok({
+  home = "",
+  force = false,
+  ensureStopped = ensureCursorStopped,
+  onEditorRestored,
+} = {}) {
+  const state = inspectGrokByokOwner(home);
+  if (state.state === "absent") {
+    return "none";
+  }
+  if (state.state === "invalid") {
+    // The record exists but cannot identify its database: refuse to sweep
+    // data that may still hold the only copy of a pending snapshot.
+    return "invalid-owner";
+  }
+  const owner = state.owner;
+  if (existsSync(owner.dbPath)) {
+    await ensureStopped({ force, home });
+    return disableCursorFireworks({
+      dbPath: owner.dbPath,
+      dataDir: owner.dataDir,
+      editorDataDir: owner.editorDataDir ?? owner.dataDir,
+      onEditorRestored,
+      home,
+    });
+  }
+  return disableGrokByok({
+    home,
+    dataDir: owner.dataDir,
+    dbPath: owner.dbPath,
+    localStatePath: cursorLocalStatePath(owner.dbPath),
+    legacyStrip: "",
+  });
 }

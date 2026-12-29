@@ -1,5 +1,7 @@
+import process from "node:process";
 import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { printDroidRestartHint, printNote } from "../../cli/messages.mjs";
+import { readGlobalConfig } from "../../config/global-config.mjs";
 import { defaultMainModel, normalizeModelId } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import { byokEnvFromHeaders } from "../../firerouter/core.mjs";
@@ -8,25 +10,46 @@ import {
   DROID_FIREWORKS_BASE_URL,
   DROID_PROVIDER,
   disableDroidFireworks,
+  droidBackupPath,
   droidCurrentModelId,
   droidModelId,
   droidRoutedByNexus,
   droidKeyHelperCommand,
+  droidSelectedFireworksRow,
   droidStoredHeaders,
   droidStoredKey,
   enableDroidFireworks,
   droidRowWireId,
+  inspectDroidBackup,
   nexusDroidRows,
+  readDroidBackup,
   readDroidSettingsIfExists,
+  retireDroidBackup,
 } from "./core.mjs";
-import { DROID_KEY_HELPER_ENV, droidKeyHelperNote, droidKeyHelperReadsHome, droidKeyHelperProblem, planDroidKeyHelper } from "./key-helper.mjs";
-import { harnessHasFullKey } from "../../keys/harness-api-key.mjs";
+import {
+  DROID_KEY_HELPER_ENV,
+  DROID_KEY_HELPER_NO_STORED_KEY,
+  droidKeyHelperNote,
+  droidKeyHelperProblem,
+  droidKeyHelperReadsHome,
+  droidKeyHelperTargetHome,
+  planDroidKeyHelper,
+} from "./key-helper.mjs";
+import { envVarFromApiKeyRef, isEnvConfigRef } from "../../keys/config-ref.mjs";
+import { runsLeanExporter } from "../claude/env-key.mjs";
+import { isFireworksShapedKey } from "../../keys/key-type.mjs";
 import { LIVE_KEY } from "../../keys/key-current.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
-import { droidPathsFor, ensureHomeForHarness } from "../../harness/context.mjs";
+import {
+  customHarnessPathOverrides,
+  droidPathsFor,
+  ensureHomeForHarness,
+  formatHarnessRepairCommand,
+} from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { harnessStatusKeySource } from "../../keys/api-key.mjs";
 import { fireworksInferenceUrl, recordedHarnessResidency } from "../../fireworks/residency.mjs";
+import { warn } from "../../ui.mjs";
 
 /** A short model id for status output; the rows keep the full wire id. */
 function shortModelId(model) {
@@ -34,6 +57,13 @@ function shortModelId(model) {
 }
 
 const LABEL = "Factory Droid";
+
+function droidRepairCommand(ctx) {
+  return formatHarnessRepairCommand(
+    "nexus factory on",
+    customHarnessPathOverrides(ctx, HARNESS.FACTORY, droidPathsFor),
+  );
+}
 
 /** Status reads never throw or block: an unreadable settings.json reads as not routed. */
 async function readRouted(ctx) {
@@ -75,7 +105,7 @@ export default defineHarnessProfile({
     const { settings } = await readDroidSettingsIfExists(paths.settingsPath);
     return droidStoredKey(settings);
   },
-  enable: async ({ ctx, paths, effectiveKey, modelId, byokHeaders = {}, telemetryHeaders = {} }) => {
+  enable: async ({ ctx, paths, effectiveKey, modelId, carriedBackup = null, byokHeaders = {}, telemetryHeaders = {} }) => {
     // Droid's picker shows one row per model the account serves, as the
     // other picker harnesses list them. A TTL-cached snapshot serves offline;
     // with neither, `on` still connects with the rows already there plus the
@@ -108,13 +138,19 @@ export default defineHarnessProfile({
       headers: { ...telemetryHeaders, ...byokHeaders },
       catalogModelIds,
       catalogAvailable,
+      carriedBackup,
     });
   },
   restartHint: () => printDroidRestartHint({ off: false }),
-  disable: ({ paths }) => disableDroidFireworks({
+  disable: ({ paths, recreatedBackup }) => disableDroidFireworks({
+    recreatedBackup,
     settingsPath: paths.settingsPath,
     dataDir: paths.dataDir,
   }),
+  backupPath: (paths) => droidBackupPath(paths.dataDir, paths.settingsPath),
+  inspectBackup: (paths) => inspectDroidBackup(paths),
+  readBackup: (paths) => readDroidBackup(paths),
+  retireBackup: (paths) => retireDroidBackup(paths),
   restartHintOff: (outcome) => {
     if (outcome !== "unchanged") {
       printDroidRestartHint({ off: true });
@@ -142,8 +178,11 @@ export default defineHarnessProfile({
   async keyFetchProblem(ctx) {
     try {
       ensureHomeForHarness(ctx, HARNESS.FACTORY);
-      const command = droidKeyHelperCommand(await readRouted(ctx));
-      return command ? droidKeyHelperProblem(command) : "";
+      const row = droidSelectedFireworksRow(await readRouted(ctx));
+      const command = typeof row?.apiKeyHelper === "string" ? row.apiKeyHelper.trim() : "";
+      return command && runsLeanExporter(command)
+        ? droidKeyHelperProblem(command, { repairText: `Run ${droidRepairCommand(ctx)} to repair it.` })
+        : "";
     } catch {
       return "";
     }
@@ -153,17 +192,52 @@ export default defineHarnessProfile({
     ensureHomeForHarness(ctx, HARNESS.FACTORY);
     const settings = await readRouted(ctx);
     const routed = Boolean(settings);
-    const storedKey = routed ? droidStoredKey(settings) : "";
-    // Presence only: reading the stored key here would cost a keychain
-    // prompt on every status call.
-    const hasAuthToken = await harnessHasFullKey(ctx, async () => storedKey);
+    const selectedRow = routed ? droidSelectedFireworksRow(settings) : null;
+    const rawApiKey = typeof selectedRow?.apiKey === "string" ? selectedRow.apiKey.trim() : "";
+    const helperCommand = typeof selectedRow?.apiKeyHelper === "string" ? selectedRow.apiKeyHelper.trim() : "";
+    const anyHelper = Boolean(helperCommand);
+    const usesNexusHelper = anyHelper && runsLeanExporter(helperCommand);
+    const envVar = envVarFromApiKeyRef(rawApiKey, DROID_API_KEY_ENV);
+    const envRef = Boolean(envVar);
+    const literalKey = rawApiKey && !rawApiKey.startsWith("$") && !envRef ? rawApiKey : "";
+    const apiKeyMode = !routed
+      ? "missing"
+      : anyHelper
+        ? "helper"
+        : envRef
+          ? "env-reference"
+          : literalKey
+            ? "literal"
+            : "missing";
+    let hasAuthToken = false;
+    let keyFetchProblem = "";
+    if (apiKeyMode === "literal") {
+      hasAuthToken = isFireworksShapedKey(literalKey);
+    } else if (apiKeyMode === "env-reference") {
+      const envVal = Object.hasOwn(process.env, envVar) ? process.env[envVar] : undefined;
+      hasAuthToken = isFireworksShapedKey(envVal?.trim());
+    } else if (apiKeyMode === "helper") {
+      if (usesNexusHelper) {
+        // Keychain-free check: config.json's key reference says whether Nexus holds a key.
+        const helperHome = droidKeyHelperTargetHome(helperCommand) || ctx.home;
+        const config = helperHome ? await readGlobalConfig(helperHome).catch(() => null) : null;
+        const ref = typeof config?.apiKey === "string" ? config.apiKey.trim() : "";
+        const hasStoredKey = config ? Boolean(ref) && !isEnvConfigRef(ref) : null;
+        keyFetchProblem = droidKeyHelperProblem(helperCommand, { repairText: `Run ${droidRepairCommand(ctx)} to repair it.` })
+          || (hasStoredKey === false ? DROID_KEY_HELPER_NO_STORED_KEY : "");
+        hasAuthToken = !keyFetchProblem && (hasStoredKey ?? true);
+      } else {
+        hasAuthToken = true;
+      }
+    }
     const payload = {
       harness: HARNESS.FACTORY,
       provider: routed ? "fireworks" : null,
       baseUrl: fireworksInferenceUrl(DROID_FIREWORKS_BASE_URL, recordedHarnessResidency(HARNESS.FACTORY, ctx.home)),
       modelProvider: DROID_PROVIDER,
       hasAuthToken,
-      apiKeyMode: !routed ? "missing" : droidKeyHelperCommand(settings) ? "helper" : storedKey ? "literal" : "env-reference",
+      apiKeyMode,
+      ...(usesNexusHelper ? { keyFetchProblem } : {}),
       defaults: { main: normalizeModelId(droidModelId(defaultMainModel())) },
       current: { main: routed ? shortModelId(droidCurrentModelId(settings)) : null },
       models: routed ? nexusDroidRows(settings).map((row) => shortModelId(droidRowWireId(row))) : [],
@@ -181,8 +255,15 @@ export default defineHarnessProfile({
       keyConfigured: payload.hasAuthToken,
       authMode: payload.apiKeyMode,
       model: payload.current.main,
-      keySource: harnessStatusKeySource(HARNESS.FACTORY, payload.provider),
+      keySource: harnessStatusKeySource(HARNESS.FACTORY, payload.provider, {
+        authMode: payload.apiKeyMode,
+        usesNexusHelper,
+      }),
     });
+    if (payload.keyFetchProblem) {
+      console.log("");
+      console.log(warn(payload.keyFetchProblem));
+    }
     printModelAccessNote(HARNESS.FACTORY, payload.modelAccess);
   },
 });

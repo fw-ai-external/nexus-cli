@@ -425,11 +425,11 @@ describe("migrateLegacyDataDir", () => {
       const pkg = fileURLToPath(new URL("../..", import.meta.url));
       const legacySetup = path.join(home, ".fireconnect/cli/packages/setup-cli");
       await mkdir(legacySetup, { recursive: true });
-      for (const entry of ["bin", "lib", "package.json"]) {
+      const { version, files } = JSON.parse(await readFile(path.join(pkg, "package.json"), "utf8"));
+      for (const entry of [...files, "package.json"]) {
         await cp(path.join(pkg, entry), path.join(legacySetup, entry), { recursive: true });
       }
       await symlink(path.join(pkg, "node_modules"), path.join(legacySetup, "node_modules"), IS_WINDOWS ? "junction" : "dir");
-      const { version } = JSON.parse(await readFile(path.join(pkg, "package.json"), "utf8"));
 
       const result = spawnSync(process.execPath, [path.join(legacySetup, "bin/fireconnect.mjs"), "--version"], {
         env: { ...process.env, HOME: home, NEXUS_TEST: "1" },

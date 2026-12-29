@@ -1,3 +1,4 @@
+import process from "node:process";
 import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { printHermesRestartHint } from "../../cli/messages.mjs";
 import { defaultMainModel } from "../../fireworks/model-id.mjs";
@@ -9,16 +10,20 @@ import {
   HERMES_FIREWORKS_PROVIDER_ID,
   disableHermesFireworks,
   enableHermesFireworks,
+  hermesBackupPath,
   hermesCurrentModelId,
   hermesGatewayRunning,
   hermesModelId,
   hermesProviderStatus,
   hermesRoutedByNexus,
   hermesStoredHeaders,
+  inspectHermesBackup,
+  readHermesBackup,
   readHermesConfigIfExists,
   readHermesEnvKey,
+  retireHermesBackup,
 } from "./core.mjs";
-import { harnessHasFullKey } from "../../keys/harness-api-key.mjs";
+import { isFireworksShapedKey } from "../../keys/key-type.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
 import { ensureHomeForHarness, hermesPathsFor } from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
@@ -67,7 +72,7 @@ export default defineHarnessProfile({
     }
   },
   getExistingHarnessKey: (_ctx, paths) => routedKey(paths.configPath),
-  enable: async ({ paths, effectiveKey, modelId, byokHeaders = {}, telemetryHeaders = {} }) => {
+  enable: async ({ paths, effectiveKey, modelId, alreadyRouted = false, carriedBackup = null, byokHeaders = {}, telemetryHeaders = {} }) => {
     // The Fireworks picker shows only the account's catalog, as the other
     // picker harnesses list it (`-latest` aliases in place of the versions
     // they cover). A TTL-cached snapshot serves offline; a cold start with no
@@ -83,14 +88,21 @@ export default defineHarnessProfile({
       headers: { ...telemetryHeaders, ...byokHeaders },
       catalogModelIds,
       catalogAvailable,
+      alreadyRouted,
+      carriedBackup,
     });
   },
   restartHint: ({ paths }) => printHermesRestartHint({ gatewayRunning: hermesGatewayRunning(paths.configPath) }),
-  disable: ({ paths, wasEnabled }) => disableHermesFireworks({
+  disable: ({ paths, wasEnabled, recreatedBackup }) => disableHermesFireworks({
+    recreatedBackup,
     configPath: paths.configPath,
     dataDir: paths.dataDir,
     wasEnabled,
   }),
+  backupPath: (paths) => hermesBackupPath(paths.dataDir, paths.configPath),
+  inspectBackup: (paths) => inspectHermesBackup(paths),
+  readBackup: (paths) => readHermesBackup(paths),
+  retireBackup: (paths) => retireHermesBackup(paths),
   restartHintOff: (outcome, { paths }) => {
     if (outcome !== "unchanged") {
       printHermesRestartHint({ gatewayRunning: hermesGatewayRunning(paths.configPath) });
@@ -116,11 +128,13 @@ export default defineHarnessProfile({
     const { config } = await readHermesConfigIfExists(configPath);
     const provider = (await hermesRoutedByNexus(paths, config)) ? "fireworks" : null;
     const routed = provider === "fireworks";
-    const envKey = routed ? await readHermesEnvKey(configPath) : "";
+    const envKey = routed ? (await readHermesEnvKey(configPath)).trim() : "";
     const apiKeyMode = !routed ? "missing" : envKey ? "literal" : "env-reference";
-    // Presence only: reading the stored key here would cost a keychain
-    // prompt on every status call.
-    const hasAuthToken = await harnessHasFullKey(ctx, async () => envKey);
+    const hasAuthToken = !routed
+      ? false
+      : envKey
+        ? isFireworksShapedKey(envKey)
+        : isFireworksShapedKey(process.env[HERMES_API_KEY_ENV]?.trim());
     const payload = {
       harness: HARNESS.HERMES,
       provider,
@@ -144,7 +158,9 @@ export default defineHarnessProfile({
       keyConfigured: payload.hasAuthToken,
       authMode: payload.apiKeyMode,
       model: payload.current.main,
-      keySource: harnessStatusKeySource(HARNESS.HERMES, payload.provider),
+      keySource: harnessStatusKeySource(HARNESS.HERMES, payload.provider, {
+        authMode: payload.apiKeyMode,
+      }),
     });
     printModelAccessNote(HARNESS.HERMES, payload.modelAccess);
   },

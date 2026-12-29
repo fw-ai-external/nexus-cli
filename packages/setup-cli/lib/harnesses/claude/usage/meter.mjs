@@ -69,7 +69,7 @@ import {
   vislen,
 } from "./meter-style.mjs";
 import { createBackgroundRefresh, createRecordReader, PRICE_SERVED_MODEL } from "./meter-hooks.mjs";
-import { attributedModel, isSyntheticModel, proUltrafastPinModel, transcriptRequestedModel, transcriptServedModel, usageWeight } from "./report.mjs";
+import { attributedModel, isSyntheticModel, mergedCallModel, proUltrafastPinModel, transcriptRequestedModel, transcriptServedModel, usageWeight } from "./report.mjs";
 
 /** Default footer keys; callers that offer more nav pass their own. */
 const DEFAULT_KEY_HINT = "← agents · q quit";
@@ -212,7 +212,7 @@ class Dashboard {
     const recordModel = richer ? attributedModel(rec, msg) : prev.recordModel;
     const pin = priceServedModel ? servedModel : proUltrafastPinModel(servedModel, requestedModel);
     // Sanitized here, at the boundary: badges, footer rows and unpriced IDs reach the terminal.
-    const model = sanitizeSingleLine(!priceServedModel && pin === servedModel ? recordModel : pin) || "unknown";
+    const model = sanitizeSingleLine(!priceServedModel && pin === servedModel ? mergedCallModel(recordModel, servedModel, requestedModel) : pin) || "unknown";
     const priced = priceCall(model, usage, requestedModel);
     const call = { model, servedModel, requestedModel, priceServedModel, recordModel, usage, priced, weight: richer ? weight : prev.weight };
     const target = prev ? prev.turn : this.cur;

@@ -12,7 +12,7 @@ const GLOBAL_COMMANDS = new Set([
   "help", "key", "banner", "finalize-install",
 ]);
 const KEY_SUBCOMMANDS = new Set(["export"]);
-const FEEDBACK_SUBCOMMANDS = new Set(["on", "off", "status"]);
+const FEEDBACK_SUBCOMMANDS = new Set(["on", "off", "reset", "status"]);
 const HARNESS_VERBS = new Set(["on", "off", "status", "usage", "live", "mcp", "restart"]);
 
 /**

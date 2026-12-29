@@ -73,6 +73,9 @@ const HELPERS = [
   "/home/u/.local/bin/nexus key export",
   "nexus.cmd key export",
   "/usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+  "/usr/bin/nodejs /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+  "/usr/local/bin/node22 /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+  "/bin/sh -c '# nexus: run with this Node\nexec \"$0\" \"$@\"' /usr/local/bin/my-vault-wrapper /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
   "/home/u/bin/user-helper /opt/nexus/bin/nexus-key-export.mjs key export",
   "/usr/bin/pass show synthetic",
   // cmd.exe would expand %USERNAME% even inside the quotes: not Nexus's.
@@ -108,6 +111,24 @@ const WITNESSES = [
     },
   },
   {
+    id: "lean-export-nodejs-helper",
+    verdict: "enabled",
+    why: "A `nodejs` binary running the lean exporter is Nexus's own, like `node`.",
+    config: {
+      baseUrl: "https://api.fireworks.ai/inference/v1",
+      helper: "/usr/bin/nodejs /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+    },
+  },
+  {
+    id: "lean-export-versioned-node-helper",
+    verdict: "enabled",
+    why: "A versioned Node binary (such as `node22`) running the lean exporter is Nexus's own.",
+    config: {
+      baseUrl: "https://api.fireworks.ai/inference/v1",
+      helper: "/usr/local/bin/node22 /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+    },
+  },
+  {
     id: "lean-export-as-argument",
     verdict: "disabled",
     why: "A user's own helper that only passes nexus-key-export.mjs as an argument is the user's: Node must run the exporter.",
@@ -123,6 +144,15 @@ const WITNESSES = [
     config: {
       baseUrl: "https://api.fireworks.ai/inference/v1",
       helper: "/bin/sh -c '# nexus: run with this Node\nexec \"$0\" \"$@\"' /usr/bin/node /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
+    },
+  },
+  {
+    id: "lean-export-non-node-finder-helper",
+    verdict: "disabled",
+    why: "The node finder wrapping a non-Node binary is not Nexus's own.",
+    config: {
+      baseUrl: "https://api.fireworks.ai/inference/v1",
+      helper: "/bin/sh -c '# nexus: run with this Node\nexec \"$0\" \"$@\"' /usr/local/bin/my-vault-wrapper /opt/nexus/bin/nexus-key-export.mjs --home /home/u key export --stored-only",
     },
   },
   {

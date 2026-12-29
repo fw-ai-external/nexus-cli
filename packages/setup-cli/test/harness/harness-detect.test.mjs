@@ -12,8 +12,8 @@ import {
   findCommand,
   harnessInstallSpecs,
   hasFootprint,
-  isHarnessInstalled,
   readLoginShellPath,
+  resolveHarnessCommand,
 } from "../../lib/harness/detect.mjs";
 import { HARNESSES } from "../../lib/harness/id.mjs";
 import { detectVscodeInstall } from "../../lib/harnesses/vscode/install.mjs";
@@ -22,8 +22,9 @@ import { itIfPosix, slashes, withTempHome } from "../helpers.mjs";
 const ALL = HARNESSES;
 
 // Harnesses whose absence is inconclusive: never refused when not detected.
-const UNKNOWN = { darwin: [], linux: [], win32: ["claude-desktop", "copilot-app"] };
-const NULL_SPECS = { darwin: [], linux: [], win32: ["claude-desktop"] };
+// Pi Roam is a macOS app: elsewhere nothing reliable says it's installed.
+const UNKNOWN = { darwin: [], linux: ["pi-roam"], win32: ["claude-desktop", "copilot-app", "pi-roam"] };
+const NULL_SPECS = { darwin: [], linux: ["pi-roam"], win32: ["claude-desktop", "pi-roam"] };
 
 /**
  * Options that hide the host's own installs: PATH is one empty dir, the
@@ -89,7 +90,7 @@ describe("harnessInstallSpecs", () => {
       const { options } = sandbox(home, "freebsd");
       assert.equal(harnessInstallSpecs(home, options)["copilot-app"], null);
       assert.deepEqual(checkHarnessInstall(home, "copilot-app", options), { state: "unknown", hint: "" });
-      assert.ok(isHarnessInstalled(home, "copilot-app", options));
+      assert.notEqual(checkHarnessInstall(home, "copilot-app", options).state, "missing");
       assert.ok(!detected(home, options).has("copilot-app"));
     });
   });
@@ -156,6 +157,20 @@ describe("detectInstalledHarnesses", () => {
       for (const id of ["claude-desktop", "cursor", "codex", "copilot-app"]) {
         assert.ok(found.has(id), id);
       }
+    });
+  });
+
+  it("darwin: finds Pi Roam from its app bundle or its Pis' data", async () => {
+    await withTempHome("detect-mac-pi-roam-app-", async (home) => {
+      const { root, options } = sandbox(home, "darwin");
+      assert.equal(checkHarnessInstall(home, "pi-roam", options).state, "missing");
+      await fakeDir(path.join(root, "Applications", "Pi Roam.app"));
+      assert.equal(checkHarnessInstall(home, "pi-roam", options).state, "installed");
+    });
+    await withTempHome("detect-mac-pi-roam-data-", async (home) => {
+      const { options } = sandbox(home, "darwin");
+      await fakeDir(path.join(home, "Library", "Application Support", "Pi", "pis"));
+      assert.equal(checkHarnessInstall(home, "pi-roam", options).state, "installed");
     });
   });
 
@@ -238,7 +253,7 @@ describe("detectInstalledHarnesses", () => {
       const { options } = sandbox(home, "win32");
       const found = detected(home, options);
       for (const id of ["claude-desktop"]) {
-        assert.ok(isHarnessInstalled(home, id, options), id);
+        assert.notEqual(checkHarnessInstall(home, id, options).state, "missing", id);
         assert.ok(!found.has(id), id);
       }
     });
@@ -259,7 +274,7 @@ describe("detectInstalledHarnesses", () => {
         assert.deepEqual(checkHarnessInstall(home, "copilot-app", options), {
           state: "unknown", hint: "GitHub Copilot's github.exe in Programs or Program Files",
         });
-        assert.ok(isHarnessInstalled(home, "copilot-app", options));
+        assert.notEqual(checkHarnessInstall(home, "copilot-app", options).state, "missing");
         assert.ok(!detected(home, options).has("copilot-app"));
         await fakeFile(path.join(appDir, "github.exe"));
         assert.equal(checkHarnessInstall(home, "copilot-app", options).state, "installed");
@@ -279,7 +294,7 @@ describe("detectInstalledHarnesses", () => {
       assert.deepEqual(checkHarnessInstall(home, "copilot-app", options), {
         state: "unknown", hint: "GitHub Copilot's github.exe in Programs or Program Files",
       });
-      assert.ok(isHarnessInstalled(home, "copilot-app", options));
+      assert.notEqual(checkHarnessInstall(home, "copilot-app", options).state, "missing");
       assert.ok(!detected(home, options).has("copilot-app"));
     });
   });
@@ -359,7 +374,7 @@ describe("detectInstalledHarnesses", () => {
     await withTempHome("detect-desktop-logs-", async (home) => {
       const { options } = sandbox(home, "darwin");
       await fakeDir(path.join(home, "Library", "Logs", "Claude"));
-      assert.ok(isHarnessInstalled(home, "claude-desktop", options));
+      assert.notEqual(checkHarnessInstall(home, "claude-desktop", options).state, "missing");
     });
   });
 });
@@ -758,6 +773,150 @@ describe("login shell PATH", () => {
       const found = await detectInstalledHarnessesAsync(home, { ...options, shell });
       assert.ok(found.includes("opencode"));
       assert.deepEqual(await detectInstalledHarnessesAsync("", { ...options, shell }), []);
+    });
+  });
+});
+
+describe("resolveHarnessCommand rejection diagnostics", () => {
+  it("reports rejected candidate paths and reasons on stderr under NEXUS_DEBUG=1 without polluting stdout", async (t) => {
+    await withTempHome("detect-reject-diag-", async (home) => {
+      const stderrWrites = [];
+      const stdoutWrites = [];
+      const origStderr = process.stderr.write;
+      const origStdout = process.stdout.write;
+      const prevDebug = process.env.NEXUS_DEBUG;
+      process.stderr.write = (chunk) => { stderrWrites.push(String(chunk)); return true; };
+      process.stdout.write = (chunk) => { stdoutWrites.push(String(chunk)); return true; };
+
+      try {
+        delete process.env.NEXUS_DEBUG;
+
+        // Windows UNC PATH entry is silent without NEXUS_DEBUG=1 and logged under NEXUS_DEBUG=1.
+        assert.equal(
+          resolveHarnessCommand("claude", home, {
+            env: { PATH: "\\\\evil-server\\share", PATHEXT: ".EXE" },
+            platform: "win32",
+            root: home,
+          }),
+          "",
+        );
+        assert.equal(stderrWrites.length, 0, "silent without NEXUS_DEBUG=1");
+
+        assert.equal(
+          resolveHarnessCommand("claude", home, {
+            env: { PATH: "\\\\evil-server\\share", PATHEXT: ".EXE", NEXUS_DEBUG: "1" },
+            platform: "win32",
+            root: home,
+          }),
+          "",
+        );
+        assert.match(stderrWrites.join(""), /\\\\evil-server\\share.*Windows UNC path/);
+        stderrWrites.length = 0;
+
+        if (process.platform === "win32") {
+          assert.equal(stdoutWrites.length, 0);
+          return;
+        }
+
+        const shimDir = path.join(home, "repo", "node_modules", ".bin");
+        const shim = path.join(shimDir, "example-harness");
+        await fakeFile(shim);
+
+        const wwFileDir = path.join(home, "ww-file-bin");
+        const wwFile = path.join(wwFileDir, "example-harness");
+        await fakeFile(wwFile);
+        await chmod(wwFile, 0o777);
+
+        const wwParentDir = path.join(home, "ww-parent-bin");
+        const wwParentBin = path.join(wwParentDir, "example-harness");
+        await fakeFile(wwParentBin);
+        await chmod(wwParentDir, 0o777);
+
+        const trustedDir = path.join(home, "trusted-bin");
+        const trustedBin = path.join(trustedDir, "example-harness");
+        await fakeFile(trustedBin);
+
+        // Silent when NEXUS_DEBUG is unset even when candidates are rejected.
+        assert.equal(
+          resolveHarnessCommand("example-harness", home, {
+            env: { PATH: `${shimDir}:${wwFileDir}:${wwParentDir}` },
+            platform: process.platform,
+            root: home,
+          }),
+          "",
+        );
+        assert.equal(stderrWrites.length, 0);
+
+        // Under NEXUS_DEBUG=1, every rejected candidate emits its path and reason before continuing.
+        assert.equal(
+          resolveHarnessCommand("example-harness", home, {
+            env: { PATH: `${shimDir}:${wwFileDir}:${wwParentDir}:${trustedDir}`, NEXUS_DEBUG: "1" },
+            platform: process.platform,
+            root: home,
+          }),
+          trustedBin,
+        );
+        const log = stderrWrites.join("");
+        assert.ok(log.includes(shim) && log.includes("node_modules/.bin"), `expected shim diagnostic, got: ${log}`);
+        assert.ok(log.includes(wwFile) && log.includes("world-writable executable"), `expected world-writable file diagnostic, got: ${log}`);
+        assert.ok(log.includes(wwParentBin) && log.includes("world-writable parent directory"), `expected world-writable parent diagnostic, got: ${log}`);
+        stderrWrites.length = 0;
+
+        // Workspace cwd executable emits a workspace cwd diagnostic when rejected.
+        const workspace = path.join(home, "workspace");
+        const workspaceBinDir = path.join(workspace, "bin");
+        const workspaceBin = path.join(workspaceBinDir, "example-harness");
+        await fakeFile(workspaceBin);
+        const prevCwd = process.cwd();
+        process.chdir(workspace);
+        try {
+          assert.equal(
+            resolveHarnessCommand("example-harness", home, {
+              env: { PATH: workspaceBinDir, NEXUS_DEBUG: "1" },
+              platform: process.platform,
+              root: home,
+            }),
+            "",
+          );
+        } finally {
+          process.chdir(prevCwd);
+        }
+        const cwdLog = stderrWrites.join("");
+        assert.ok(cwdLog.includes(workspaceBin) && cwdLog.includes("workspace cwd"), `expected workspace cwd diagnostic, got: ${cwdLog}`);
+        stderrWrites.length = 0;
+
+        // Ownership/uid mismatch (e.g. root in container with bind-mounted home) names the candidate and uid reason.
+        if (typeof process.getuid === "function" && process.getuid() !== 0) {
+          const fakeUid = process.getuid() + 1;
+          const getuidMock = t.mock.method(process, "getuid", () => fakeUid);
+          process.env.NEXUS_DEBUG = "1";
+          try {
+            assert.equal(
+              resolveHarnessCommand("example-harness", home, {
+                env: { PATH: trustedDir },
+                platform: process.platform,
+                root: home,
+              }),
+              "",
+            );
+          } finally {
+            getuidMock.mock.restore();
+            delete process.env.NEXUS_DEBUG;
+          }
+          const uidLog = stderrWrites.join("");
+          assert.ok(
+            uidLog.includes(trustedBin) && /untrusted ownership.*uid/i.test(uidLog),
+            `expected ownership diagnostic naming ${trustedBin}, got: ${uidLog}`,
+          );
+        }
+
+        assert.equal(stdoutWrites.length, 0, "diagnostics must never write to stdout");
+      } finally {
+        process.stderr.write = origStderr;
+        process.stdout.write = origStdout;
+        if (prevDebug === undefined) delete process.env.NEXUS_DEBUG;
+        else process.env.NEXUS_DEBUG = prevDebug;
+      }
     });
   });
 });

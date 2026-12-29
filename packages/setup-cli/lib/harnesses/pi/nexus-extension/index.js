@@ -51,11 +51,11 @@ export function shortModelId(id) {
 /**
  * Whether `served` is the model `chosen` already names: the same id, or the
  * base model of a serving-mode router (`<model>-fast`, `-ultrafast`,
- * `-turbo`), which runs that same model at its own speed. The slug rule of
+ * `-turbo`, `-flex`), which runs that same model at its own speed. The slug rule of
  * the CLI's isModeRouterOf, inlined because this file has no static imports.
  */
 export function isSameModel(chosen, served) {
-  return served === chosen || chosen.match(/^(.+)-(?:fast|ultrafast|turbo)$/)?.[1] === served;
+  return served === chosen || chosen.match(/^(.+)-(?:fast|ultrafast|turbo|flex)$/)?.[1] === served;
 }
 
 /**

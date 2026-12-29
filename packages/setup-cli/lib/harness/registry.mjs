@@ -7,19 +7,24 @@ import cursor from "../harnesses/cursor/index.mjs";
 import deepseek from "../harnesses/deepseek/index.mjs";
 import { deepseekNeedsRestore, hasDeepseekSettingsBackups } from "../harnesses/deepseek/core.mjs";
 import hermes from "../harnesses/hermes/index.mjs";
+import { hermesHasBackup } from "../harnesses/hermes/core.mjs";
 import droid from "../harnesses/droid/index.mjs";
+import { droidHasBackup } from "../harnesses/droid/core.mjs";
+import piRoam from "../harnesses/pi-roam/index.mjs";
+import { piRoamHasBackup } from "../harnesses/pi-roam/core.mjs";
 import opencode from "../harnesses/opencode/index.mjs";
 import pi from "../harnesses/pi/index.mjs";
 import vscode, { vscodeNeedsRestore } from "../harnesses/vscode/index.mjs";
+import { hasPendingGrokByokOwner } from "../harnesses/cursor/grok-byok.mjs";
 import { isHarnessRouted } from "./engine.mjs";
-import { deepseekPathsFor, deepseekRestoreOverrides } from "./context.mjs";
+import { deepseekPathsFor, deepseekRestoreOverrides, droidPathsFor, hermesPathsFor, piRoamPathsFor } from "./context.mjs";
 import { HARNESSES } from "./id.mjs";
 import { readGlobalConfig } from "../config/global-config.mjs";
 
 /** @typedef {import("./types.mjs").HarnessAdapter} HarnessAdapter */
 
 const REGISTRY = new Map(
-  [claude, claudeDesktop, opencode, codex, pi, cursor, vscode, copilotApp, copilotCli, deepseek, hermes, droid].map((adapter) => [adapter.id, adapter]),
+  [claude, claudeDesktop, opencode, codex, pi, piRoam, cursor, vscode, copilotApp, copilotCli, deepseek, hermes, droid].map((adapter) => [adapter.id, adapter]),
 );
 
 /**
@@ -67,6 +72,13 @@ export async function listHarnessIdsToRestore(ctx, home, { onUnverified } = {}) 
       }
     }
     if (adapter === vscode && (ctx.platform ?? process.platform) === "win32") return vscodeNeedsRestore(harnessCtx);
+    if (adapter === droid && await droidHasBackup(droidPathsFor(harnessCtx))) return true;
+    if (adapter === hermes && await hermesHasBackup(hermesPathsFor(harnessCtx))) return true;
+    if (adapter === piRoam && await piRoamHasBackup(piRoamPathsFor(harnessCtx))) return true;
+    // A pending agent-window restore outlives the editor's routing markers
+    // (and may belong to a custom --db-path or --data-dir session): keep
+    // Cursor eligible for uninstall recovery until the owner snapshot is restored.
+    if (adapter === cursor && hasPendingGrokByokOwner(harnessCtx.home)) return true;
     return isHarnessRouted(adapter, harnessCtx).catch(() => {
       onUnverified?.(adapter);
       return false;

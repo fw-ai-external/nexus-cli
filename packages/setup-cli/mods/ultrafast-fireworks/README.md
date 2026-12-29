@@ -26,7 +26,7 @@ Then, in the session:
 ## When it plays by itself
 
 The mod asks the account's Ultra-fast status whether a window is running when a session
-starts, after each turn, and while idle, at most once every two minutes, with
+starts and in the background, at most once every two minutes, with
 the Fireworks key `nexus claude on` wrote into your user settings (never a
 project's). Requests go only to the Fireworks gateway. While a boost is on,
 the banner plays once at the start of every new session and after each
@@ -50,6 +50,21 @@ To try it with a local stand-in for the rewards, run
 `NEXUS_ULTRAFAST_MOCK_URL=http://127.0.0.1:8799`. The mod then checks every few
 seconds and sends a placeholder key, never yours.
 
+## Feedback Mode
+
+Run `nexus feedback status` to see whether rating surveys
+are on for Nexus Auto sessions in Claude Code. If you haven't made a choice,
+prompts follow your account default (off if unset). Use `nexus feedback off`
+to opt out, `nexus feedback on` to opt in, or `nexus feedback reset` to
+follow your account again without losing your cooldown. An account can
+disable prompts without changing your saved choice.
+
+The mod refreshes account settings in the background, independently of
+Ultra-fast status. Turn hooks read the local cache. Offline, an account
+default expires after 24 hours. A known block stays until a successful
+refresh clears it. `NEXUS_RATE_REMINDER=0` hides prompts; `NEXUS_RATINGS=0`
+also disables manual `/rate`.
+
 ## Layout
 
 | File | What it holds |
@@ -59,6 +74,7 @@ seconds and sends a placeholder key, never yours.
 | `hooks/register.tsx` | The hooks: the slash command, the boost check, the frame timer and the `AbovePrompt` drawing. |
 | `hooks/frames.mjs` | Pure frame layout, shared with the tests (`test/mods/`). |
 | `hooks/rewards.mjs` | Pure boost lookup over an injected fetch, and the key and mock checks, shared with the tests. |
+| `hooks/feedback-policy.mjs` | Account settings, cache freshness and local choices shared with the CLI. |
 | `hooks/session.mjs` | What happens after each boost check, on each drawn frame and when a `/clear` or resume starts a new conversation: the badge record, whether to play, and when a play counts. Shared with the tests. |
 | `types/index.d.ts` | The `$.state` values the mod keeps. |
 

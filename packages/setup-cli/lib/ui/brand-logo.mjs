@@ -16,23 +16,20 @@
 import { truecolor } from "./palette.mjs";
 import { LOGO_GRADIENT } from "./tokens.mjs";
 
-/** 9x2 cells: beside the success line and on OpenCode's card. */
 export const LOGO_CELLS_SMALL = Object.freeze([
   "⠀⣠⡀⢻⣀⡟⢀⣄⠀",
   "⢠⣬⣹⡎⠛⢱⣏⣥⡄",
 ]);
 
 /**
- * 8x2 cells for the always-visible Claude Code status line: a dot row shorter
- * than LOGO_CELLS_SMALL, with the bottom dot row left empty as a gap above
- * Claude Code's own line.
+ * A dot row shorter than LOGO_CELLS_SMALL, with the bottom dot row left empty
+ * as a gap above Claude Code's own line.
  */
 export const LOGO_CELLS_STATUS_LINE = Object.freeze([
   "⠀⣄⡘⣧⣼⢃⣠⠀",
   "⠴⠬⠿⠎⠱⠯⠥⠦",
 ]);
 
-/** 17x4 cells: above the install banner. */
 export const LOGO_CELLS_LARGE = Object.freeze([
   "⠀⠀⠀⠀⠀⠸⣿⡄⠀⢠⣿⠇⠀⠀⠀⠀⠀",
   "⠀⠀⣾⣦⡀⠀⢹⣷⠀⣾⡏⠀⢀⣴⣷⠀⠀",
@@ -47,10 +44,9 @@ function rgb(hex) {
 }
 
 /**
- * Color at `position` (0 = left edge, 1 = right edge) along the logo gradient.
  * Same interpolation as theme.mjs logoGradientAt, kept here so the status line
  * doesn't load the theme module (and its ansis dependency) on every refresh.
- * @param {number} position
+ * @param {number} position 0 = left edge, 1 = right edge
  * @returns {number[]}
  */
 function gradientAt(position) {
@@ -67,8 +63,6 @@ function foreground(color) {
 }
 
 /**
- * The symbol as painted cell rows, each column colored along the logo
- * gradient, no background. Without color, returns the plain dots.
  * @param {readonly string[]} cells one of the LOGO_CELLS_* grids
  * @param {{ color?: boolean }} [options]
  * @returns {string[]}
@@ -83,9 +77,6 @@ export function paintLogoCells(cells, { color = true } = {}) {
 }
 
 /**
- * Put a logo (LOGO_CELLS_SMALL unless `cells` says otherwise) to the left of
- * `lines` (two rows; extra lines continue below, indented to line up).
- * Callers decide whether color is on.
  * @param {string[]} lines already-styled lines
  * @param {{ gap?: string, cells?: readonly string[] }} [options]
  * @returns {string[]}

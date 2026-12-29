@@ -22,6 +22,7 @@ const HARNESS_TITLES = Object.freeze({
   [HARNESS.OPENCODE]: "OpenCode",
   [HARNESS.CODEX]: "Codex",
   [HARNESS.PI]: "Pi",
+  [HARNESS.PI_ROAM]: "Pi Roam",
   [HARNESS.VSCODE]: "VS Code Chat",
   [HARNESS.COPILOT_APP]: "GitHub Copilot",
   [HARNESS.COPILOT_CLI]: "GitHub Copilot CLI",

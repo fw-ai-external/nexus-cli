@@ -75,7 +75,10 @@ export const HELPER_TIMEOUT_MS = 15_000;
 const NODE_FINDER_MARKER = "# nexus: run with this Node";
 // Characters a shell would act on in a bare word.
 const SHELL_OPERATORS = /[;&|<>()$`*?{}[\]!#~\r\n\\]/u;
-const isAbsolutePath = (word) => /^\//u.test(word) || /^[A-Za-z]:\\/u.test(word);
+const isWindowsDrivePath = (word) => /^[A-Za-z]:\\/u.test(word);
+const isPosixAbsolutePath = (word) => /^\//u.test(word) && !/^\/\//u.test(word);
+const isAbsolutePath = (word) => isPosixAbsolutePath(word) || isWindowsDrivePath(word);
+const hasDotPathSegment = (word) => word.split(/[\\/]/u).some((segment) => segment === "." || segment === "..");
 const baseName = (word) => word.split(/[\\/]/u).pop() ?? "";
 
 /**
@@ -197,8 +200,208 @@ export function nexusKeyHelperArgv(settings) {
   return [node, script, ...rest];
 }
 
+export function hasConflictingApiKeyHelper(settings) {
+  const helper = settings && typeof settings === "object" ? settings.apiKeyHelper : undefined;
+  if (typeof helper !== "string") return false;
+  const trimmed = helper.trim();
+  if (!trimmed) return false;
+  if (nexusKeyHelperArgv(settings)) return false;
+  if (
+    /(?:^|\s)key\s+export(?:\s|$)/u.test(trimmed)
+    && /(?:^|[/\\])(?:fireconnect|nexus)(?:\.mjs|\.cmd)?['"]?(?:\s|$)/u.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function trustedWindowsDir(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim().replace(/\\+$/u, "");
+  if (!trimmed || !isWindowsDrivePath(trimmed) || trimmed.includes("/") || trimmed.includes("\\\\")) return "";
+  if (/[\r\n\u0000]/u.test(trimmed) || hasDotPathSegment(trimmed)) return "";
+  return trimmed;
+}
+
+export function storedKeyExportScript(pluginRoot) {
+  if (typeof pluginRoot !== "string") return "";
+  const trimmed = pluginRoot.trim().replace(/[\\/]+$/u, "");
+  if (!trimmed || !isAbsolutePath(trimmed) || hasDotPathSegment(trimmed) || /[\r\n\u0000]/u.test(trimmed)) {
+    return "";
+  }
+  const isWindows = isWindowsDrivePath(trimmed);
+  if (isWindows && trimmed.includes("\\\\")) return "";
+  const match = isWindows
+    ? /^(.*)[\\/]mods[\\/]ultrafast-fireworks$/u.exec(trimmed)
+    : /^(.*)\/mods\/ultrafast-fireworks$/u.exec(trimmed);
+  if (!match?.[1]) return "";
+  const sep = isWindows ? "\\" : "/";
+  const prefix = isWindows ? match[1].replaceAll("/", "\\") : match[1];
+  if (isWindows && prefix.includes("\\\\")) return "";
+  return `${prefix}${sep}bin${sep}nexus-key-export.mjs`;
+}
+
+function storedKeyExportScriptsFromPluginDirs(rawDirs) {
+  if (typeof rawDirs !== "string" || !rawDirs.trim()) return [];
+  const delimiter = rawDirs.includes(";") || isWindowsDrivePath(rawDirs.trim()) ? ";" : ":";
+  const scripts = [];
+  for (const entry of rawDirs.split(delimiter)) {
+    const script = storedKeyExportScript(entry);
+    if (script) scripts.push(script);
+  }
+  return scripts;
+}
+
+function parseRateHookCommand(cmd) {
+  if (typeof cmd !== "string") return null;
+  const trimmed = cmd.trim();
+  if (!trimmed || /[\r\n\u0000]/u.test(trimmed)) return null;
+  const looksWindows = /[A-Za-z]:\\/u.test(trimmed);
+  let words = null;
+  if (looksWindows) {
+    words = windowsWords(trimmed);
+    if (!words && !trimmed.includes('"') && !/[%^!\r\n]/u.test(trimmed)) {
+      words = helperWords(trimmed);
+    }
+  } else {
+    if (/"[^"]*[$`][^"]*"/u.test(trimmed)) return null;
+    words = helperWords(trimmed);
+  }
+  if (!words || words.length < 2) return null;
+  const [rawNode, script, ...rest] = words;
+  if (!rawNode || !script) return null;
+  const isBareNode = /^node(?:\.exe)?$/iu.test(rawNode);
+  const isAbsNode = isAbsolutePath(rawNode) && !hasDotPathSegment(rawNode) && /^node(?:\.exe)?$/iu.test(baseName(rawNode));
+  if (!isBareNode && !isAbsNode) return null;
+  if (!isAbsolutePath(script) || hasDotPathSegment(script)) return null;
+  const scriptIsWindows = isWindowsDrivePath(script);
+  if (scriptIsWindows && (/[%!\r\n]/u.test(script) || script.includes("\\\\") || script.endsWith("\\"))) {
+    return null;
+  }
+  const match = scriptIsWindows
+    ? /^(.*)[\\/]bin[\\/]claude-rate-hook\.mjs$/u.exec(script)
+    : /^(.*)\/bin\/claude-rate-hook\.mjs$/u.exec(script);
+  if (!match?.[1]) return null;
+  if (rest.length !== 0) {
+    if (
+      rest.length !== 2
+      || rest[0] !== "--settings-path"
+      || !isAbsolutePath(rest[1])
+      || isWindowsDrivePath(rest[1]) !== scriptIsWindows
+      || hasDotPathSegment(rest[1])
+    ) {
+      return null;
+    }
+  }
+  let node = "";
+  if (isAbsNode) {
+    const nodeIsWindows = isWindowsDrivePath(rawNode);
+    if (
+      nodeIsWindows === scriptIsWindows
+      && (!nodeIsWindows || (!/[%!\r\n]/u.test(rawNode) && !rawNode.includes("\\\\") && !rawNode.endsWith("\\")))
+    ) {
+      node = rawNode;
+    }
+  }
+  const sep = scriptIsWindows ? "\\" : "/";
+  const prefix = scriptIsWindows ? match[1].replaceAll("/", "\\") : match[1];
+  if (scriptIsWindows && prefix.includes("\\\\")) return null;
+  return {
+    node,
+    rateHookScript: script,
+    exportScript: `${prefix}${sep}bin${sep}nexus-key-export.mjs`,
+  };
+}
+
+function parsedRateHooks(settings) {
+  const groups = settings?.hooks?.UserPromptSubmit;
+  if (!Array.isArray(groups)) return [];
+  const parsed = [];
+  for (const group of groups) {
+    const hooks = group && typeof group === "object" && Array.isArray(group.hooks) ? group.hooks : [];
+    for (const hook of hooks) {
+      const entry = parseRateHookCommand(hook?.command);
+      if (entry) parsed.push(entry);
+    }
+  }
+  return parsed;
+}
+
+function rateHookNodeCandidate(settings, expectedRateHookScript) {
+  if (!expectedRateHookScript) return "";
+  const isWindows = isWindowsDrivePath(expectedRateHookScript);
+  const normalize = (p) => {
+    const slashed = p.replaceAll("\\", "/");
+    return isWindows ? slashed.toLowerCase() : slashed;
+  };
+  const expected = normalize(expectedRateHookScript);
+  for (const entry of parsedRateHooks(settings)) {
+    if (entry.node && normalize(entry.rateHookScript) === expected) {
+      return entry.node;
+    }
+  }
+  return "";
+}
+
+export function storedKeyHelperArgvCandidates({ pluginRoot, home, settings = null } = {}) {
+  const rawHome = typeof home === "string" ? home.trim() : "";
+  if (!rawHome || /[\r\n\u0000]/u.test(rawHome) || hasDotPathSegment(rawHome)) return [];
+  const homeIsWindows = isWindowsDrivePath(rawHome);
+  const resolvedHome = homeIsWindows ? trustedWindowsDir(rawHome) : (isPosixAbsolutePath(rawHome) ? rawHome : "");
+  if (!resolvedHome) return [];
+
+  const scripts = [];
+  const seen = new Set();
+  const addScript = (script) => {
+    if (!script || isWindowsDrivePath(script) !== homeIsWindows) return;
+    const key = homeIsWindows ? script.toLowerCase() : script;
+    if (seen.has(key)) return;
+    seen.add(key);
+    scripts.push(script);
+  };
+
+  addScript(storedKeyExportScript(pluginRoot));
+  for (const entry of parsedRateHooks(settings)) {
+    addScript(entry.exportScript);
+  }
+  for (const script of storedKeyExportScriptsFromPluginDirs(settings?.env?.CLAUDE_CODE_PLUGIN_DIRS)) {
+    addScript(script);
+  }
+
+  return scripts.map((script) => {
+    const expectedRateHookScript = script.replace(/nexus-key-export\.mjs$/u, "claude-rate-hook.mjs");
+    const node = rateHookNodeCandidate(settings, expectedRateHookScript);
+    return [node, script, "--home", resolvedHome, "key", "export", "--stored-only"];
+  });
+}
+
+export function storedKeyHelperArgv(options = {}) {
+  return storedKeyHelperArgvCandidates(options)[0] ?? null;
+}
+
 /** Node 22+ is what Nexus runs on (package.json engines). */
 const MIN_NODE_MAJOR = 22;
+
+function sortedSupportedNvmVersions(versions) {
+  if (!Array.isArray(versions)) return [];
+  return versions
+    .map((name) => ({ name: String(name), parts: /^v(\d+)\.(\d+)\.(\d+)$/u.exec(String(name)) }))
+    .filter(({ parts }) => parts && Number(parts[1]) >= MIN_NODE_MAJOR)
+    .sort((a, b) => [1, 2, 3].reduce((order, i) => order || Number(b.parts[i]) - Number(a.parts[i]), 0))
+    .map(({ name }) => name);
+}
+
+function dedupeWindowsPaths(paths) {
+  const seen = new Set();
+  const unique = [];
+  for (const candidate of paths) {
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+  return unique;
+}
 
 /**
  * The Node binaries the mod may run the export with, in order: the one the
@@ -206,24 +409,78 @@ const MIN_NODE_MAJOR = 22;
  * only the user writes: their nvm versions (22+, newest first) and fnm's
  * default under the home the helper names, then Homebrew's and the system's.
  * Never the session's PATH or environment, which a project's settings can
- * set. A Windows Node keeps its fixed install path, so it is the only one.
- * @param {string[]} argv from nexusKeyHelperArgv
- * @param {{ nvmVersions?: string[] }} [options] names under `<home>/.nvm/versions/node`
+ * set. A Windows helper naming its own Node keeps that fixed path; when the
+ * stored-key fallback has no recorded Node on Windows, it checks trusted
+ * per-user (AppData Programs/nvm/fnm, Scoop) and Program Files locations.
+ * @param {string[]} argv from nexusKeyHelperArgv or storedKeyHelperArgv
+ * @param {{
+ *   nvmVersions?: string[],
+ *   programFiles?: string[],
+ *   localAppData?: string,
+ *   appData?: string,
+ *   localNvmVersions?: string[],
+ *   roamingNvmVersions?: string[],
+ * }} [options]
  * @returns {string[]}
  */
-export function helperNodeCandidates(argv, { nvmVersions = [] } = {}) {
-  const [node] = argv;
-  if (!node) return [];
-  if (/^[A-Za-z]:\\/u.test(node)) return [node];
+export function helperNodeCandidates(
+  argv,
+  {
+    nvmVersions = [],
+    programFiles = [],
+    localAppData = "",
+    appData = "",
+    localNvmVersions = [],
+    roamingNvmVersions = [],
+  } = {},
+) {
+  const [node, script = ""] = Array.isArray(argv) ? argv : [];
+  if (node && isWindowsDrivePath(node)) return [node];
+  if (!node && isWindowsDrivePath(script)) {
+    const homeAt = argv.indexOf("--home");
+    const winHome = trustedWindowsDir(homeAt > 0 ? argv[homeAt + 1] ?? "" : "");
+    const resolvedLocalAppData = trustedWindowsDir(localAppData)
+      || (winHome ? `${winHome}\\AppData\\Local` : "");
+    const resolvedAppData = trustedWindowsDir(appData)
+      || (winHome ? `${winHome}\\AppData\\Roaming` : "");
+    const candidates = [];
+    if (resolvedLocalAppData) {
+      candidates.push(`${resolvedLocalAppData}\\Programs\\nodejs\\node.exe`);
+      for (const name of sortedSupportedNvmVersions(localNvmVersions)) {
+        candidates.push(`${resolvedLocalAppData}\\nvm\\${name}\\node.exe`);
+      }
+    }
+    if (resolvedAppData) {
+      for (const name of sortedSupportedNvmVersions(roamingNvmVersions)) {
+        candidates.push(`${resolvedAppData}\\nvm\\${name}\\node.exe`);
+      }
+      candidates.push(`${resolvedAppData}\\fnm\\aliases\\default\\node.exe`);
+    }
+    if (resolvedLocalAppData) {
+      candidates.push(`${resolvedLocalAppData}\\fnm\\aliases\\default\\node.exe`);
+    }
+    if (winHome) {
+      candidates.push(
+        `${winHome}\\scoop\\apps\\nodejs\\current\\node.exe`,
+        `${winHome}\\scoop\\apps\\nodejs-lts\\current\\node.exe`,
+      );
+    }
+    const trustedProgramFiles = (Array.isArray(programFiles) ? programFiles : [])
+      .map(trustedWindowsDir)
+      .filter(Boolean);
+    for (const root of [...trustedProgramFiles, "C:\\Program Files", "C:\\Program Files (x86)"]) {
+      candidates.push(`${root}\\nodejs\\node.exe`);
+    }
+    return dedupeWindowsPaths(candidates);
+  }
+  if (!node && !script) return [];
   const homeAt = argv.indexOf("--home");
   const home = homeAt > 0 ? argv[homeAt + 1] ?? "" : "";
-  const candidates = [node];
-  if (home && isAbsolutePath(home)) {
-    const versions = nvmVersions
-      .map((name) => ({ name, parts: /^v(\d+)\.(\d+)\.(\d+)$/u.exec(String(name)) }))
-      .filter(({ parts }) => parts && Number(parts[1]) >= MIN_NODE_MAJOR)
-      .sort((a, b) => [1, 2, 3].reduce((order, i) => order || Number(b.parts[i]) - Number(a.parts[i]), 0));
-    for (const { name } of versions) candidates.push(`${home}/.nvm/versions/node/${name}/bin/node`);
+  const candidates = node ? [node] : [];
+  if (home && isPosixAbsolutePath(home) && !hasDotPathSegment(home)) {
+    for (const name of sortedSupportedNvmVersions(nvmVersions)) {
+      candidates.push(`${home}/.nvm/versions/node/${name}/bin/node`);
+    }
     candidates.push(`${home}/.local/share/fnm/aliases/default/bin/node`);
     candidates.push(`${home}/Library/Application Support/fnm/aliases/default/bin/node`);
   }
@@ -267,6 +524,53 @@ export const HELPER_BLANK_ENV = Object.freeze(Object.fromEntries([
 /** Most Nodes one check tries for the helper (each can take HELPER_TIMEOUT_MS). */
 export const HELPER_MAX_NODES = 4;
 
+export function sameHelperArgv(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((word, i) => word === b[i]);
+}
+
+export function currentHelperKey(cache, argv, now, maxAgeMs = HELPER_KEY_MS) {
+  if (!cache || !argv || now < cache.at || now - cache.at >= maxAgeMs) return null;
+  return sameHelperArgv(cache.argv, argv) ? cache : null;
+}
+
+function raceWithHelperTimer(fn, timeoutMs, after) {
+  if (!(timeoutMs > 0)) {
+    return Promise.resolve({ timedOut: true, ok: false, value: undefined });
+  }
+  if (typeof after !== "function") {
+    return Promise.resolve()
+      .then(fn)
+      .then(
+        (value) => ({ timedOut: false, ok: true, value }),
+        () => ({ timedOut: false, ok: false, value: undefined }),
+      );
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      try {
+        timer?.cancel?.();
+      } catch {}
+      resolve(result);
+    };
+    try {
+      timer = after(timeoutMs, () => finish({ timedOut: true, ok: false, value: undefined }));
+    } catch {
+      finish({ timedOut: true, ok: false, value: undefined });
+      return;
+    }
+    Promise.resolve()
+      .then(fn)
+      .then(
+        (value) => finish({ timedOut: false, ok: true, value }),
+        () => finish({ timedOut: false, ok: false, value: undefined }),
+      );
+  });
+}
+
 /**
  * The key Nexus's export prints when run as `argv` (from nexusKeyHelperArgv)
  * through `run` (the mod's `$.process.run`, no shell), or the one `cache`
@@ -284,6 +588,9 @@ export const HELPER_MAX_NODES = 4;
  *   cache?: HelperKeyCache | null,
  *   timeoutMs?: number,
  *   maxAgeMs?: number,
+ *   readOnly?: boolean,
+ *   clock?: (() => number | Promise<number>) | null,
+ *   after?: ((ms: number, fn: () => void) => { cancel?: () => void }) | null,
  * }} options
  * @returns {Promise<{ key: string, outcome: string, cache: HelperKeyCache }>}
  */
@@ -295,22 +602,60 @@ export async function keyFromNexusHelper({
   cache = null,
   timeoutMs = HELPER_TIMEOUT_MS,
   maxAgeMs = HELPER_KEY_MS,
+  readOnly = false,
+  clock = null,
+  after = null,
 }) {
-  const same = cache && cache.argv.length === argv.length && cache.argv.every((word, i) => word === argv[i]);
-  if (same && now - cache.at < maxAgeMs) {
+  if (currentHelperKey(cache, argv, now, maxAgeMs)) {
     return { key: cache.key, outcome: cache.outcome, cache };
   }
+  const timedOutOutcome = "Nexus's key helper didn't finish";
+  if (!(timeoutMs > 0)) {
+    return { key: "", outcome: timedOutOutcome, cache: { argv: [...argv], key: "", at: now, outcome: timedOutOutcome } };
+  }
+  const readClock = async (fallback) => {
+    if (typeof clock !== "function") return fallback;
+    try {
+      const current = await clock();
+      return Number.isFinite(current) ? current : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const start = await readClock(now);
+  const deadline = start + timeoutMs;
+  const remainingMs = async () => (
+    typeof clock === "function" ? deadline - (await readClock(start)) : timeoutMs
+  );
+
   let key = "";
   let outcome = "no Node.js found to run Nexus's key helper";
   let list = [];
-  try {
-    list = typeof nodes === "function" ? await nodes() : nodes;
-  } catch {
-    list = [];
+  if (typeof nodes === "function") {
+    const budget = await remainingMs();
+    if (budget <= 0) {
+      return { key: "", outcome: timedOutOutcome, cache: { argv: [...argv], key: "", at: now, outcome: timedOutOutcome } };
+    }
+    const lookedUp = await raceWithHelperTimer(() => nodes(), budget, after);
+    if (lookedUp.timedOut) {
+      return { key: "", outcome: timedOutOutcome, cache: { argv: [...argv], key: "", at: now, outcome: timedOutOutcome } };
+    }
+    list = lookedUp.ok ? lookedUp.value : [];
+  } else {
+    list = nodes;
   }
+
+  const tail = readOnly ? [...argv.slice(1), "--read-only"] : argv.slice(1);
   for (const node of (Array.isArray(list) ? list : []).filter(Boolean).slice(0, HELPER_MAX_NODES)) {
-    ({ key, outcome } = await runHelperOnce(run, [node, ...argv.slice(1)], timeoutMs));
-    if (key) break;
+    const budget = await remainingMs();
+    if (budget <= 0) {
+      outcome = timedOutOutcome;
+      break;
+    }
+    const attempt = await runHelperOnce(run, [node, ...tail], budget, after, readOnly);
+    key = attempt.key;
+    outcome = attempt.outcome;
+    if (key || attempt.timedOut || attempt.stopRetrying) break;
   }
   const next = { argv: [...argv], key, at: now, outcome };
   return { key, outcome, cache: next };
@@ -318,22 +663,38 @@ export async function keyFromNexusHelper({
 
 /**
  * One run of the helper: its key, or "" and why.
- * @param {(argv: string[], init: { timeoutMs: number, env: Record<string, string> }) => Promise<{ exitCode: number, stdout: string }>} run
+ * @param {(argv: string[], init: { timeoutMs: number, env: Record<string, string> }) => Promise<{ exitCode: number, stdout: string, stderr?: string }>} run
  * @param {string[]} argv
  * @param {number} timeoutMs
+ * @param {((ms: number, fn: () => void) => { cancel?: () => void }) | null} [after]
+ * @param {boolean} [readOnly]
  */
-async function runHelperOnce(run, argv, timeoutMs) {
-  try {
-    // Blank, so a project's settings can't load code into this Node.
-    const result = await run([...argv], { timeoutMs, env: { ...HELPER_BLANK_ENV } });
-    if (result?.exitCode !== 0) {
-      return { key: "", outcome: `Nexus's key helper exited ${result?.exitCode ?? "without a code"}` };
-    }
-    const key = keyFromHelperOutput(result.stdout);
-    return { key, outcome: key ? "" : "Nexus's key helper printed no Fireworks key" };
-  } catch {
-    return { key: "", outcome: "Nexus's key helper didn't finish" };
+async function runHelperOnce(run, argv, timeoutMs, after = null, readOnly = false) {
+  // Blank, so a project's settings can't load code into this Node.
+  const raced = await raceWithHelperTimer(
+    () => run([...argv], { timeoutMs, env: { ...HELPER_BLANK_ENV } }),
+    timeoutMs,
+    after,
+  );
+  if (raced.timedOut) {
+    return { key: "", outcome: "Nexus's key helper didn't finish", timedOut: true, stopRetrying: false };
   }
+  if (!raced.ok) {
+    return { key: "", outcome: "Nexus's key helper didn't finish", timedOut: false, stopRetrying: false };
+  }
+  const result = raced.value;
+  if (result?.exitCode !== 0) {
+    const stderr = typeof result?.stderr === "string" ? result.stderr : "";
+    if (stderr.includes("No Fireworks API key found")) {
+      return { key: "", outcome: "Nexus's key helper printed no Fireworks key", timedOut: false, stopRetrying: true };
+    }
+    if (readOnly && stderr.includes("usage: nexus-key-export")) {
+      return { key: "", outcome: "Nexus's key helper does not support --read-only", timedOut: false, stopRetrying: true };
+    }
+    return { key: "", outcome: `Nexus's key helper exited ${result?.exitCode ?? "without a code"}`, timedOut: false, stopRetrying: false };
+  }
+  const key = keyFromHelperOutput(result.stdout);
+  return { key, outcome: key ? "" : "Nexus's key helper printed no Fireworks key", timedOut: false, stopRetrying: false };
 }
 
 /**

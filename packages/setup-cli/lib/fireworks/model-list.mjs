@@ -11,7 +11,7 @@ import {
   preferLatestAliases,
 } from "./models.mjs";
 import { stripViaFireworksSuffix } from "./label-suffix.mjs";
-import { isUltrafastEntry } from "./model-specs.mjs";
+import { isFlexEntry, isUltrafastEntry } from "./model-specs.mjs";
 import { isThirdPartyCatalogEntry } from "./third-party-models.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
 import { KNOWN_AUTO_MODEL_IDS, isRetiredModelId } from "./model-id.mjs";
@@ -91,8 +91,10 @@ export function organizeCatalogForDisplay(catalog) {
   // listed, as in INDIVIDUAL MODELS.
   const usRouters = nonSmart.filter((entry) => entry.id.includes("/routers/") && isUsRouter(entry));
   const fastRouters = routers.filter(isFastLatestRouter);
+  const flexRouters = routers.filter(isFlexEntry);
   const latestRouters = routers.filter((entry) => (
     !isFastLatestRouter(entry)
+    && !isFlexEntry(entry)
     && entry.shortId.endsWith("-latest")
   ));
   // Every versioned model the catalog serves, newest first — no family
@@ -114,6 +116,11 @@ export function organizeCatalogForDisplay(catalog) {
       title: "FAST ROUTERS",
       description: "higher tokens per second",
       entries: sortEntries(fastRouters),
+    },
+    {
+      title: "FLEX ROUTERS",
+      description: "lower price, slower responses",
+      entries: sortEntries(flexRouters),
     },
     {
       title: "US-ONLY ROUTERS",

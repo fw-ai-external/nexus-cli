@@ -386,11 +386,13 @@ const runsLeanExporter = (helper) => {
   const words = windows ? windowsWords(text.slice(windowsNodeEnvClear.length)) : helperWords(text);
   if (!words || !words.length) return false;
   const finder = !windows && (words[0].split(/[\\/]/).pop() === "sh") && words[1] === "-c"
-    && typeof words[2] === "string" && words[2].startsWith("# nexus: run with this Node") && Boolean(words[3]);
+    && typeof words[2] === "string"
+    && (words[2].startsWith("# nexus: run with this Node") || words[2].startsWith(": nexus: run with this Node"))
+    && Boolean(words[3]);
   const node = finder ? words[3] : words[0];
   const [script = "", ...tail] = finder ? words.slice(4) : words.slice(1);
   const rest = tail[0] === "--home" && tail[1] ? tail.slice(2) : tail;
-  const isNode = finder || /^node(?:\.exe)?$/i.test(node.split(/[\\/]/).pop() ?? "");
+  const isNode = /^node(?:js)?(?:[-._@]?v?\d+(?:\.\d+)*)?(?:\.exe)?$/u.test((node.split(/[\\/]/).pop() ?? "").toLowerCase());
   // The Windows form: Node and the script are absolute drive paths.
   if (windows && !(/^[A-Za-z]:\\/.test(node) && /^[A-Za-z]:\\/.test(script))) return false;
   return isNode && /(?:^|[\\/])nexus-key-export\.mjs$/.test(script)

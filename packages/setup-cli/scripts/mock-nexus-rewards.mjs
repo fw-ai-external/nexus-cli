@@ -24,13 +24,14 @@
  *   on            start a POWERUP Ultra-fast window (5h) and show the banner
  *   off           end the boost
  *   replay        play the banner again for the current boost
+ *   feedback on|off|reset   set the account default, prohibit prompts, or clear the policy
  *   reason <text> the reward's reason text (default "You sent 5M tokens!")
  *   hours <n>     the boost window length (default 5)
  *   status        show the mock's state
  *   quit          stop
  *
  * Serves /verifyApiKey (any key, a fixed mock account) and the account's
- * Ultra-fast status and rewards; anything else is a 404. Request bodies
+ * policy, Ultra-fast status and rewards; anything else is a 404. Request bodies
  * are never read, and no key is printed or stored.
  *
  * `replay` starts a new activation, so the mod, which remembers what it
@@ -48,6 +49,7 @@ const PORT = portArg >= 0 ? Number(args[portArg + 1]) : 8799;
 const ACCOUNT = "mock-account";
 
 const state = {
+  feedback: "NEXUS_FEEDBACK_MODE_UNSPECIFIED",
   active: false,
   startedAt: 0,
   hours: 5,
@@ -121,6 +123,9 @@ const server = http.createServer((req, res) => {
   if (req.method === "GET" && pathname === "/verifyApiKey") {
     return json({}, { "x-fireworks-account-id": ACCOUNT });
   }
+  if (req.method === "GET" && pathname === `/v1/accounts/${ACCOUNT}/policySettings`) {
+    return json({ nexusFeedbackMode: state.feedback });
+  }
   if (req.method === "GET" && pathname === `/v1/accounts/${ACCOUNT}/nexusUltrafastStatus`) {
     log(`  ← mod asked for the Ultra-fast status (boost ${state.active ? "on" : "off"})`);
     return json(ultrafastStatus());
@@ -133,6 +138,12 @@ const server = http.createServer((req, res) => {
 });
 
 const commands = {
+  feedback(value) {
+    const modes = { on: "DEFAULT_ON", off: "FORCE_OFF", reset: "NEXUS_FEEDBACK_MODE_UNSPECIFIED" };
+    if (!Object.hasOwn(modes, value)) return log("Usage: feedback on|off|reset");
+    state.feedback = modes[value];
+    log(`Feedback policy: ${state.feedback}`);
+  },
   on() {
     state.active = true;
     state.startedAt = Date.now();
@@ -180,7 +191,7 @@ server.listen(PORT, "127.0.0.1", () => {
   console.log("In another terminal, start Claude Code with:");
   console.log(`  NEXUS_ULTRAFAST_MOCK_URL=http://127.0.0.1:${PORT} claude`);
   console.log("");
-  console.log("Commands: on · off · replay · reason <text> · hours <n> · status · quit");
+  console.log("Commands: on · off · replay · feedback on|off|reset · reason <text> · hours <n> · status · quit");
   rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: "mock> " });
   rl.prompt();
   rl.on("line", (line) => {

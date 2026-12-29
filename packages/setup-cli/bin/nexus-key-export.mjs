@@ -14,8 +14,13 @@ import { fileURLToPath } from "node:url";
 import { exportFireworksApiKey } from "../lib/keys/export-key.mjs";
 import { SHELL_ONLY_KEY_STORE_ENV } from "../lib/keys/shell-key-store-env.mjs";
 
-/** @param {string[]} argv @returns {string | null} the home, or null when the shape is wrong */
-export function parseKeyExportArgs(argv) {
+/**
+ * Strict positional match: `--read-only` is only accepted after `--stored-only`
+ * (e.g. `key export --read-only --stored-only` returns null).
+ * @param {string[]} argv
+ * @returns {{ home: string, readOnly: boolean } | null}
+ */
+export function parseKeyExportCommand(argv) {
   const args = [...argv];
   let home = process.env.HOME ?? "";
   if (args[0] === "--home") {
@@ -23,7 +28,16 @@ export function parseKeyExportArgs(argv) {
     home = args[1];
     args.splice(0, 2);
   }
-  return args.join(" ") === "key export --stored-only" ? home : null;
+  const joined = args.join(" ");
+  if (joined === "key export --stored-only") return { home, readOnly: false };
+  if (joined === "key export --stored-only --read-only") return { home, readOnly: true };
+  return null;
+}
+
+/** @param {string[]} argv @returns {string | null} the home, or null when the shape is wrong */
+export function parseKeyExportArgs(argv) {
+  const parsed = parseKeyExportCommand(argv);
+  return parsed && !parsed.readOnly ? parsed.home : null;
 }
 
 /**
@@ -143,11 +157,12 @@ export async function runKeyExport(argv, {
   env = process.env,
   exists = existsSync,
 } = {}) {
-  const given = parseKeyExportArgs(argv);
+  const parsed = parseKeyExportCommand(argv);
+  const given = parsed?.home ?? null;
   // Absolute before the move, so a relative --home isn't resolved twice.
   const home = given ? path.resolve(given) : given;
   if (home === null) {
-    stderr.write("usage: nexus-key-export [--home <dir>] key export --stored-only\n");
+    stderr.write("usage: nexus-key-export [--home <dir>] key export --stored-only [--read-only] (--read-only must follow --stored-only)\n");
     return 1;
   }
   if (!home) {
@@ -173,7 +188,10 @@ export async function runKeyExport(argv, {
     env.PATH = trustedPosixKeyStorePath(home);
   }
   try {
-    stdout.write(await exportKey(home, { storedOnly: true }));
+    stdout.write(await exportKey(home, {
+      storedOnly: true,
+      ...(parsed.readOnly ? { readOnly: true } : {}),
+    }));
     return 0;
   } catch (error) {
     stderr.write(`${error?.message ?? error}\n`);

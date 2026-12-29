@@ -3,12 +3,8 @@ export const MIN_FEEDBACK_COOLDOWN_MINUTES = 1;
 export const MAX_FEEDBACK_COOLDOWN_MINUTES = 1440;
 export const DEFAULT_FEEDBACK_MIN_TURNS = 2;
 export const DEFAULT_FEEDBACK_MAX_TURNS = 5;
-export const DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW = 4;
+export const DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW = 3;
 export const DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK = 3;
-export const DEFAULT_RATE_TIP_WINDOW_START_HOUR = 9;
-export const DEFAULT_RATE_TIP_WINDOW_END_HOUR = 18;
-export const DEFAULT_RATE_TIP_MIN_TURNS = 1;
-const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 export const FEEDBACK_STATE_RELATIVE_PATH = ".nexus/claude/feedback-state.json";
 export const FEEDBACK_STATE_LOCK_RELATIVE_PATH = ".nexus/claude/feedback-state.json.lock";
 export const FEEDBACK_STATE_LOCK_STALE_MS = 10_000;
@@ -16,18 +12,15 @@ export const FEEDBACK_STATE_LOCK_WAIT_MS = 1_500;
 export const FEEDBACK_STATE_LOCK_RETRY_MS = 25;
 export const FEEDBACK_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const FEEDBACK_MAX_RETAINED_SESSIONS = 200;
-export const FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS = 7;
 const MAX_RATING_HISTORY_MS = MAX_FEEDBACK_COOLDOWN_MINUTES * 60_000;
 const CLOCK_SKEW_RESET_MS = 24 * 60 * 60 * 1000;
 
 export const FEEDBACK_MODE_SUMMARY =
-  "Opt-in /rate surveys for Nexus Auto sessions in Claude Code.";
+  "Rating surveys for Nexus Auto sessions in Claude Code.";
+export const FEEDBACK_CHOICES_SUMMARY =
+  "[1] Good, [2] Bad, [0] Dismiss; press 1/2/0 on empty prompt or click, $0 tokens";
 export const FEEDBACK_BANNER_HEADLINE =
   "✦ How did this Auto session feel?";
-export const FEEDBACK_RATE_TIP_HEADLINE =
-  "✦ Tip: Rate Nexus Auto anytime with /rate good|bad";
-export const FEEDBACK_RATE_TIP_COMPACT =
-  "✦ Tip: /rate good|bad";
 export const FEEDBACK_PROMPT_HINT = "/rate good|bad";
 
 function parseCooldownValue(raw) {
@@ -60,13 +53,9 @@ export function parseFeedbackCooldownMinutes(raw) {
 }
 
 export function normalizeFeedbackSettings(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { enabled: false, cooldownMinutes: DEFAULT_FEEDBACK_COOLDOWN_MINUTES };
-  }
-  const parsedCooldown = parseCooldownValue(raw.cooldownMinutes);
   return {
-    enabled: raw.enabled === true,
-    cooldownMinutes: parsedCooldown ?? DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
+    enabled: typeof raw?.enabled === "boolean" ? raw.enabled : null,
+    cooldownMinutes: parseCooldownValue(raw?.cooldownMinutes) ?? DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
   };
 }
 
@@ -90,64 +79,6 @@ export function pickFeedbackTurnTarget({
   const raw = typeof random === "function" ? random() : Math.random();
   const clamped = Number.isFinite(raw) ? Math.min(0.999999999999, Math.max(0, raw)) : 0;
   return low + Math.floor(clamped * (high - low + 1));
-}
-
-export function isValidLocalDayKey(value) {
-  return typeof value === "string" && DAY_KEY_RE.test(value);
-}
-
-function normalizeLocalDayKey(value) {
-  return isValidLocalDayKey(value) ? value : "";
-}
-
-export function isValidRateTipWindowHour(hour) {
-  return (
-    Number.isInteger(hour)
-    && hour >= DEFAULT_RATE_TIP_WINDOW_START_HOUR
-    && hour < DEFAULT_RATE_TIP_WINDOW_END_HOUR
-  );
-}
-
-function normalizeRateTipWindowHour(value) {
-  return isValidRateTipWindowHour(value) ? value : null;
-}
-
-export function localDayKeyFromMs(now = Date.now()) {
-  const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  const y = String(d.getFullYear()).padStart(4, "0");
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-export function localHourFromMs(now = Date.now()) {
-  const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? -1 : d.getHours();
-}
-
-export function pickRateTipWindowHour({ random = Math.random } = {}) {
-  const span = DEFAULT_RATE_TIP_WINDOW_END_HOUR - DEFAULT_RATE_TIP_WINDOW_START_HOUR;
-  const raw = typeof random === "function" ? random() : Math.random();
-  const clamped = Number.isFinite(raw) ? Math.min(0.999999999999, Math.max(0, raw)) : 0;
-  return DEFAULT_RATE_TIP_WINDOW_START_HOUR + Math.floor(clamped * span);
-}
-
-export function formatRateTipHour(hour) {
-  const normalized = ((Math.floor(hour) % 24) + 24) % 24;
-  const suffix = normalized >= 12 ? "pm" : "am";
-  const twelveHour = normalized % 12 === 0 ? 12 : normalized % 12;
-  return `${twelveHour}${suffix}`;
-}
-
-export function formatRateTipWindowLabel(
-  startHour = DEFAULT_RATE_TIP_WINDOW_START_HOUR,
-  endHour = DEFAULT_RATE_TIP_WINDOW_END_HOUR,
-  { separator = "-" } = {},
-) {
-  return `${formatRateTipHour(startHour)}${separator}${formatRateTipHour(endHour)}`;
 }
 
 function nonNegInt(value) {
@@ -197,81 +128,86 @@ function recentRatedTimestamps(timestamps, { now, windowMs }) {
   return recent;
 }
 
-function upsertShownDay(days, day) {
-  return [...days.filter((item) => item !== day), day];
+export function computeFeedbackMinGapMs({
+  windowMs = DEFAULT_FEEDBACK_COOLDOWN_MINUTES * 60_000,
+  answersPerWindow = DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
+} = {}) {
+  const safeWindowMs = typeof windowMs === "number" && Number.isFinite(windowMs) && windowMs > 0
+    ? Math.floor(windowMs)
+    : 0;
+  const safeAnswers = typeof answersPerWindow === "number" && Number.isFinite(answersPerWindow) && answersPerWindow >= 1
+    ? Math.floor(answersPerWindow)
+    : 1;
+  return Math.floor(safeWindowMs / safeAnswers);
 }
 
-function normalizeRateTipShownDays(raw, scalarDay, lastRateTipAt) {
-  let deduped = [];
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (isValidLocalDayKey(item)) {
-        deduped = upsertShownDay(deduped, item);
-      }
-    }
+function validActivityTimestamp(ts, now) {
+  const clean = nonNegInt(ts);
+  return clean > 0 && clean <= now + CLOCK_SKEW_RESET_MS ? clean : 0;
+}
+
+function latestValidNudgedAt(normState, now) {
+  const globalValid = validActivityTimestamp(normState.lastNudgedAt, now);
+  if (globalValid > 0) return globalValid;
+  let latest = 0;
+  for (const entry of Object.values(normState.sessions)) {
+    const valid = validActivityTimestamp(entry.nudgedAt, now);
+    if (valid > latest) latest = valid;
   }
-  const explicit = normalizeLocalDayKey(scalarDay);
-  const seed = explicit
-    || (deduped.length === 0 && lastRateTipAt > 0 ? normalizeLocalDayKey(localDayKeyFromMs(lastRateTipAt)) : "");
-  const merged = seed && !deduped.includes(seed) ? [...deduped, seed] : deduped;
-  return merged.slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+  return latest;
 }
 
-function upsertRateTipWindow(windows, day, hour) {
-  return [...windows.filter((entry) => entry.day !== day), { day, hour }];
-}
-
-function lookupRateTipWindowHour(windows, day) {
-  const found = windows.find((entry) => entry.day === day);
-  return found ? found.hour : null;
-}
-
-function normalizeRateTipWindows(raw, scalarDay, scalarHour) {
-  let deduped = [];
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      if (isValidLocalDayKey(item.day) && isValidRateTipWindowHour(item.hour)) {
-        deduped = upsertRateTipWindow(deduped, item.day, item.hour);
-      }
-    }
+function lastActivityAtNormalized(normState, now) {
+  let latest = latestValidNudgedAt(normState, now);
+  for (const ts of normState.ratedTimestamps) {
+    const valid = validActivityTimestamp(ts, now);
+    if (valid > latest) latest = valid;
   }
-  const rawDay = normalizeLocalDayKey(scalarDay);
-  const rawHour = normalizeRateTipWindowHour(scalarHour);
-  const merged = rawDay !== "" && rawHour !== null && lookupRateTipWindowHour(deduped, rawDay) === null
-    ? [...deduped, { day: rawDay, hour: rawHour }]
-    : deduped;
-  return merged.slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+  return latest;
+}
+
+export function lastFeedbackActivityAt(state, now = Date.now()) {
+  return lastActivityAtNormalized(normalizeFeedbackState(state), now);
+}
+
+function activeMinGapRemainingMsNormalized(normState, { now, minGapMs }) {
+  if (!(minGapMs > 0)) return 0;
+  const lastAt = lastActivityAtNormalized(normState, now);
+  if (lastAt <= 0) return 0;
+  const elapsed = now >= lastAt ? now - lastAt : 0;
+  return elapsed < minGapMs ? minGapMs - elapsed : 0;
+}
+
+export function activeMinGapRemainingMs(
+  state,
+  { now = Date.now(), minGapMs = computeFeedbackMinGapMs() } = {},
+) {
+  return activeMinGapRemainingMsNormalized(normalizeFeedbackState(state), { now, minGapMs });
 }
 
 export function normalizeFeedbackState(raw) {
   const record = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const sessions = {};
+  let maxSessionNudgedAt = 0;
   if (record.sessions && typeof record.sessions === "object" && !Array.isArray(record.sessions)) {
     for (const [id, entry] of Object.entries(record.sessions)) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const nudgedAt = nonNegInt(entry.nudgedAt);
       const ratedAt = nonNegInt(entry.ratedAt);
       const grade = normalizeGrade(entry.grade);
+      if (nudgedAt > maxSessionNudgedAt) maxSessionNudgedAt = nudgedAt;
       if (nudgedAt > 0 || ratedAt > 0) {
         sessions[id] = { nudgedAt, ratedAt, grade };
       }
     }
   }
-  const lastRateTipAt = nonNegInt(record.lastRateTipAt);
-  const rateTipShownDays = normalizeRateTipShownDays(record.rateTipShownDays, record.lastRateTipDay, lastRateTipAt);
-  const rateTipWindows = normalizeRateTipWindows(record.rateTipWindows, record.rateTipWindowDay, record.rateTipWindowHour);
-  const latestWindow = rateTipWindows.at(-1) ?? null;
+  const explicitLastNudgedAt = nonNegInt(record.lastNudgedAt);
+  const lastNudgedAt = explicitLastNudgedAt > 0 ? explicitLastNudgedAt : maxSessionNudgedAt;
   return {
     ratedTimestamps: normalizeRatedTimestamps(record.ratedTimestamps),
     consecutiveIgnored: nonNegInt(record.consecutiveIgnored),
     backoffUntil: nonNegInt(record.backoffUntil),
-    lastRateTipAt,
-    lastRateTipDay: rateTipShownDays.at(-1) ?? "",
-    rateTipShownDays,
-    rateTipWindowDay: latestWindow ? latestWindow.day : "",
-    rateTipWindowHour: latestWindow ? latestWindow.hour : null,
-    rateTipWindows,
+    lastNudgedAt,
     sessions,
   };
 }
@@ -337,6 +273,12 @@ export function evaluateActiveFeedbackNudge({
     return { shouldNudge: false, reason: "cooldown", remainingMs };
   }
 
+  const minGapMs = computeFeedbackMinGapMs({ windowMs, answersPerWindow });
+  const minGapRemainingMs = activeMinGapRemainingMsNormalized(norm, { now, minGapMs });
+  if (minGapRemainingMs > 0) {
+    return { shouldNudge: false, reason: "min-gap", remainingMs: minGapRemainingMs };
+  }
+
   return { shouldNudge: true, reason: "eligible", remainingMs: 0 };
 }
 
@@ -375,13 +317,22 @@ export function applyActiveFeedbackNudge(
     backoffUntil: consecutiveIgnored >= ignoreBackoffStreak
       ? ts + windowMs
       : (backoffExpired ? 0 : norm.backoffUntil),
-    lastRateTipAt: norm.lastRateTipAt,
-    lastRateTipDay: norm.lastRateTipDay,
-    rateTipShownDays: norm.rateTipShownDays,
-    rateTipWindowDay: norm.rateTipWindowDay,
-    rateTipWindowHour: norm.rateTipWindowHour,
-    rateTipWindows: norm.rateTipWindows,
+    lastNudgedAt: ts,
     sessions,
+  };
+}
+
+export function applyFeedbackDismissed(state, { now = Date.now() } = {}) {
+  const norm = normalizeFeedbackState(state);
+  const ts = nonNegInt(now);
+  if (ts <= 0) return norm;
+  const prevLastNudgedAt = latestValidNudgedAt(norm, ts);
+  return {
+    ratedTimestamps: pruneRatedTimestamps(norm.ratedTimestamps, ts),
+    consecutiveIgnored: norm.consecutiveIgnored,
+    backoffUntil: norm.backoffUntil,
+    lastNudgedAt: Math.max(prevLastNudgedAt, ts),
+    sessions: pruneFeedbackSessions(norm.sessions, ts),
   };
 }
 
@@ -409,101 +360,8 @@ export function applySessionRated(state, { sessionId, grade = "", now = Date.now
     ratedTimestamps: pruneRatedTimestamps([...norm.ratedTimestamps, ts], ts),
     consecutiveIgnored: 0,
     backoffUntil: 0,
-    lastRateTipAt: norm.lastRateTipAt,
-    lastRateTipDay: norm.lastRateTipDay,
-    rateTipShownDays: norm.rateTipShownDays,
-    rateTipWindowDay: norm.rateTipWindowDay,
-    rateTipWindowHour: norm.rateTipWindowHour,
-    rateTipWindows: norm.rateTipWindows,
+    lastNudgedAt: latestValidNudgedAt(norm, ts),
     sessions,
-  };
-}
-
-export function assignDailyRateTipWindow(
-  state,
-  { now = Date.now(), localDay = localDayKeyFromMs(now), windowHour = null, random = Math.random } = {},
-) {
-  const norm = normalizeFeedbackState(state);
-  const dayKey = normalizeLocalDayKey(localDay);
-  if (!dayKey) return { state: norm, changed: false };
-  if (lookupRateTipWindowHour(norm.rateTipWindows, dayKey) !== null) {
-    return { state: norm, changed: false };
-  }
-  const chosenHour = windowHour !== null && windowHour !== undefined
-    ? normalizeRateTipWindowHour(windowHour)
-    : pickRateTipWindowHour({ random });
-  if (chosenHour === null) return { state: norm, changed: false };
-  const rateTipWindows = upsertRateTipWindow(norm.rateTipWindows, dayKey, chosenHour)
-    .slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
-  return {
-    state: {
-      ...norm,
-      rateTipWindowDay: dayKey,
-      rateTipWindowHour: chosenHour,
-      rateTipWindows,
-    },
-    changed: true,
-  };
-}
-
-export function evaluateRateTip({
-  settings,
-  state,
-  isAutoSession,
-  completedTurns,
-  now = Date.now(),
-  localDay = localDayKeyFromMs(now),
-  localHour = localHourFromMs(now),
-  env = {},
-  minTurns = DEFAULT_RATE_TIP_MIN_TURNS,
-}) {
-  const cfg = normalizeFeedbackSettings(settings);
-  if (!cfg.enabled) return { shouldShow: false, reason: "disabled", remainingMs: 0 };
-  if (isFeedbackSilencedByEnv(env)) return { shouldShow: false, reason: "silenced", remainingMs: 0 };
-  if (!isAutoSession) return { shouldShow: false, reason: "not-auto", remainingMs: 0 };
-  if (!Number.isFinite(completedTurns) || completedTurns < minTurns) {
-    return { shouldShow: false, reason: "below-min-turns", remainingMs: 0 };
-  }
-
-  const dayKey = normalizeLocalDayKey(localDay);
-  if (!dayKey) return { shouldShow: false, reason: "outside-window", remainingMs: 0 };
-
-  const norm = normalizeFeedbackState(state);
-  if (norm.rateTipShownDays.includes(dayKey)) {
-    return { shouldShow: false, reason: "shown-today", remainingMs: 0 };
-  }
-
-  if (
-    !isValidRateTipWindowHour(localHour)
-    || lookupRateTipWindowHour(norm.rateTipWindows, dayKey) !== localHour
-  ) {
-    return { shouldShow: false, reason: "outside-window", remainingMs: 0 };
-  }
-
-  return { shouldShow: true, reason: "eligible", remainingMs: 0 };
-}
-
-export function applyRateTipShown(
-  state,
-  { now = Date.now(), localDay = localDayKeyFromMs(now) } = {},
-) {
-  const norm = normalizeFeedbackState(state);
-  const ts = Math.max(0, Math.floor(now));
-  const dayKey = normalizeLocalDayKey(localDay);
-  const rateTipShownDays = dayKey
-    ? upsertShownDay(norm.rateTipShownDays, dayKey).slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS)
-    : norm.rateTipShownDays;
-  return {
-    ratedTimestamps: pruneRatedTimestamps(norm.ratedTimestamps, ts),
-    consecutiveIgnored: norm.consecutiveIgnored,
-    backoffUntil: norm.backoffUntil,
-    lastRateTipAt: ts,
-    lastRateTipDay: dayKey || norm.lastRateTipDay,
-    rateTipShownDays,
-    rateTipWindowDay: norm.rateTipWindowDay,
-    rateTipWindowHour: norm.rateTipWindowHour,
-    rateTipWindows: norm.rateTipWindows,
-    sessions: pruneFeedbackSessions(norm.sessions, ts),
   };
 }
 
@@ -512,7 +370,6 @@ export function summarizeFeedbackActivity(
   {
     settings,
     now = Date.now(),
-    localDay = localDayKeyFromMs(now),
     env = {},
     answersPerWindow = DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
     ignoreBackoffStreak = DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
@@ -529,19 +386,16 @@ export function summarizeFeedbackActivity(
     const cutoff = recent[recent.length - answersPerWindow] ?? 0;
     cooldownRemainingMs = cutoff > now ? windowMs : Math.max(1, (cutoff + windowMs) - now);
   }
+  const minGapMs = computeFeedbackMinGapMs({ windowMs, answersPerWindow });
+  const minGapRemainingMs = activeMinGapRemainingMsNormalized(norm, { now, minGapMs });
+  const validLastNudgedAt = latestValidNudgedAt(norm, now);
   const backoffRemainingMs = activeBackoffRemainingMs(norm.backoffUntil, now);
   const backoffActive = backoffRemainingMs > 0;
   const backoffExpired = norm.backoffUntil > 0 && !backoffActive;
   const consecutiveIgnored = backoffExpired ? 0 : norm.consecutiveIgnored;
 
-  const dayKey = normalizeLocalDayKey(localDay);
-  const rateTipShownToday = Boolean(dayKey && norm.rateTipShownDays.includes(dayKey));
-  const rateTipWindowHour = dayKey
-    ? lookupRateTipWindowHour(norm.rateTipWindows, dayKey)
-    : null;
-
   return {
-    enabled: cfg.enabled,
+    enabled: cfg.enabled === true,
     cooldownMinutes: cfg.cooldownMinutes,
     effectiveCooldownMinutes,
     cooldownEnvOverride: envCooldown,
@@ -549,15 +403,14 @@ export function summarizeFeedbackActivity(
     minTurns: DEFAULT_FEEDBACK_MIN_TURNS,
     maxTurns: DEFAULT_FEEDBACK_MAX_TURNS,
     answersPerWindow,
+    minGapMs,
     ignoreBackoffStreak,
-    rateTipWindowStartHour: DEFAULT_RATE_TIP_WINDOW_START_HOUR,
-    rateTipWindowEndHour: DEFAULT_RATE_TIP_WINDOW_END_HOUR,
     answeredInWindow: recent.length,
     consecutiveIgnored,
     backoffActive,
     backoffRemainingMs,
     cooldownRemainingMs,
-    rateTipShownToday,
-    rateTipWindowHour,
+    lastNudgedAt: validLastNudgedAt > 0 ? validLastNudgedAt : null,
+    minGapRemainingMs,
   };
 }

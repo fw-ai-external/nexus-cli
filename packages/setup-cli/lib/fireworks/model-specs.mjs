@@ -347,6 +347,32 @@ function routerCatalogIdCandidates(modelRef) {
   return [...new Set(candidates)];
 }
 
+/**
+ * The Flex or Flex Spot mode the catalog lists a router under, or null: the
+ * row's serving mode, or the tier of the rate cached under the router's own id
+ * (a router hidden from the picker keeps only that).
+ */
+function listedFlexMode(modelRef) {
+  for (const routerId of routerCatalogIdCandidates(modelRef)) {
+    for (const mode of [lookupCatalogEntryById(routerId)?.serverlessMode, lookupCachedServerlessPricing(routerId)?.tier]) {
+      if (mode === FLEX_MODE || mode === FLEX_SPOT_MODE) {
+        return mode;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a ref names a Flex router: the catalog's mode for it, or the
+ * `-flex` slug when the catalog lists none.
+ * @param {string} modelRef
+ */
+export function isFlexRouterRef(modelRef) {
+  const listed = routerCatalogIdCandidates(modelRef).some((routerId) => lookupCatalogEntryById(routerId)?.serverlessMode);
+  return listedFlexMode(modelRef) === FLEX_MODE || (!listed && isFlexShortId(specShortIdFromModelRef(modelRef)));
+}
+
 /** Live base model for a router alias from the warmed serverless catalog, if known. */
 export function resolveLiveRouterBaseModelId(modelRef) {
   for (const routerId of routerCatalogIdCandidates(modelRef)) {
@@ -358,14 +384,34 @@ export function resolveLiveRouterBaseModelId(modelRef) {
   return null;
 }
 
-/** Append a serving-tier word ("Fast", "Ultra-fast") unless the label already ends with it. */
+/** Append a serving-tier word ("Fast", "Ultra-fast", "Flex") unless the label already ends with it. */
 function appendTierLabel(label, tier) {
   const trimmed = stripViaFireworksSuffix(label);
   return trimmed.toLowerCase().endsWith(` ${tier.toLowerCase()}`) ? trimmed : `${trimmed} ${tier}`;
 }
 
 /** Display word for each non-standard serving tier a router can have. */
-export const SERVING_TIER_LABELS = Object.freeze({ fast: "Fast", ultrafast: "Ultra-fast" });
+export const SERVING_TIER_LABELS = Object.freeze({ fast: "Fast", ultrafast: "Ultra-fast", flex: "Flex" });
+
+const FLEX_MODE = "flex";
+const FLEX_SPOT_MODE = "flex-spot";
+const FLEX_SUFFIX = "-flex";
+const FLEX_SPOT_SUFFIX = "-flex-spot";
+
+function isFlexShortId(shortId) {
+  return Boolean(shortId?.endsWith?.(FLEX_SUFFIX));
+}
+
+/**
+ * Whether a catalog entry is a Flex router: the row's own serving mode, or the
+ * `-flex` slug when the entry carries no mode. Flex Spot (`-flex-spot`) is a
+ * different mode and never matches.
+ * @param {{ shortId?: string, serverlessMode?: string }} entry
+ */
+export function isFlexEntry(entry) {
+  const mode = entry?.serverlessMode ?? "";
+  return mode ? mode === FLEX_MODE : isFlexShortId(entry?.shortId);
+}
 
 /** True for Ultra-fast mode router slugs (`*-ultrafast`). */
 function isUltrafastShortId(shortId) {
@@ -386,17 +432,17 @@ export function isUltrafastEntry(entry) {
 }
 
 /**
- * Whether `routerRef` is a serving-mode router (Fast, Ultra-fast, Turbo) of the
+ * Whether `routerRef` is a serving-mode router (Fast, Ultra-fast, Turbo, Flex) of the
  * model `servedRef` names: the same model at its own rates. Reads the catalog's
  * router base model and pricing tier; a cold cache falls back to the slug
- * (`<model>-fast`, `<model>-ultrafast`, `<model>-turbo`).
+ * (`<model>-fast`, `<model>-ultrafast`, `<model>-turbo`, `<model>-flex`).
  * @param {string} routerRef
  * @param {string} servedRef
  * @returns {boolean}
  */
 export function isModeRouterOf(routerRef, servedRef) {
   const served = specShortIdFromModelRef(servedRef);
-  const slugBase = specShortIdFromModelRef(routerRef).match(/^(.+)-(?:fast|ultrafast|turbo)$/)?.[1];
+  const slugBase = specShortIdFromModelRef(routerRef).match(/^(.+)-(?:fast|ultrafast|turbo|flex)$/)?.[1];
   const baseModelId = resolveLiveRouterBaseModelId(routerRef);
   if (!baseModelId) {
     return slugBase === served;
@@ -441,6 +487,9 @@ export function resolveRouterEntryDisplayName(routerId, baseDisplayName, { prici
   if (isUltrafastShortId(shortId) || pricingTier === "ultrafast") {
     return appendLatestRouterSuffix(routerId, appendTierLabel(label, SERVING_TIER_LABELS.ultrafast));
   }
+  if (isFlexShortId(shortId) || pricingTier === FLEX_MODE) {
+    return appendTierLabel(label, SERVING_TIER_LABELS.flex);
+  }
   const needsFastTier = shortId.endsWith("-fast-latest")
     || shortId.endsWith("-fast")
     || shortId.endsWith("-fast-us")
@@ -481,7 +530,18 @@ function isUnpricedUsRouter(modelRef) {
 
 /** Static rates for a ref, or null (see isUnpricedUsRouter). */
 export function lookupSpecPricing(modelRef) {
-  return isUnpricedUsRouter(modelRef) ? null : lookupModelSpec(modelRef)?.pricing ?? null;
+  if (isUnpricedUsRouter(modelRef) || isUnpricedFlexRouter(modelRef)) {
+    return null;
+  }
+  return lookupModelSpec(modelRef)?.pricing ?? null;
+}
+
+// A Flex or Flex Spot router without a spec of its own resolves to its base
+// model's spec, whose rates are the standard ones.
+function isUnpricedFlexRouter(modelRef) {
+  const shortId = canonicalSpecShortId(modelRef);
+  return (isFlexShortId(shortId) || shortId.endsWith(FLEX_SPOT_SUFFIX) || Boolean(listedFlexMode(modelRef)))
+    && !FIREWORKS_MODEL_SPECS[shortId];
 }
 
 /** Append " (US)" unless the label already ends with it. */
@@ -577,7 +637,7 @@ export function lookupModelSpec(modelRef) {
 
 /**
  * Whether a bare short slug is a router (not a model). Suffix-based so new
- * `*-fast` / `*-ultrafast` / `*-latest` / `*-turbo` router slugs are classified
+ * `*-fast` / `*-ultrafast` / `*-flex` / `*-latest` / `*-turbo` router slugs are classified
  * correctly without needing a hand-maintained list — `fullFireworksResourceId` relies on
  * this to pick `routers/` vs `models/`, so a stale list would mis-expand a
  * real router id to a non-existent `accounts/fireworks/models/...` path.
@@ -596,6 +656,8 @@ export function isRouterShortId(shortId) {
     || shortId.endsWith("-latest")
     || shortId.endsWith("-fast")
     || isUltrafastShortId(shortId)
+    || isFlexShortId(shortId)
+    || shortId.endsWith(FLEX_SPOT_SUFFIX)
     || shortId.endsWith("-turbo")
     || (isUsRouterShortId(shortId) && (
       Boolean(FIREWORKS_MODEL_SPECS[shortId])
@@ -643,13 +705,23 @@ export function pricingMatchesModelRefTier(modelRef, pricing) {
   if (pricing.tier === "priority") {
     return false;
   }
+  const shortId = specShortIdFromModelRef(modelRef);
+  // A Flex or Flex Spot ref is priced by its own mode only: no rate is shown
+  // rather than another mode's. `-flex-spot` also ends in `-spot`, so it is
+  // matched before Spot.
+  if (shortId.endsWith(FLEX_SPOT_SUFFIX)) {
+    return pricing.tier === "flex-spot";
+  }
+  if (isFlexShortId(shortId)) {
+    return pricing.tier === FLEX_MODE;
+  }
   if (requiresSpotTierPricing(modelRef)) {
     return pricing.tier === "spot";
   }
   // Other mode tiers (spot, or a mode added later) only price their own
   // `*-<mode>` router, never a standard ref.
   if (pricing.tier && pricing.tier !== "standard" && pricing.tier !== "fast") {
-    return specShortIdFromModelRef(modelRef).endsWith(`-${pricing.tier}`);
+    return shortId.endsWith(`-${pricing.tier}`);
   }
   const wantsFast = requiresFastTierPricing(modelRef);
   return wantsFast ? pricing.tier === "fast" : pricing.tier !== "fast";
@@ -661,6 +733,12 @@ export function isUsableCachedServerlessPricing(modelRef, pricing) {
   // rate for one, and a rate an older catalog cached was its global model's.
   if (!pricing || (pricing.input <= 0 && pricing.output <= 0) || isUsRouterRef(modelRef)) {
     return false;
+  }
+  // A router the catalog lists as Flex is priced by that mode whatever its
+  // slug, so it never borrows its base model's standard rate.
+  const flexMode = listedFlexMode(modelRef);
+  if (flexMode) {
+    return pricing.tier === flexMode;
   }
   return pricingMatchesModelRefTier(modelRef, pricing);
 }

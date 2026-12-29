@@ -20,7 +20,7 @@ import {
   hasNexusSessionRecord,
   recordedNexusSessionIds,
 } from "../session-records.mjs";
-import { canonicalSpecShortId, foldModelVersion, isModeRouterOf } from "../../../fireworks/model-specs.mjs";
+import { canonicalSpecShortId, foldModelVersion, isFlexRouterRef, isModeRouterOf } from "../../../fireworks/model-specs.mjs";
 import { usageCostDigits } from "./format.mjs";
 import {
   formatCostEstimateNote,
@@ -380,6 +380,21 @@ export function attributedModel(entry, message) {
   return requested && !isSyntheticModel(served) && isModeRouterOf(requested, served) ? requested : served;
 }
 
+/**
+ * The model a call is priced as once its records are merged. Claude Code can
+ * write the request on one record and the usage on another, so a Flex request
+ * is matched against the merged pair, not the single record `model` came from.
+ * @param {string} model the richest record's `attributedModel`
+ * @param {string} served
+ * @param {string | undefined} requested
+ * @returns {string}
+ */
+export function mergedCallModel(model, served, requested) {
+  return requested && !isSyntheticModel(served) && isFlexRouterRef(requested) && isModeRouterOf(requested, served)
+    ? requested
+    : model;
+}
+
 export function proUltrafastPinModel(served, requested) {
   if (!requested || !hasProUltrafastPricing()) return served;
   if (lookupFireworksPricing(requested)?.tier === "ultrafast" && isModeRouterOf(requested, served)) return requested;
@@ -491,7 +506,7 @@ export function parseClaudeUsageLog(text) {
 
   const rows = calls.map(({ model, served, requestedModel, usage, turn: rowTurn }) => {
     const pin = proUltrafastPinModel(served, requestedModel);
-    return { ...computeClaudeUsageCost(pin === served ? model : pin, usage, requestedModel), turn: rowTurn };
+    return { ...computeClaudeUsageCost(pin === served ? mergedCallModel(model, served, requestedModel) : pin, usage, requestedModel), turn: rowTurn };
   });
   rows.currentTurn = turn;
   rows.lastCallDecodeTps = lastCallDecodeTokensPerSecond(calls);

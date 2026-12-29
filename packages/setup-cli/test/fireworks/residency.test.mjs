@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import { writeFileSync, mkdirSync } from "node:fs";
+import { loadAccountFeedback } from "../../lib/fireworks/account-policy.mjs";
 import {
   accountUnsupportedResidency,
   activeAccountResidency,
@@ -18,6 +19,7 @@ import {
   residencyInferenceHost,
   useAccountResidency,
 } from "../../lib/fireworks/residency.mjs";
+import { loadFeedbackMode } from "../../lib/ratings/feedback-store.mjs";
 
 const GLOBAL_V1 = "https://api.fireworks.ai/inference/v1";
 
@@ -114,12 +116,38 @@ describe("fetchAccountResidency", () => {
     });
   });
 
+  test("warms feedback from the same policy response without a second lookup", async () => {
+    const policy = { residency: "US", nexusFeedbackMode: "FORCE_OFF" };
+    await withGateway({ policy }, async (requests) => {
+      const key = "example-credential";
+      const home = process.env.HOME;
+      assert.equal(await fetchAccountResidency(` ${key} `, { home, accountId: "example-account" }), "US");
+      assert.equal(await loadFeedbackMode(home, key, process.env.NEXUS_GATEWAY_URL), "FORCE_OFF");
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].authorization, `Bearer ${key}`);
+    });
+  });
+
   test("answers no residency for an account without a policy row or residency", async () => {
     await withGateway({ policyStatus: 404 }, async () => {
       assert.equal(await fetchAccountResidency("fw_key"), "");
     });
     await withGateway({ policy: { rules: [] } }, async () => {
       assert.equal(await fetchAccountResidency("fw_key"), "");
+    });
+  });
+
+  test("a missing policy still means no residency, but cannot lift a feedback block", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    await withGateway({ policyStatus: 404 }, async () => {
+      const { HOME: home, NEXUS_GATEWAY_URL: gatewayUrl } = process.env;
+      const key = "example-credential";
+      const accountId = "example-account";
+      await loadAccountFeedback(home, key, { gatewayUrl, policy: { nexusFeedbackMode: "FORCE_OFF" } });
+      t.mock.timers.tick(1);
+      assert.equal(await fetchAccountResidency(key, { home, accountId }), "");
+      assert.equal(await loadFeedbackMode(home, key, gatewayUrl), "FORCE_OFF");
+      assert.equal(await loadAccountFeedback(home, key, { gatewayUrl, accountId, ttlMs: 0 }), "FORCE_OFF");
     });
   });
 

@@ -3,7 +3,7 @@ import os from "node:os";
 import process from "node:process";
 import { globalConfigPath } from "../config/global-config.mjs";
 import { writeFileAtomicSync } from "../io/atomic-write.mjs";
-import { verifyFireworksApiKey } from "../keys/verify-api-key.mjs";
+import { fetchAccountPolicy, loadAccountFeedback } from "./account-policy.mjs";
 import { FIREWORKS_GATEWAY_URL } from "./models.mjs";
 import { RESIDENCY_INFERENCE_ORIGINS, supportedResidency } from "./residency-regions.mjs";
 import { catalogKeyFingerprint, ensureCacheParent, scopedCacheFilePath } from "./serverless-catalog-cache.mjs";
@@ -98,10 +98,10 @@ function storeAccountResidency(apiKey, residency) {
  * null). `NEXUS_TEST_RESIDENCY` answers for specs, which stay offline
  * ("UNAVAILABLE" for a failed lookup).
  * @param {string} apiKey
- * @param {{ timeoutMs?: number, accountId?: string }} [options]
+ * @param {{ timeoutMs?: number, accountId?: string, home?: string }} [options]
  * @returns {Promise<Residency | null>}
  */
-export async function fetchAccountResidency(apiKey, { timeoutMs = RESIDENCY_FETCH_TIMEOUT_MS, accountId: knownAccountId = "" } = {}) {
+export async function fetchAccountResidency(apiKey, { timeoutMs = RESIDENCY_FETCH_TIMEOUT_MS, accountId, home } = {}) {
   unsupportedResidency = "";
   if (process.env.NEXUS_RESIDENCY_LOOKUP === "0") return null;
   if (process.env.NEXUS_TEST === "1") {
@@ -110,24 +110,12 @@ export async function fetchAccountResidency(apiKey, { timeoutMs = RESIDENCY_FETC
   }
   if (!apiKey) return null;
   try {
-    const gatewayUrl = process.env.NEXUS_GATEWAY_URL?.trim() || FIREWORKS_GATEWAY_URL;
-    const deadline = Date.now() + timeoutMs;
-    let accountId = String(knownAccountId ?? "").trim().replace(/^accounts\//, "");
-    if (!accountId) {
-      const verified = await verifyFireworksApiKey(apiKey, { gatewayUrl, timeoutMs, quiet: true });
-      accountId = String(verified?.accountId ?? "").trim().replace(/^accounts\//, "");
-      if (!verified?.ok || !accountId) return null;
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return null;
-    const response = await fetch(`${gatewayUrl}/v1/accounts/${encodeURIComponent(accountId)}/policySettings`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(remaining),
-    });
-    // An account that never saved a policy has no row: no residency.
-    if (response.status === 404) return "";
-    if (!response.ok) return null;
-    const policy = await response.json();
+    const gatewayUrl = (process.env.NEXUS_GATEWAY_URL?.trim() || FIREWORKS_GATEWAY_URL).replace(/\/+$/, "");
+    const requestedAt = Date.now();
+    const policy = await fetchAccountPolicy(apiKey, { gatewayUrl, accountId, timeoutMs });
+    if (policy === undefined) return "";
+    if (!policy) return null;
+    if (home) await loadAccountFeedback(home, apiKey, { gatewayUrl, policy, requestedAt });
     return classifyPolicyResidency(policy?.residency);
   } catch {
     return null;
@@ -141,14 +129,14 @@ export async function fetchAccountResidency(apiKey, { timeoutMs = RESIDENCY_FETC
  * its recorded residency (see activeAccountResidency), so an unreadable
  * policy never moves a harness off its endpoint. Never throws.
  * @param {string} apiKey
- * @param {{ accountId?: string }} [options] see fetchAccountResidency
+ * @param {{ accountId?: string, home?: string }} [options] see fetchAccountResidency
  * @returns {Promise<Residency | null>}
  */
-export async function refreshAccountResidency(apiKey, { accountId } = {}) {
+export async function refreshAccountResidency(apiKey, { accountId, home } = {}) {
   unsupportedResidency = "";
   // Turned off: unknown, so nothing (not even a cached answer) moves a harness.
   if (process.env.NEXUS_RESIDENCY_LOOKUP === "0") return null;
-  const fetched = await fetchAccountResidency(apiKey, { accountId });
+  const fetched = await fetchAccountResidency(apiKey, { accountId, home });
   // A region Nexus can't set up is unknown; a cached answer must not stand in.
   if (unsupportedResidency) return null;
   if (fetched !== null) {
@@ -186,7 +174,7 @@ export function unsupportedResidencyNote(residency) {
  * @returns {Promise<{ residency?: Residency }>}
  */
 export async function resolveHarnessResidency(apiKey, harnessId, home, { onNote = () => {} } = {}) {
-  const residency = await refreshAccountResidency(apiKey);
+  const residency = await refreshAccountResidency(apiKey, { home });
   if (residency !== null) return { residency };
   const recorded = recordedHarnessResidency(harnessId, home);
   useAccountResidency(recorded);

@@ -21,6 +21,19 @@ export function isLegacyLiteralConfigRef(stored) {
     && !isEnvConfigRef(stored);
 }
 
+export function envVarFromApiKeyRef(rawApiKey, defaultEnvName = "") {
+  const value = typeof rawApiKey === "string" ? rawApiKey.trim() : "";
+  if (!value) return "";
+  if (defaultEnvName && value === defaultEnvName) return defaultEnvName;
+  if (value.startsWith("${") && value.endsWith("}")) {
+    return value.slice(2, -1).trim();
+  }
+  if (value.startsWith("$")) {
+    return value.slice(1).trim();
+  }
+  return "";
+}
+
 async function ensureKeychainSecret(key, home) {
   if (!key) {
     return true;

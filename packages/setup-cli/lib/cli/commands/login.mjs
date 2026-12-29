@@ -14,6 +14,14 @@ import { claudePathsFor, deepseekPathsFor, deepseekRestoreOverrides, pathOverrid
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
 import { claudeSettingsKeyCopy } from "../../harnesses/claude/key-helper.mjs";
 import { codexConfigUsesKeyExport } from "../../harnesses/codex/core.mjs";
+import {
+  piRoamDataDir,
+  piRoamHasBackup,
+  piRoamHoldsNoKeyCopy,
+  piRoamModelsPath,
+  piRoamRoutedByNexus,
+  readPiRoamModelsIfExists,
+} from "../../harnesses/pi-roam/core.mjs";
 import { DeepseekProfileClaimSkipError, readClaimedDeepseekKey } from "../../harnesses/deepseek/core.mjs";
 import { deleteSecret, hasSecret } from "../../keys/secret-store.mjs";
 import { connectedConfigFiles, syncBakedKeysAfterStore } from "../../keys/sync.mjs";
@@ -35,7 +43,6 @@ import {
 import { accent, check, link, withSpinner } from "../../ui/term.mjs";
 import { runBrowserSignIn, runInteractiveSignIn, runSsoBrowserFlow } from "../../auth/login/flows.mjs";
 import {
-  KEYS_URL,
   fail,
   loginNonInteractive,
   runJsonCommand,
@@ -44,15 +51,10 @@ import { promptYesNo } from "../../auth/login/prompts.mjs";
 import { signInForKeyManagement } from "../../auth/login/sign-in-token.mjs";
 import { KEY_ACTIONS_VERSION, revokeViaWebApp, usePasteCode, webAuthorizeVersion } from "../../auth/web-authorize.mjs";
 
+import { loadAccountFeedback } from "../../fireworks/account-policy.mjs";
 import { clearCreditStandingCache } from "../../fireworks/credit-standing.mjs";
 
-export { KEYS_URL };
-export {
-  promptAccountChoice,
-  promptAccountKind,
-  promptYesNo,
-} from "../../auth/login/prompts.mjs";
-export { runInteractiveSignIn, signInSucceeded } from "../../auth/login/flows.mjs";
+export { signInSucceeded } from "../../auth/login/flows.mjs";
 
 function requireHome(ctx) {
   const home = ctx.home || (process.env.HOME ?? "");
@@ -364,7 +366,10 @@ export async function runLoginCommand(ctx) {
         // The account's plan may have changed since the catalog was cached.
         // A rotation skips this: storing the new key refetches its catalog.
         if (result.ok) {
-          await withSpinner("Refreshing your model list…", () => refreshCatalogCacheForHome(home, existing));
+          await withSpinner("Refreshing your model list…", () => Promise.all([
+            refreshCatalogCacheForHome(home, existing),
+            loadAccountFeedback(home, existing, { accountId: result.accountId }),
+          ]));
         }
         return;
       }
@@ -386,6 +391,32 @@ export async function runLoginCommand(ctx) {
 }
 
 /**
+ * The path overrides of each Pi Roam models.json still holding a literal key,
+ * with the --data-dir `on` recorded for it; {} for the default file.
+ * @param {string} home
+ * @param {string[]} files
+ * @param {{ customPaths?: unknown, enabled?: boolean }} [options]
+ */
+async function piRoamKeyCopyOverrides(home, files, { customPaths, enabled = false } = {}) {
+  const recorded = Array.isArray(customPaths) ? customPaths : [];
+  const defaultFile = path.resolve(piRoamModelsPath(home, ""));
+  const copies = [];
+  for (const file of files) {
+    if (await piRoamHoldsNoKeyCopy(file)) continue;
+    if (file === defaultFile) {
+      // The default file is always checked: count it only if Nexus connected it.
+      const owned = enabled || await piRoamHasBackup({ modelsPath: file, dataDir: piRoamDataDir(home) })
+        || piRoamRoutedByNexus((await readPiRoamModelsIfExists(file, { lenient: true })).models);
+      if (owned) copies.push({});
+      continue;
+    }
+    const match = recorded.find((item) => typeof item?.configPath === "string" && path.resolve(item.configPath) === file);
+    copies.push({ configPath: file, ...(typeof match?.dataDir === "string" && match.dataDir ? { dataDir: match.dataDir } : {}) });
+  }
+  return copies;
+}
+
+/**
  * Connected harnesses keep their own copy of the key in their settings, and
  * logout leaves their routing alone: say so, and how to remove the copies.
  * A harness in `keyless` reads the stored key itself, so it holds no copy.
@@ -393,8 +424,10 @@ export async function runLoginCommand(ctx) {
  * @param {import("../../config/global-config.mjs").HarnessConfigMap} harnesses
  * @param {Set<string>} [keyless]
  * @param {string} [platform]
+ * @param {Record<string, Record<string, string>[]>} [copyOverrides] per harness, the
+ *   path overrides of each config holding a copy, so each gets its own `off`
  */
-async function bakedKeyCopiesNote(home, harnesses, keyless = new Set(), platform = process.platform) {
+export async function bakedKeyCopiesNote(home, harnesses, keyless = new Set(), platform = process.platform, copyOverrides = {}) {
   const ids = Object.keys(harnesses).filter((id) => isEnabledFireworksHarness(harnesses, id) && !keyless.has(id));
   const deepseekPaths = harnesses[HARNESS.DEEPSEEK]?.customPaths;
   const deepseekCommands = new Set();
@@ -422,12 +455,32 @@ async function bakedKeyCopiesNote(home, harnesses, keyless = new Set(), platform
     }
   }
   if (deepseekCommands.size && !ids.includes(HARNESS.DEEPSEEK)) ids.push(HARNESS.DEEPSEEK);
+  // A copy at a config still connected counts even after `off` elsewhere cleared the harness flag.
+  for (const [id, copies] of Object.entries(copyOverrides)) {
+    if (copies?.length && !keyless.has(id) && !ids.includes(id)) ids.push(id);
+  }
   if (!ids.length) {
     return { line: "", claimNotes };
   }
   const names = ids.map((id) => HARNESS_COMMANDS.find((entry) => entry.command === id)?.name ?? id);
-  const commands = ids.flatMap((id) => id !== HARNESS.DEEPSEEK ? [accent(`nexus ${id} off`)]
-    : deepseekCommands.size ? [...deepseekCommands] : [deepseekFallback]).join(", ");
+  const offCommands = (id) => {
+    const copies = copyOverrides[id];
+    if (!copies?.length) return [accent(`nexus ${id} off`)];
+    return copies.map((overrides) => {
+      const custom = Object.keys(overrides).length > 0;
+      if (!custom && !customHome) return accent(`nexus ${id} off`);
+      const flags = pathOverrideFlags(overrides, { platform });
+      const unprintable = platform === "win32" || /[\p{Cc}\p{Cf}]/u.test(homeFlag + flags) || (custom && !flags);
+      if (!unprintable) return accent(`nexus ${id} off ${homeFlag}${flags}`.trimEnd());
+      const original = [
+        ...(custom ? ["--config-path and, if used, --data-dir"] : []),
+        ...(customHome ? ["--home"] : []),
+      ].join(", plus the original ");
+      return `${accent(`nexus ${id} off`)} (with the original ${original})`;
+    });
+  };
+  const commands = [...new Set(ids.flatMap((id) => id !== HARNESS.DEEPSEEK ? offCommands(id)
+    : deepseekCommands.size ? [...deepseekCommands] : [deepseekFallback]))].join(", ");
   const line = `Note: ${names.join(", ")} still ${ids.length === 1 ? "has" : "have"} a copy of the key in `
     + `${ids.length === 1 ? "its" : "their"} settings and can keep using it until it is revoked. `
     + `To remove the ${ids.length === 1 ? "copy" : "copies"}: ${commands}`;
@@ -675,8 +728,20 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   const claudeCopies = (await Promise.all(claudeSettings.map((paths) => claudeSettingsKeyCopy(paths))))
     .filter((copy) => copy !== "unrouted");
   const claudeKeyless = claudeCopies.length > 0 && claudeCopies.every((copy) => copy === "none");
-  const keyless = new Set([...(codexKeyless ? [HARNESS.CODEX] : []), ...(claudeKeyless ? [HARNESS.CLAUDE] : [])]);
-  const { line: bakedLine, claimNotes } = await bakedKeyCopiesNote(home, config.harnesses ?? {}, keyless, ctx.platform);
+  // Pi Roam likewise, where every models.json it is connected at runs Nexus's key command.
+  const piRoamConfigs = await connectedConfigFiles(home, HARNESS.PI_ROAM, config.harnesses?.[HARNESS.PI_ROAM]?.customPaths);
+  const piRoamCopies = await piRoamKeyCopyOverrides(home, piRoamConfigs, {
+    customPaths: config.harnesses?.[HARNESS.PI_ROAM]?.customPaths,
+    enabled: config.harnesses?.[HARNESS.PI_ROAM]?.enabled === true,
+  });
+  const piRoamKeyless = piRoamCopies.length === 0;
+  const keyless = new Set([
+    ...(codexKeyless ? [HARNESS.CODEX] : []),
+    ...(claudeKeyless ? [HARNESS.CLAUDE] : []),
+    ...(piRoamKeyless ? [HARNESS.PI_ROAM] : []),
+  ]);
+  const { line: bakedLine, claimNotes } = await bakedKeyCopiesNote(home, config.harnesses ?? {}, keyless, ctx.platform,
+    { [HARNESS.PI_ROAM]: piRoamCopies });
 
   const providersToClear = autoProviderKeysToClear(config);
   if (!hadSecret && !config.apiKey) {

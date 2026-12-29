@@ -137,7 +137,7 @@ describe("claimSessionPriceHealing", () => {
     });
   });
 
-  it("prunes markers older than a week", () => {
+  it("prunes markers older than a week without deleting other caches in the directory", () => {
     withTempHome((home) => {
       const prev = process.env.NEXUS_TEST;
       delete process.env.NEXUS_TEST;
@@ -145,14 +145,22 @@ describe("claimSessionPriceHealing", () => {
         const dir = path.join(home, ".nexus", "statusline-refresh");
         mkdirSync(dir, { recursive: true });
         const stale = path.join(dir, "old.refreshed");
+        const staleClaim = path.join(dir, "old.0123456789abcdef.claim");
+        const policyCache = path.join(dir, "account-feedback-0123456789abcdef.json");
         writeFileSync(stale, "1");
+        writeFileSync(staleClaim, "1");
+        writeFileSync(policyCache, JSON.stringify({ mode: "FORCE_OFF" }));
         const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
         utimesSync(stale, weekAgo, weekAgo);
+        utimesSync(staleClaim, weekAgo, weekAgo);
+        utimesSync(policyCache, weekAgo, weekAgo);
         assert.equal(
           claimSessionPriceHealing({ home, transcriptPath: "/t/new.jsonl", usage: unpricedUsage() }),
           true,
         );
         assert.equal(existsSync(stale), false);
+        assert.equal(existsSync(staleClaim), false);
+        assert.equal(existsSync(policyCache), true);
         assert.equal(claimFiles(home, "new").length, 1);
       } finally {
         if (prev === undefined) {

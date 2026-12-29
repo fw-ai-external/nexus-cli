@@ -1168,9 +1168,9 @@ describe("fireconnect login / logout", () => {
     // which one the key belongs to — same TTY-only subprocess pattern as
     // promptAccountKind.
     function runAccountPrompt(accountNames, input) {
-      const loginPath = path.join(__dirname, "../../lib/cli/commands/login.mjs");
+      const promptsPath = path.join(__dirname, "../../lib/auth/login/prompts.mjs");
       const script = `
-        import { promptAccountChoice } from ${JSON.stringify(importSpecifier(loginPath))};
+        import { promptAccountChoice } from ${JSON.stringify(importSpecifier(promptsPath))};
         const idx = await promptAccountChoice(${JSON.stringify(accountNames)});
         process.stdout.write("RESULT:" + JSON.stringify(idx));
       `;
@@ -1215,9 +1215,9 @@ describe("fireconnect login / logout", () => {
 
   describe("promptYesNo", () => {
     function runYesNo(input, runYesNoOptions = "{}") {
-      const loginPath = path.join(__dirname, "../../lib/cli/commands/login.mjs");
+      const promptsPath = path.join(__dirname, "../../lib/auth/login/prompts.mjs");
       const script = `
-        import { promptYesNo } from ${JSON.stringify(importSpecifier(loginPath))};
+        import { promptYesNo } from ${JSON.stringify(importSpecifier(promptsPath))};
         const answer = await promptYesNo("Proceed?", ${runYesNoOptions});
         process.stdout.write("RESULT:" + JSON.stringify(answer));
       `;

@@ -4,7 +4,6 @@ import { warmTestCatalogSnapshot } from "../../helpers.mjs";
 import { setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
   patchCodexCatalogRefRaw,
-  patchCodexModelRaw,
   patchCodexProviderAuthRaw,
   patchFireconnectRoutingRaw,
   stripFireconnectRoutingRaw,
@@ -60,17 +59,6 @@ describe("codex-toml-patch", () => {
     assert.match(stripped, /\[\[mcp_servers\]\]/);
     assert.doesNotMatch(stripped, /model_provider = "fireworks-ai"/);
     assert.doesNotMatch(stripped, /\[model_providers\.fireworks-ai\]/);
-  });
-
-  it("patches the root model for Codex 0.134+ routing", () => {
-    const input = patchFireconnectRoutingRaw("", ROUTING);
-    const updated = patchCodexModelRaw(
-      input,
-      "kimi-k3-fast",
-    );
-    assert.match(updated, /model = "kimi-k3-fast"/);
-    assert.match(updated, /model_provider = "fireworks-ai"/);
-    assert.equal(parseToml(updated).root.model, "kimi-k3-fast");
   });
 
   it("replaces existing root routing keys when enabling", () => {
@@ -213,12 +201,11 @@ describe("codex-toml-patch", () => {
     assert.match(patched, /experimental_bearer_token = "fw_test_key_12345"/);
     assert.doesNotMatch(patched, /env_key = "FIREWORKS_API_KEY"/);
 
-    const updated = patchCodexModelRaw(patched, "glm-5p2");
-    const withAuth = patchCodexProviderAuthRaw(updated, {
+    const withAuth = patchCodexProviderAuthRaw(patched, {
       apiKey: "fw_test_key_12345",
       literalAuth: true,
     });
-    assert.match(withAuth, /model = "glm-5p2"/);
+    assert.equal(parseToml(withAuth).root.model, ROUTING.modelId);
     assert.match(withAuth, /experimental_bearer_token = "fw_test_key_12345"/);
   });
 
@@ -237,7 +224,6 @@ describe("codex-toml-patch", () => {
     assert.equal(doc.model_catalog_json, payload);
     assert.equal(doc.model_providers["fireworks-ai"].experimental_bearer_token, payload);
 
-    assert.equal(assertOnlyOwnKey(patchCodexModelRaw(ROUTED_CHATGPT(), payload)).model, payload);
     assert.equal(assertOnlyOwnKey(patchCodexCatalogRefRaw(ROUTED_CHATGPT(), payload)).model_catalog_json, payload);
     const auth = patchCodexProviderAuthRaw(patchFireconnectRoutingRaw("", { ...ROUTING, apiKey: "fw_OLD", literalAuth: true }), {
       apiKey: payload, literalAuth: true,

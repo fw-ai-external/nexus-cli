@@ -197,10 +197,12 @@ function pruneMarkers(dir) {
   }
   const now = Date.now();
   for (const name of names) {
+    if (!name.endsWith(".refreshed") && !name.endsWith(".claim")) {
+      continue;
+    }
     const file = path.join(dir, name);
     try {
-      const info = statSync(file);
-      // The session-record directory lives here and keeps its own retention.
+      const info = lstatSync(file);
       if (info.isFile() && now - info.mtimeMs > MARKER_TTL_MS) {
         rmSync(file, { force: true });
       }

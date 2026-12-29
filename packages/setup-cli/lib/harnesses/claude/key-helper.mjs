@@ -30,17 +30,22 @@ import { storedKeyNeedsShellEnv } from "../../keys/shell-env-probe.mjs";
 import { SHELL_ONLY_KEY_STORE_ENV, withoutShellKeyStoreEnv } from "../../keys/shell-key-store-env.mjs";
 import {
   NODE_FINDER_SHELL,
+  NODE_FINDER_STRICT_ONE_LINE_SCRIPT,
   WINDOWS_NODE_ENV_CLEAR,
+  isKnownStrictOneLineFinderScript,
+  isNodeBinaryName,
   nodeFinderStrictHasNode,
   parseNodeFinderArgv,
   withoutWindowsNodeEnvClear,
 } from "../../system/node-finder.mjs";
 import { WINDOWS_BARE_WORD, shellWords, windowsHelperWords } from "../../system/shell-words.mjs";
+import { sanitizeSingleLine } from "../../ui/sanitize.mjs";
 import {
   claudeFireworksKeyFrom,
   fireworksHostnameFromBaseUrl,
   isNativeClaudeCredential,
   isNexusApiKeyHelper,
+  runsLeanExporter,
 } from "./env-key.mjs";
 
 /**
@@ -163,6 +168,85 @@ export function claudeKeyHelperParts(command) {
     : { finder: false, script: "", node: words[0], entry: words.slice(1) };
 }
 
+/**
+ * Whether the configured helper runs the same export as the one `on` would
+ * write now: the same form (an older Nexus wrote the Node directly; it is
+ * re-pointed through the node finder), the same finder script text (a later
+ * Nexus may change it), and the same entry script, home and arguments.
+ * Which Node it names is left alone while it exists, so an upgrade under
+ * another Node doesn't flip it back and forth; once that Node is gone it is
+ * re-pointed.
+ * @param {string} configured
+ * @param {string} current
+ * @param {{ nodeExists?: (file: string) => boolean }} [deps]
+ */
+export function sameKeyHelper(configured, current, { nodeExists = existsSync } = {}) {
+  const a = claudeKeyHelperParts(configured);
+  const b = claudeKeyHelperParts(current);
+  if (!a || !b || a.finder !== b.finder || a.script !== b.script) return false;
+  if (a.entry.length !== b.entry.length || a.entry.some((arg, i) => arg !== b.entry[i])) return false;
+  return nodeExists(a.node);
+}
+
+const WINDOWS_ABSOLUTE_PATH_RE = /^[A-Za-z]:\\/u;
+
+function isAbsoluteForHelper(file, isWindowsForm) {
+  return typeof file === "string" && (isWindowsForm ? WINDOWS_ABSOLUTE_PATH_RE.test(file) : file.startsWith("/"));
+}
+
+function isNodeBinaryPath(file, isWindowsForm) {
+  if (!isAbsoluteForHelper(file, isWindowsForm) || file.endsWith("/") || (isWindowsForm && file.endsWith("\\"))) {
+    return false;
+  }
+  const name = isWindowsForm ? path.win32.basename(file) : path.posix.basename(file);
+  return isNodeBinaryName(name);
+}
+
+function isExporterScriptPath(file, isWindowsForm) {
+  if (!isAbsoluteForHelper(file, isWindowsForm)) return false;
+  return isWindowsForm
+    ? /[\\/]nexus-key-export\.mjs$/u.test(file)
+    : file.endsWith("/nexus-key-export.mjs");
+}
+
+// Upgrade repointing must only rewrite helpers Nexus itself wrote (known strict one-line
+// finder or Windows env-clear form, absolute Node/script, and exact --home exporter args)
+// so user-authored commands that merely invoke nexus-key-export.mjs are left untouched.
+export function isRepointableKeyHelper(configured, current, home) {
+  if (typeof configured !== "string" || typeof current !== "string" || !home) return false;
+  if (/[\0\r\n]/u.test(configured) || /[\0\r\n]/u.test(current)) return false;
+  if (!runsLeanExporter(configured) || !runsLeanExporter(current)) return false;
+
+  const a = claudeKeyHelperParts(configured);
+  const b = claudeKeyHelperParts(current);
+  if (!a || !b || a.finder !== b.finder) return false;
+
+  const isWindowsForm = !b.finder;
+  if (isWindowsForm) {
+    if (b.script !== WINDOWS_NODE_ENV_CLEAR || a.script !== WINDOWS_NODE_ENV_CLEAR) return false;
+  } else {
+    const configuredWords = shellWords(configured.trim());
+    const currentWords = shellWords(current.trim());
+    if (!configuredWords || !currentWords) return false;
+    if (configuredWords[0] !== NODE_FINDER_SHELL || currentWords[0] !== NODE_FINDER_SHELL) return false;
+    if (b.script !== NODE_FINDER_STRICT_ONE_LINE_SCRIPT || !isKnownStrictOneLineFinderScript(a.script)) return false;
+  }
+
+  if (!isNodeBinaryPath(a.node, isWindowsForm) || !isExporterScriptPath(a.entry[0], isWindowsForm)) return false;
+  if (!isNodeBinaryPath(b.node, isWindowsForm) || !isExporterScriptPath(b.entry[0], isWindowsForm)) return false;
+
+  const resolveHome = isWindowsForm ? path.win32.resolve : path.posix.resolve;
+  const resolvedHome = isAbsoluteForHelper(home, isWindowsForm) ? resolveHome(home) : path.resolve(home);
+  if (!isAbsoluteForHelper(resolvedHome, isWindowsForm)) return false;
+
+  if (a.entry.length !== 6 || b.entry.length !== 6) return false;
+  if (a.entry[1] !== "--home" || b.entry[1] !== "--home") return false;
+  if (!isAbsoluteForHelper(a.entry[2], isWindowsForm) || resolveHome(a.entry[2]) !== resolvedHome) return false;
+  if (!isAbsoluteForHelper(b.entry[2], isWindowsForm) || resolveHome(b.entry[2]) !== resolvedHome) return false;
+  return a.entry[3] === "key" && a.entry[4] === "export" && a.entry[5] === "--stored-only"
+    && b.entry[3] === "key" && b.entry[4] === "export" && b.entry[5] === "--stored-only";
+}
+
 /** For status, when Nexus's helper is set up but the key store is empty. */
 export const CLAUDE_KEY_HELPER_NO_STORED_KEY =
   "Nexus's key store holds no Fireworks key, so Claude Code can't get one. Run `nexus login`.";
@@ -173,7 +257,7 @@ export const CLAUDE_KEY_HELPER_NO_STORED_KEY =
  * File checks only. For status. `harness` and `repair` name another harness
  * that runs the same helper (Factory Droid).
  * @param {string} command
- * @param {{ isExecutable?: (file: string) => boolean, exists?: (file: string) => boolean, hasNode?: typeof nodeFinderStrictHasNode, harness?: string, repair?: string }} [deps]
+ * @param {{ isExecutable?: (file: string) => boolean, exists?: (file: string) => boolean, hasNode?: typeof nodeFinderStrictHasNode, harness?: string, repair?: string, repairText?: string }} [deps]
  */
 export function claudeKeyHelperProblem(command, {
   isExecutable = isExecutableFile,
@@ -181,23 +265,25 @@ export function claudeKeyHelperProblem(command, {
   hasNode = nodeFinderStrictHasNode,
   harness = "Claude Code",
   repair = "nexus claude on",
+  repairText = "",
 } = {}) {
   const parts = claudeKeyHelperParts(command);
   // Only the lean exporter `on` writes: an older `nexus … key export` helper
   // has no script to check here.
-  if (!parts || !/(?:^|[\\/])nexus-key-export\.mjs$/u.test(parts.entry[0] ?? "")) return "";
+  if (!parts || !runsLeanExporter(command)) return "";
   let reason = "";
   if (parts.finder && !isExecutable(NODE_FINDER_SHELL)) {
     reason = `${NODE_FINDER_SHELL} is missing`;
   } else if (!parts.finder && !isExecutable(parts.node)) {
-    reason = `the Node it runs (${parts.node}) is gone`;
+    reason = `the Node it runs (${sanitizeSingleLine(parts.node)}) is gone`;
   } else if (!parts.entry[0] || !exists(parts.entry[0])) {
-    reason = `the Nexus script it runs (${parts.entry[0] ?? ""}) is gone`;
+    reason = `the Nexus script it runs (${sanitizeSingleLine(parts.entry[0] ?? "")}) is gone`;
   } else if (parts.finder && !hasNode(parts.node, { args: parts.entry, isExecutable })) {
     reason = "no Node.js is installed to run it";
   }
+  const action = repairText || `Run \`${repair}\` to repair it.`;
   return reason
-    ? `${harness} can't fetch your Fireworks key from Nexus: ${reason}. Run \`${repair}\` to repair it.`
+    ? `${harness} can't fetch your Fireworks key from Nexus: ${reason}. ${action}`
     : "";
 }
 

@@ -18,17 +18,13 @@ import {
 import { MAC_SECRET_UNREAD, MacKeychainAccessError } from "./macos-security.mjs";
 import { plaintextSecretStoreAvailable } from "./plaintext-secret-store.mjs";
 import { isKeyStorageForcedNull } from "./storage-env.mjs";
-import { cannotStoreKeyMessage, keyStorageSummaryLine } from "./storage-report.mjs";
+import { cannotStoreKeyMessage } from "./storage-report.mjs";
 import { syncBakedKeys } from "./sync.mjs";
 import { FIREPASS_KEY_UNSUPPORTED_MESSAGE, isFirePassKey, isFireworksShapedKey } from "./key-type.mjs";
 import { apiKeyFingerprint, clearMintedKeyState, readMintedKeyState, writeMintedKeyState } from "./mint-api-key.mjs";
 import { clearCreditStandingCache } from "../fireworks/credit-standing.mjs";
 import { expireCatalogCache } from "../fireworks/serverless-catalog-cache.mjs";
 import { refreshServerlessCatalogCache } from "../fireworks/models.mjs";
-import { readSecret } from "../ui/read-secret.mjs";
-import { link } from "../ui/term.mjs";
-import { printInfo, printNote } from "../cli/messages.mjs";
-import { withSpinner } from "../ui/spinner.mjs";
 import { verifyFireworksApiKey } from "./verify-api-key.mjs";
 import {
   isEnvConfigRef,
@@ -93,13 +89,11 @@ export async function keysUrlForHome(home) {
 
 /**
  * @param {import("./verify-api-key.mjs").VerifyResult} result
- * @param {{ interactive?: boolean, keysUrl?: string }} [options]
+ * @param {{ keysUrl?: string }} [options]
  */
-export function verifyFailureLine(result, { interactive = false, keysUrl = NEXUS_KEYS_URL } = {}) {
+export function verifyFailureLine(result, { keysUrl = NEXUS_KEYS_URL } = {}) {
   if (result.reason === "rejected") {
-    return interactive
-      ? `That key didn't work. Check it at ${link(keysUrl)} or paste another.`
-      : `That key didn't work. Check it at ${keysUrl}`;
+    return `That key didn't work. Check it at ${keysUrl}`;
   }
   if (result.reason === "network") {
     return `Couldn't reach the Fireworks API (${result.detail}). Check your connection and try again.`;
@@ -182,6 +176,9 @@ const HARNESS_KEY_SOURCE = {
   factory: {
     readsFrom: "literal apiKey on the Nexus rows in ~/.factory/settings.json",
   },
+  "pi-roam": {
+    readsFrom: "the Fireworks (Nexus) provider's apiKey in Pi Roam's models.json",
+  },
   vscode: {
     readsFrom: "VS Code safeStorage (state.vscdb)",
     storage: "IDE Electron safeStorage (encrypted)",
@@ -210,17 +207,25 @@ function harnessKeySourceLabel(harnessId) {
 /**
  * @param {string} harnessId
  * @param {string} provider
- * @param {{ whenFireworks?: boolean, authMode?: string }} [options]
+ * @param {{ whenFireworks?: boolean, authMode?: string, usesNexusHelper?: boolean }} [options]
  */
-export function harnessStatusKeySource(harnessId, provider, { whenFireworks = true, authMode } = {}) {
+export function harnessStatusKeySource(harnessId, provider, {
+  whenFireworks = true,
+  authMode,
+  usesNexusHelper = true,
+} = {}) {
   const routed = whenFireworks
     ? provider === "fireworks"
     : provider !== "none";
   if (!routed) {
     return "";
   }
-  if (harnessId === "claude" && authMode === "apiKeyHelper") {
-    return "nexus key export hook";
+  if (authMode === "env-reference") {
+    return "";
+  }
+  if ((harnessId === "claude" && authMode === "apiKeyHelper")
+    || ((harnessId === "factory" || harnessId === "pi-roam") && authMode === "helper")) {
+    return usesNexusHelper ? "nexus key export hook" : "custom key helper command";
   }
   return harnessKeySourceLabel(harnessId);
 }
@@ -451,45 +456,6 @@ export async function resolveFireworksApiKeyValue({
   fresh = false,
 }) {
   return (await resolveFireworksKeyWithSource({ apiKey, home, fresh })).key;
-}
-
-/**
- * @param {string} home
- * @param {{ input?: { isTTY?: boolean }, readSecretFn?: typeof readSecret, verifyApiKey?: typeof verifyFireworksApiKey }} [options] test seams
- */
-export async function promptForFireworksApiKey(home, options = {}) {
-  const input = options.input ?? process.stdin;
-  if (!input.isTTY || !home) {
-    return "";
-  }
-  const read = options.readSecretFn ?? readSecret;
-  const verify = options.verifyApiKey ?? verifyFireworksApiKey;
-  printInfo("No Fireworks API key is stored yet — enter one now to finish setup.");
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const entered = await read("Fireworks API key (fw_...): ", { allowEmpty: true });
-    if (!entered) {
-      printNote("No key entered — try again, or press Ctrl+C to cancel.");
-      continue;
-    }
-    if (isFirePassKey(entered)) {
-      printNote(FIREPASS_KEY_UNSUPPORTED_MESSAGE);
-      continue;
-    }
-    if (!isFireworksShapedKey(entered)) {
-      printNote("That doesn't look like a Fireworks API key (should start with fw_). Try again.");
-      continue;
-    }
-    const result = await withSpinner("Checking your key…", () => verify(entered));
-    if (!result.ok) {
-      printNote(verifyFailureLine(result, { interactive: true }));
-      continue;
-    }
-    await persistApiKeyToKeychain(home, entered);
-    const { message } = await keyStorageSummaryLine(home);
-    console.log(message);
-    return entered;
-  }
-  return "";
 }
 
 /**

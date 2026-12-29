@@ -309,9 +309,11 @@ export async function withTempHomeEnv(prefix, fn) {
   return withTempHome(prefix, async (home) => {
     const prevHome = process.env.HOME;
     const prevUserProfile = process.env.USERPROFILE;
+    const prevAppData = process.env.APPDATA;
     process.env.HOME = home;
     if (process.platform === "win32") {
       process.env.USERPROFILE = home;
+      process.env.APPDATA = path.join(home, "AppData", "Roaming");
     }
     try {
       return await fn(home);
@@ -326,6 +328,11 @@ export async function withTempHomeEnv(prefix, fn) {
           delete process.env.USERPROFILE;
         } else {
           process.env.USERPROFILE = prevUserProfile;
+        }
+        if (prevAppData === undefined) {
+          delete process.env.APPDATA;
+        } else {
+          process.env.APPDATA = prevAppData;
         }
       }
     }

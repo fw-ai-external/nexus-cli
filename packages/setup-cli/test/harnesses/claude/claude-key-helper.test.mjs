@@ -937,6 +937,27 @@ describe("Claude key helper: upgrade", () => {
     assert.match(claudeKeyHelperProblem(finder, { ...ok, exists: () => false }), /the Nexus script it runs .* is gone/);
     assert.match(claudeKeyHelperProblem(finder, { ...ok, isExecutable: () => false }), /\/bin\/sh is missing/);
     assert.match(claudeKeyHelperProblem(HELPER, { ...ok, isExecutable: () => false }), /the Node it runs \(\/usr\/local\/bin\/node\) is gone/);
+
+    const nodejsFinder = claudeKeyHelperCommand("/home/example", {
+      argv: (h) => keyExportArgv(h, { execPath: "/usr/bin/nodejs", platform: "linux" }),
+      platform: "linux",
+    });
+    assert.equal(isNexusApiKeyHelper(nodejsFinder), true);
+    assert.equal(claudeKeyHelperProblem(nodejsFinder, ok), "");
+    assert.match(claudeKeyHelperProblem(nodejsFinder, { ...ok, hasNode: () => false }), /no Node\.js is installed to run it/);
+    const directNodejs = "/usr/bin/nodejs /opt/nexus/bin/nexus-key-export.mjs --home /home/example key export --stored-only";
+    assert.equal(isNexusApiKeyHelper(directNodejs), true);
+    assert.match(claudeKeyHelperProblem(directNodejs, { ...ok, isExecutable: () => false }), /the Node it runs \(\/usr\/bin\/nodejs\) is gone/);
+
+    const escapedScript = '"/usr/bin/node" "/tmp/\u001b[2J\u001b]52;c;ZGF0YQ==\u0007/bad\nline/nexus-key-export.mjs" --home /tmp key export --stored-only';
+    const scriptMsg = claudeKeyHelperProblem(escapedScript, { ...ok, exists: () => false });
+    assert.match(scriptMsg, /the Nexus script it runs \(.*nexus-key-export\.mjs\) is gone/);
+    assert.ok(!/[\u001b\u0007\n]/.test(scriptMsg), JSON.stringify(scriptMsg));
+
+    const escapedNode = '"/tmp/\u001b[31m\u001b]52;c;ZGF0YQ==\u0007/bad\nline/node" "/opt/nexus/bin/nexus-key-export.mjs" --home /tmp key export --stored-only';
+    const nodeMsg = claudeKeyHelperProblem(escapedNode, { ...ok, isExecutable: () => false });
+    assert.match(nodeMsg, /the Node it runs \(.*node\) is gone/);
+    assert.ok(!/[\u001b\u0007\n]/.test(nodeMsg), JSON.stringify(nodeMsg));
   });
 
   it("says what the re-on ended up as, and never throws", async () => {

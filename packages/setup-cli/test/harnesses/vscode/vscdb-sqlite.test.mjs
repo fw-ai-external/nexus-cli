@@ -5,7 +5,7 @@ import process from "node:process";
 import test from "node:test";
 import { withTempHome } from "../../helpers.mjs";
 import {
-  applyItemTableWrites, deleteItemTableValue, ensureItemTable, readItemTableValue,
+  applyItemTableWrites, ensureItemTable, readItemTableValue,
   secureItemTableFiles, writeItemTableValue,
 } from "../../../lib/harnesses/vscode/vscdb-sqlite.mjs";
 
@@ -34,7 +34,6 @@ test("database permissions: missing files and empty mutations are harmless", asy
     secureItemTableFiles(dbPath);
     await applyItemTableWrites(dbPath, []);
     assert.equal(await readItemTableValue(dbPath, "example"), "");
-    await deleteItemTableValue(dbPath, "example");
     await assert.rejects(lstat(dbPath), { code: "ENOENT" });
   });
 });
@@ -85,7 +84,7 @@ for (const suffix of suffixes) {
   for (const [name, operation] of [
     ["ensure", ensureItemTable],
     ["write", (db) => writeItemTableValue(db, "example", "replacement")],
-    ["delete", (db) => deleteItemTableValue(db, "example")],
+    ["delete", (db) => applyItemTableWrites(db, [{ op: "del", key: "example" }])],
     ["transaction", (db) => applyItemTableWrites(db, [{ op: "set", key: "example", value: "replacement" }])],
   ]) {
     for (const dangling of [false, true]) {

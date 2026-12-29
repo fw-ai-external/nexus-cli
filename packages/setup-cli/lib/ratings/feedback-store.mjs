@@ -4,9 +4,16 @@ import { constants as fsConstants } from "node:fs";
 import { link, lstat, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import {
+  feedbackPolicyScope,
+  refreshFeedbackPolicy,
+  resolveFeedbackEnabled,
+} from "../../mods/ultrafast-fireworks/hooks/feedback-policy.mjs";
 import { GLOBAL_CONFIG_MAX_BYTES, globalConfigPath } from "../config/global-config.mjs";
+import { RESIDENCY_INFERENCE_ORIGINS } from "../fireworks/residency-regions.mjs";
 import { writeFileAtomic } from "../io/atomic-write.mjs";
-import { ensurePrivateParent } from "../io/private-files.mjs";
+import { ensurePrivateParent, writePrivateFileAtomic } from "../io/private-files.mjs";
+import { sanitizeSingleLine } from "../ui/sanitize.mjs";
 import {
   FEEDBACK_STATE_LOCK_RELATIVE_PATH,
   FEEDBACK_STATE_LOCK_RETRY_MS,
@@ -18,6 +25,7 @@ import {
   normalizeFeedbackSettings,
   normalizeFeedbackState,
 } from "./feedback-mode.mjs";
+import { FIREWORKS_GATEWAY_URL } from "./rate-core.mjs";
 
 const MAX_FEEDBACK_FILE_BYTES = 128 * 1024;
 const MAX_LOCK_FILE_BYTES = 1024;
@@ -134,6 +142,7 @@ export async function withFeedbackStateLock(
   home,
   fn,
   {
+    lockPath,
     clock = Date.now,
     staleMs = FEEDBACK_STATE_LOCK_STALE_MS,
     waitMs = FEEDBACK_STATE_LOCK_WAIT_MS,
@@ -141,7 +150,7 @@ export async function withFeedbackStateLock(
   } = {},
 ) {
   if (!home) return { ok: false, acquired: false };
-  const lockPath = feedbackStateLockPath(home);
+  lockPath ??= feedbackStateLockPath(home);
   const existing = await lstat(lockPath).catch(() => null);
   if (existing?.isSymbolicLink() || (existing && !existing.isFile())) {
     return { ok: false, acquired: false };
@@ -203,10 +212,86 @@ export async function withFeedbackStateLock(
   return { ok: false, acquired: false };
 }
 
-export async function readFeedbackConfig(home) {
-  if (!home) return normalizeFeedbackSettings(null);
-  const raw = await readBoundedRegularJson(globalConfigPath(home), GLOBAL_CONFIG_MAX_BYTES);
-  return normalizeFeedbackSettings(raw?.feedback);
+function formatFeedbackPolicyError(error, key) {
+  const rawCode = typeof error?.code === "string"
+    ? error.code
+    : typeof error?.cause?.code === "string"
+      ? error.cause.code
+      : "";
+  const code = rawCode ? sanitizeSingleLine(rawCode) : "";
+  let message = sanitizeSingleLine(error instanceof Error ? error.message : String(error ?? ""));
+  const trimmedKey = typeof key === "string" ? key.trim() : "";
+  if (trimmedKey) {
+    message = message.replaceAll(trimmedKey, "[redacted]");
+  }
+  if (code && message && !message.includes(code)) return `${code}: ${message}`;
+  return message || code || "unknown error";
+}
+
+function warnFeedbackPolicy(error, { scopeFile = "", key = "", warn = console.warn } = {}) {
+  const detail = formatFeedbackPolicyError(error, key);
+  const target = scopeFile ? ` (${sanitizeSingleLine(scopeFile)})` : "";
+  try {
+    warn(`Warning: failed to load feedback policy${target}: ${detail}`);
+  } catch {
+    // Best-effort diagnostic logging.
+  }
+}
+
+export async function loadFeedbackMode(
+  home,
+  key,
+  gatewayUrl,
+  { fetchPolicy, requestedAt, ttlMs, writeFile = writePrivateFileAtomic, warn = console.warn } = {},
+) {
+  if (!home || typeof key !== "string" || !key.trim() || !gatewayUrl) return "UNSPECIFIED";
+  let scope = null;
+  try {
+    // The regional inference endpoints share account settings with the global gateway.
+    const origin = new URL(gatewayUrl).origin;
+    const gateway = Object.values(RESIDENCY_INFERENCE_ORIGINS).includes(origin) ? FIREWORKS_GATEWAY_URL : origin;
+    scope = await feedbackPolicyScope(home, gateway, key);
+    if (!scope) {
+      warnFeedbackPolicy(new Error("Web Crypto subtle.digest is unavailable"), { key, warn });
+      return "UNSPECIFIED";
+    }
+    const entry = await refreshFeedbackPolicy(scope, {
+      readJson: file => readBoundedRegularJson(file, 1024),
+      writeJson: async (file, value) => {
+        try {
+          await writeFile(file, JSON.stringify(value), { root: path.join(home, ".nexus") });
+        } catch (error) {
+          warnFeedbackPolicy(error, { scopeFile: scope?.file, key, warn });
+          throw error;
+        }
+      },
+      withLock: async (fn) => {
+        const result = await withFeedbackStateLock(home, fn, { lockPath: `${scope.file}.lock`, waitMs: 250 });
+        if (!result.acquired) {
+          warnFeedbackPolicy(
+            Object.assign(new Error("timed out acquiring policy cache lock"), { code: "ELOCKTIMEOUT" }),
+            { scopeFile: scope?.file, key, warn },
+          );
+        }
+        return result;
+      },
+      fetchPolicy, requestedAt, ttlMs,
+    });
+    return entry?.mode ?? "UNSPECIFIED";
+  } catch (error) {
+    warnFeedbackPolicy(error, { scopeFile: scope?.file, key, warn });
+    return "UNSPECIFIED";
+  }
+}
+
+export async function readFeedbackConfig(home, { key, gatewayUrl = FIREWORKS_GATEWAY_URL } = {}) {
+  const raw = home ? await readBoundedRegularJson(globalConfigPath(home), GLOBAL_CONFIG_MAX_BYTES) : null;
+  const settings = normalizeFeedbackSettings(raw?.feedback);
+  if (home && typeof key === "string" && key.trim() && gatewayUrl && typeof globalThis.crypto?.subtle?.digest !== "function") {
+    return { ...settings, enabled: false };
+  }
+  const mode = await loadFeedbackMode(home, key, gatewayUrl);
+  return { ...settings, enabled: resolveFeedbackEnabled(settings.enabled, mode) };
 }
 
 export async function readFeedbackState(home) {

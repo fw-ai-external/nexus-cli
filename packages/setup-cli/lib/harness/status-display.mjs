@@ -11,6 +11,7 @@ const HARNESS_LABELS = {
   opencode: "OpenCode",
   codex: "Codex",
   pi: "Pi",
+  "pi-roam": "Pi Roam",
   cursor: "Cursor",
   vscode: "VS Code",
   "copilot-app": "Copilot app",
@@ -23,6 +24,7 @@ const HARNESS_LABELS = {
 const AUTH_MODE_LABELS = {
   customHeader: "custom header in settings.json",
   apiKeyHelper: "nexus key export hook",
+  helper: "nexus key export hook",
   keychain: "fetched from key store by `nexus key export`",
   env: "settings environment",
   "env-reference": "environment reference in config",

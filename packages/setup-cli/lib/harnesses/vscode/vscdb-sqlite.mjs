@@ -185,38 +185,6 @@ export async function writeItemTableValue(dbPath, key, value) {
 }
 
 /**
- * Delete an ItemTable row by key (no-op if missing).
- * @param {string} dbPath
- * @param {string} key
- * @returns {Promise<void>}
- */
-export async function deleteItemTableValue(dbPath, key) {
-  if (!dbPath) return;
-  secureItemTableFiles(dbPath);
-  if (!existsSync(dbPath)) {
-    return;
-  }
-  const DatabaseSync = await loadNodeSqlite();
-  if (DatabaseSync) {
-    let db;
-    try {
-      db = new DatabaseSync(dbPath);
-      db.prepare("DELETE FROM ItemTable WHERE key = ?").run(key);
-    } finally {
-      db?.close();
-    }
-    return;
-  }
-
-  const result = spawnSyncCommand("sqlite3", [dbPath, `DELETE FROM ItemTable WHERE key=${sqlText(key)};`], {
-    encoding: "utf8",
-  });
-  if (result.error) {
-    throw new Error(`sqlite3 failed: ${result.error.message}`);
-  }
-}
-
-/**
  * Apply multiple ItemTable mutations (writes and/or deletes) as a single
  * atomic transaction so the DB can never be left half-applied if one write
  * fails partway through. Each entry is `{ op: "set" | "del", key, value? }`.

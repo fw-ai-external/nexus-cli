@@ -9,7 +9,6 @@ import {
   resolveFireworksApiKey,
   resolveHarnessOnApiKey,
 } from "../../lib/keys/harness-api-key.mjs";
-import { promptForFireworksApiKey, resolveFireworksApiKeyValue } from "../../lib/keys/api-key.mjs";
 import {
   FIREWORKS_API_KEY_ENV_REF,
   writeGlobalConfig,
@@ -330,76 +329,6 @@ describe("resolveHarnessOnApiKey interactive prompt", () => {
           /No Fireworks API key found/,
         );
       });
-    });
-  });
-});
-
-describe("promptForFireworksApiKey", () => {
-  const tty = { isTTY: true };
-  const verifyOk = async () => ({
-    ok: true,
-    reason: "",
-    email: "",
-    accountId: "",
-    status: 200,
-    detail: "",
-  });
-
-  test("returns empty without prompting on non-TTY stdin", async () => {
-    await withTempHome("prompt-nontty", async (home) => {
-      const result = await promptForFireworksApiKey(home, {
-        input: { isTTY: false },
-        readSecretFn: async () => {
-          throw new Error("should not prompt");
-        },
-      });
-      assert.equal(result, "");
-    });
-  });
-
-  test("stores a well-formed key so later resolves find it", async () => {
-    await withTempHome("prompt-store", async (home) => {
-      resetSecretStoreForTests();
-      await withoutEnvFireworksKey(async () => {
-        const result = await promptForFireworksApiKey(home, {
-          input: tty,
-          readSecretFn: async () => FW_CLAUDE_KEY,
-          verifyApiKey: verifyOk,
-        });
-        assert.equal(result, FW_CLAUDE_KEY);
-        assert.equal(await resolveFireworksApiKeyValue({ home }), FW_CLAUDE_KEY);
-      });
-    });
-  });
-
-  test("re-asks on blank or malformed entries", async () => {
-    await withTempHome("prompt-retry", async (home) => {
-      await withoutEnvFireworksKey(async () => {
-        const answers = ["", "sk-ant-not-a-fireworks-key", FW_CLAUDE_KEY];
-        const result = await promptForFireworksApiKey(home, {
-          input: tty,
-          readSecretFn: async () => answers.shift(),
-          verifyApiKey: verifyOk,
-        });
-        assert.equal(result, FW_CLAUDE_KEY);
-        assert.equal(answers.length, 0);
-      });
-    });
-  });
-
-  test("gives up after repeated bad entries", async () => {
-    await withTempHome("prompt-giveup", async (home) => {
-      let calls = 0;
-      const result = await promptForFireworksApiKey(home, {
-        input: tty,
-        readSecretFn: async () => {
-          calls += 1;
-          return "bogus";
-        },
-        verifyApiKey: verifyOk,
-      });
-      assert.equal(result, "");
-      assert.equal(calls, 5);
     });
   });
 });

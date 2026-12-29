@@ -446,13 +446,3 @@ export async function builtinDeletePassword(service, account) {
     await writeStore(store);
   });
 }
-
-/**
- * @param {string} service
- * @param {string} account
- * @returns {Promise<boolean>}
- */
-export async function builtinHasPassword(service, account) {
-  const value = await builtinGetPassword(service, account);
-  return Boolean(value?.trim());
-}

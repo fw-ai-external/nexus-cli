@@ -15,7 +15,7 @@
  */
 import { accessSync, constants, existsSync } from "node:fs";
 import process from "node:process";
-import { nodeFinderHasNode, parseNodeFinderArgv } from "../../system/node-finder.mjs";
+import { isNodeBinary, nodeFinderHasNode, parseNodeFinderArgv } from "../../system/node-finder.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
 
 /** First Codex release with `gateway_oauth.credential_export` (openai/codex rust-v0.169.0). */
@@ -33,10 +33,6 @@ const KEY_EXPORT_SCRIPT = "nexus-key-export.mjs";
 
 /** The last segment of a path written on any platform. */
 const baseName = (file) => file.split(/[\\/]/).pop() ?? "";
-
-const NODE_BINARY_RE = /^node(?:js)?(?:[-._@]?v?\d+(?:\.\d+)*)?(?:\.exe)?$/;
-
-const isNodeBinary = (command) => NODE_BINARY_RE.test(baseName(command).toLowerCase());
 
 /**
  * Whether `args` is exactly what `keyExportArgv` writes: the entry point, an
