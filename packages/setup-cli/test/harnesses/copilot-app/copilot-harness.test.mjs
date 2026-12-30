@@ -569,6 +569,25 @@ describe("copilot-app CLI", () => {
     });
   });
 
+  itIfSqlite("status shows a public LoRA by its short name and the database keeps the full one", async () => {
+    await withTempHome("copilot-cli-", async (home) => {
+      const dbPath = copilotDataDbPath({ home });
+      await writeCopilotDb(dbPath);
+      await seedKeychainConfig(home, "fw_test_cataloged_public_lora_00");
+      const on = await runFireconnect(["copilot-app", "on", "--model", "example-public-lora", "--db-path", dbPath, "--force"], {
+        HOME: home,
+        FIREWORKS_API_KEY: "",
+      });
+      assert.equal(on.code, 0, on.stderr);
+      const stored = readSql(dbPath, "SELECT model_id FROM provider_models;").split("\n");
+      assert.ok(stored.includes("accounts/fireworks/models/example-public-lora"), stored.join(", "));
+
+      const { json } = await runCliJson(["copilot-app", "status", "--json", "--db-path", dbPath], { home });
+      assert.ok(json.registeredModels.includes("example-public-lora"));
+      assert.ok(!json.registeredModels.some((id) => id.startsWith("accounts/")));
+    });
+  });
+
   itIfSqlite("on then off round-trips the provider rows", async () => {
     await withTempHome("copilot-cli-", async (home) => {
       const dbPath = copilotDataDbPath({ home });

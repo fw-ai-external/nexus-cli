@@ -1106,6 +1106,37 @@ describe("grok harness keeps Grok Build's agent window store in sync", () => {
     });
   });
 
+  itIfDb("off reports agent-window picks it couldn't restore, and a later off restores them", async () => {
+    await withTempHome("grok-molten-off-failed-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const { dbPath, dataDir } = cursorPathsFor({ home });
+        const prefsPath = path.join(path.dirname(path.dirname(path.dirname(dbPath))), "molten", "prefs.json");
+        await mkdir(path.dirname(dbPath), { recursive: true });
+        await mkdir(path.dirname(prefsPath), { recursive: true });
+        await writeCursorDb(dbPath, routedBlob());
+        const original = JSON.stringify({ newChatModels: { local: { id: "default", params: {} } } });
+        await writeFile(prefsPath, original);
+        const on = await enableCursorFireworks({ home, dbPath, dataDir, apiKey: editorKey, catalogUnavailable: true });
+        assert.equal(on.moltenPicks, "set");
+        const routed = await readFile(prefsPath, "utf8");
+
+        await writeFile(prefsPath, "{not json");
+        const off = await runGrokCli(["grok", "off", "--force"], { home });
+        assert.equal(off.code, 0, off.stderr);
+        assert.match(off.stdout, /Couldn't restore the model picks in .*agent window/);
+        assert.equal(await readFile(prefsPath, "utf8"), "{not json");
+
+        await writeFile(prefsPath, routed);
+        const retry = await runGrokCli(["grok", "off", "--force"], { home });
+        assert.equal(retry.code, 0, retry.stderr);
+        assert.doesNotMatch(retry.stdout, /Couldn't restore the model picks/);
+        assert.match(retry.stdout, /restored to your previous setup/);
+        assert.doesNotMatch(retry.stdout, /nothing changed/);
+        assert.deepEqual(JSON.parse(await readFile(prefsPath, "utf8")), JSON.parse(original));
+      });
+    });
+  });
+
   for (const enabled of [false, true]) {
     itIfDb("off preserves a replacement Azure key and reports it only when disabled, useAzure=" + enabled, async () => {
       await withTempHome("grok-byok-azure-replacement-", async (home) => {

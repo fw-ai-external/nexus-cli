@@ -2,7 +2,7 @@ import process from "node:process";
 import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { printDroidRestartHint, printNote } from "../../cli/messages.mjs";
 import { readGlobalConfig } from "../../config/global-config.mjs";
-import { defaultMainModel, normalizeModelId } from "../../fireworks/model-id.mjs";
+import { defaultMainModel, normalizeModelId, shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import { byokEnvFromHeaders } from "../../firerouter/core.mjs";
 import {
@@ -53,7 +53,7 @@ import { warn } from "../../ui.mjs";
 
 /** A short model id for status output; the rows keep the full wire id. */
 function shortModelId(model) {
-  return typeof model === "string" && model ? normalizeModelId(model) : null;
+  return typeof model === "string" && model ? shortFireworksModelName(normalizeModelId(model)) : null;
 }
 
 const LABEL = "Factory Droid";

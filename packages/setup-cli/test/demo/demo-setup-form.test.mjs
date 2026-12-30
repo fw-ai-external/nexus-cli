@@ -92,6 +92,21 @@ test("applyKey: editing models switches preset to custom", () => {
   assert.equal(s.matchupIndex, CUSTOM_MATCHUP_INDEX);
 });
 
+test("applyKey: a saved model left off the default list can still be changed", () => {
+  setServerlessCatalogSnapshot({
+    ...buildServerlessCatalogSnapshot([]),
+    accountModelIds: ["glm-fast-latest", "minimax-latest"],
+  });
+  try {
+    let s = state({ defaults: { leftModel: "minimax-latest", matchupPresetId: CUSTOM_MATCHUP_ID } });
+    assert.equal(s.leftModel, "minimax-latest");
+    s = applyKey({ ...s, focus: "models", modelFocus: 0 }, "right");
+    assert.notEqual(s.leftModel, "minimax-latest");
+  } finally {
+    setServerlessCatalogSnapshot(null);
+  }
+});
+
 test("applyKey: same model blocked on confirm", () => {
   let s = advanceToConfirm(state());
   s = { ...s, leftModel: "opus", rightModel: "opus" };

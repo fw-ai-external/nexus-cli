@@ -151,7 +151,7 @@ export async function engineOn(profile, ctx) {
     onNote: (line) => { if (!ctx.quiet) printNote(line); },
   });
 
-  const modelId = canonicalRequestedModelId(ctx.main)
+  let modelId = canonicalRequestedModelId(ctx.main)
     || await offerAllowedModelForBlockedSelection(profile, ctx, effectiveKey);
   let byokHeaders = {};
   if (profile.firerouter?.byok === "value") {
@@ -161,16 +161,15 @@ export async function engineOn(profile, ctx) {
   }
 
   if (!profile.servedOutsideCatalog?.(modelId) && !profile.validatesRequestedModel?.(modelId)) {
-    await assertRequestedModelServable(modelId, { apiKey: effectiveKey });
+    modelId = await assertRequestedModelServable(modelId, { apiKey: effectiveKey });
   }
 
   // The `auto` router's provider scope (`nexus auto`) is a static header:
   // it rides the harness's header channel (BYOK headers for value harnesses,
   // telemetry headers for the rest). The gateway honors it only for `auto`,
   // so in-session model switching is safe. Unset = no header.
-  const autoHeaders = nexusProvidersHeaders(
-    (await readGlobalConfig(ctx.home)).auto.providers,
-  );
+  const autoProviders = (await readGlobalConfig(ctx.home)).auto.providers;
+  const autoHeaders = nexusProvidersHeaders(autoProviders);
   // A config at a custom path holds its own copy of the key: remember it
   // before writing it, so a key rotation re-points (or keeps the key for)
   // that copy too, even if this run dies mid-write.
@@ -207,6 +206,8 @@ export async function engineOn(profile, ctx) {
       alreadyRouted: priorRoute.routed,
       carriedBackup: priorRoute.carriedBackup ?? null,
       byokHeaders: { ...byokHeaders, ...autoHeaders },
+      // For a harness that applies the scope itself rather than as a header.
+      autoProviders,
       telemetryHeaders: profile.telemetryHeaders
         ? { ...buildFireconnectTelemetryHeaders(profile.id), ...autoHeaders }
         : {},

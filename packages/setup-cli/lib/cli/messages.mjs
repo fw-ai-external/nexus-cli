@@ -2,8 +2,19 @@ import { accent, bold, colorsEnabled, dim, muted, ok } from "../ui.mjs";
 import { besideLogo } from "../ui/brand-logo.mjs";
 import { AZURE_PROVIDER_LABEL } from "../fireworks/azure-core.mjs";
 import { isFirerouterModelPattern, isFirerouterModel } from "../fireworks/model-id.mjs";
+import { scopedAutoDisplay } from "../config/auto-providers.mjs";
 
 export const PROVIDER_KEYS_DOCS_URL = "https://docs.fireworks.ai/nexus/provider-keys";
+
+/**
+ * Text read from a harness's own config or database, made safe to print: drop
+ * control characters so a value can't add lines or terminal escapes to output.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripControlChars(text) {
+  return String(text ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+}
 
 function displayModel(model) {
   if (typeof model !== "string") {
@@ -11,7 +22,12 @@ function displayModel(model) {
   }
   // Ids can come from a user's own config: drop control characters so one
   // can't add lines or terminal escapes to the output.
-  const stripped = model.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/\[1m\]$/, "");
+  const stripped = stripControlChars(model).replace(/\[1m\]$/, "");
+  // A scoped Auto row (`nexus/auto/providers:fireworks`, Cursor) reads as `auto (fireworks only)`.
+  const scoped = scopedAutoDisplay(stripped, displayModel);
+  if (scoped) {
+    return scoped;
+  }
   // Keep the firerouter/... routing prefix for compound slugs; collapse others to last segment.
   if (isFirerouterModelPattern(stripped) && !isFirerouterModel(stripped)) {
     return stripped.replace(/^accounts\/fireworks\/(?:models|routers)\//i, "");

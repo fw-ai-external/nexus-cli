@@ -33,6 +33,7 @@ import {
   vscodeStoredByokHeaders,
 } from "./core.mjs";
 import { DEFAULT_AZURE_MODEL } from "../../fireworks/azure-core.mjs";
+import { shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import {
   byokEnvFromHeaders,
 } from "../../firerouter/core.mjs";
@@ -256,7 +257,7 @@ export default defineHarnessProfile({
     }
 
     const provider = fireworksProviderStatus(arr);
-    const registered = fireconnectRegisteredModels(arr);
+    const registered = fireconnectRegisteredModels(arr).map(shortFireworksModelName);
     const hasKey = await vscodeSecretStored({ vscodePath, stateDbPath, secretId: fireconnectSecretIds(arr)[0] });
     const keyType = provider === "none" ? "none" : "fireworks";
 

@@ -10,7 +10,7 @@ import { canonicalGoogleModelId, isOpenAiPricedModelId, providerListPricing } fr
 import {
   isAnthropicModelId,
   isClaudeModelAlias,
-  shortFireworksModelRef,
+  shortFireworksModelName,
 } from "../../../fireworks/model-id.mjs";
 import {
   lookupFireworksPricing,
@@ -154,7 +154,7 @@ export function computeClaudeUsageCost(model, usage = {}, requestedModel) {
   if (!price) {
     return {
       model,
-      displayModel: shortFireworksModelRef(model),
+      displayModel: shortFireworksModelName(model),
       fireworks: false,
       priced: false,
       input,
@@ -189,7 +189,7 @@ export function computeClaudeUsageCost(model, usage = {}, requestedModel) {
 
   return {
     model,
-    displayModel: shortFireworksModelRef(model),
+    displayModel: shortFireworksModelName(model),
     fireworks: price.fireworks,
     priced: true,
     input,

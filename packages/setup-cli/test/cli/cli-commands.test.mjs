@@ -234,8 +234,8 @@ describe("harness help matches supported command features", () => {
     const cursor = await runCli(["cursor", "help"]);
     assert.equal(cursor.code, 0, cursor.stderr);
     assert.match(cursor.stdout, /Quit Cursor or Grok Build before on\/off/);
-    assert.match(cursor.stdout, /Only Fireworks models work while Nexus CLI is on/);
-    assert.match(cursor.stdout, /built-ins are hidden/);
+    assert.match(cursor.stdout, /routes Cursor to Fireworks, its built-ins are hidden and only Fireworks models are listed/);
+    assert.doesNotMatch(cursor.stdout, /--fireworks-only/);
 
     const deepseek = await runCli(["deepseek", "help"]);
     assert.equal(deepseek.code, 0, deepseek.stderr);

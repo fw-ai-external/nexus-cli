@@ -94,7 +94,7 @@ export function signedCatalogPickerRows(catalog) {
  * catalog blurbs. Returns the model map the shim uses to route each id.
  */
 
-export function serverlessLineup(entries, catalog, reservedNames = []) {
+export function serverlessLineup(entries, catalog, reservedNames = [], accountModelIds = []) {
   const routers = (entries ?? []).filter((e) => typeof e?.shortId === "string"
     && canonicalAutoModelId(e.shortId) !== AUTO_INSTANT_MODEL_ID
     && (/-latest$/.test(e.shortId) || autoCatalogEntryId(e)));
@@ -148,7 +148,7 @@ export function serverlessLineup(entries, catalog, reservedNames = []) {
     models,
     modelMap: {
       models: Object.fromEntries(modelMapEntries),
-      families: servedFamilies(entries),
+      families: servedFamilies(entries, accountModelIds),
       labels: { ...DEFAULT_MODEL_MAP.labels },
     },
   };
@@ -163,15 +163,21 @@ function isServedRoute(route, entries) {
   return route === AUTO_MODEL_ID || (entries ?? []).some((e) => e?.shortId === route);
 }
 
+/** A model left out of the picker still serves the names mapped to it. */
+function routeOrAuto(route, entries, accountModelIds) {
+  return isServedRoute(route, entries) || accountModelIds.includes(route) ? route : AUTO_MODEL_ID;
+}
+
 /**
  * Family fallbacks (any `claude-*-sonnet-*` name, say) that only route to
- * served models: a family whose curated target the account's catalog
- * doesn't list goes to `auto`.
+ * served models: a family whose curated target the account can't use goes
+ * to `auto`.
  * @param {Array<{ shortId?: string }>} entries
+ * @param {string[]} accountModelIds
  */
-function servedFamilies(entries) {
+function servedFamilies(entries, accountModelIds) {
   return Object.fromEntries(Object.entries(DEFAULT_MODEL_MAP.families)
-    .map(([family, route]) => [family, isServedRoute(route, entries) ? route : AUTO_MODEL_ID]));
+    .map(([family, route]) => [family, routeOrAuto(route, entries, accountModelIds)]));
 }
 
 /**
@@ -182,7 +188,7 @@ function servedFamilies(entries) {
  * alone, never the whole curated list.
  * @param {Array<{ shortId?: string }>} entries
  */
-export function servedStaticLineup(entries, reservedNames = []) {
+export function servedStaticLineup(entries, reservedNames = [], accountModelIds = []) {
   const reserved = new Set(reservedNames);
   const models = PICKER_MODELS
     .filter((m) => isServedRoute(m.route, entries) && (m.route === AUTO_MODEL_ID || !reserved.has(m.name)))
@@ -201,10 +207,10 @@ export function servedStaticLineup(entries, reservedNames = []) {
       models: {
         ...Object.fromEntries(Object.entries(DEFAULT_MODEL_MAP.models)
           .filter(([name]) => !reserved.has(name))
-          .map(([name, route]) => [name, isServedRoute(route, entries) ? route : AUTO_MODEL_ID])),
+          .map(([name, route]) => [name, routeOrAuto(route, entries, accountModelIds)])),
         ...Object.fromEntries(models.filter((m) => m.route === AUTO_MODEL_ID).map(({ name, route }) => [name, route])),
       },
-      families: servedFamilies(entries),
+      families: servedFamilies(entries, accountModelIds),
       labels: { ...DEFAULT_MODEL_MAP.labels },
     },
   };

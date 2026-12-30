@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { chmodSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
@@ -11,6 +11,7 @@ import {
   CURSOR_FIREWORKS_BASE_URL,
   CURSOR_DEFAULT_MODE,
   addUserModel,
+  isCursorOpenaiBuiltinModel,
   cursorCurrentModelId,
   cursorProviderStatus,
   dropCursorFirerouterSelection,
@@ -38,10 +39,13 @@ import {
   runCliJson,
   runFireconnect,
   seedKeychainConfig,
+  withIsolatedProfileEnv,
   withTempHome,
   withTempHomeEnv,
 } from "../../helpers.mjs";
 import { decryptSecret } from "../../../lib/harnesses/vscode/safestorage.mjs";
+import { cursorPickerNote } from "../../../lib/harnesses/cursor/index.mjs";
+import { disableCursorFireworks, enableCursorFireworks, removeCursorBackup } from "../../../lib/harnesses/cursor/core.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import { cursorPathsFor } from "../../../lib/harness/context.mjs";
 import { migrateCursorFirerouterOnUpgrade } from "../../../lib/harnesses/cursor/upgrade-migrations.mjs";
@@ -409,6 +413,51 @@ describe("cursor-core pure transforms", () => {
     assert.deepEqual(next.aiSettings.fireconnectDisabledModels, ["auto-smart"]);
   });
 
+  it("cursorPickerNote names Grok Build's command and says Auto still reaches Provider Keys", () => {
+    const note = cursorPickerNote("Grok Build", {});
+    assert.match(note, /^Only Fireworks models are listed while Nexus CLI is on; Grok Build's built-ins are hidden until `nexus grok off`/);
+    assert.match(note, /Nexus Auto can still route to GPT or Claude through your Provider Keys/);
+    assert.match(cursorPickerNote("Cursor", {}), /`nexus cursor off`/);
+  });
+
+  it("isCursorOpenaiBuiltinModel matches OpenAI built-ins but not Fireworks-hosted gpt-oss", () => {
+    for (const id of ["gpt-example", "gpt-example-1.5", "GPT-EXAMPLE-CODEX", "o1-example", "openai/gpt-example", "openai-gpt-example"]) {
+      assert.equal(isCursorOpenaiBuiltinModel(id), true, id);
+    }
+    for (const id of ["gpt-oss-example", "openai/gpt-oss-example", "example-builtin", "claude-example", "grok-example", "example-auto", "", null]) {
+      assert.equal(isCursorOpenaiBuiltinModel(id), false, String(id));
+    }
+  });
+
+
+  it("cursorPickerNote names the stored nexus auto scope and the Auto row that carries it", () => {
+    assert.match(cursorPickerNote("Grok Build", { autoScoped: true, autoScope: "fireworks,vertex", autoModel: "nexus/auto/providers:fireworks+vertex" }),
+      /^Nexus Auto carries your `nexus auto` scope \(fireworks,vertex\) in its model id \(nexus\/auto\/providers:fireworks\+vertex\), so it routes only within the scope\./);
+    assert.match(cursorPickerNote("Grok Build", { autoScoped: true, autoScope: "vertex", autoModel: "nexus/auto/providers:vertex" }), /scope \(vertex\)/);
+    assert.match(cursorPickerNote("Grok Build", { autoScoped: true, autoScope: "vertex", autoModel: "nexus/auto/providers:vertex" }), /`nexus auto --reset` and then `nexus grok`/);
+  });
+  it("cursorPickerNote prints the stored scope without control characters", () => {
+    const note = cursorPickerNote("Grok Build", { autoScoped: true, autoScope: "fireworks\u001b[2J\nRun this", autoModel: "nexus/auto\u0007" });
+    assert.doesNotMatch(note, /[\u0000-\u001f\u007f-\u009f]/);
+    assert.match(note, /scope \(fireworks\[2JRun this\)/);
+  });
+
+
+  it("disableUnservableModels puts back an enabled entry it stripped when only that edit was tracked", () => {
+    // An earlier release hid a GPT row the user had in both lists: it stripped
+    // only the enabled entry (the disabled one was the user's own).
+    const b = baseBlob();
+    b.aiSettings.modelOverrideDisabled = ["gpt-example"];
+    b.aiSettings.modelOverrideEnabled = [];
+    b.aiSettings.fireconnectDisabledModels = [];
+    b.aiSettings.fireconnectToggledOffModels = ["gpt-example"];
+    const next = disableUnservableModels(b, { servable: (id) => id === "gpt-example" });
+    assert.deepEqual(next.aiSettings.modelOverrideEnabled, ["gpt-example"]);
+    assert.deepEqual(next.aiSettings.fireconnectToggledOffModels, []);
+    // The user's own disabled entry is left alone.
+    assert.deepEqual(next.aiSettings.modelOverrideDisabled, ["gpt-example"]);
+  });
+
   it("reenableFireconnectDisabledModels un-hides only fireconnect-tracked ids and restores toggles", () => {
     const b = baseBlob();
     b.aiSettings.modelOverrideDisabled = ["auto-smart", "user-hid-this"];
@@ -645,7 +694,7 @@ describe("cursor harness integration", () => {
 
       const reon = await runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home });
       assert.equal(reon.code, 0, `stderr: ${reon.stderr}`);
-      assert.doesNotMatch(`${reon.stdout}${reon.stderr}`, /isn't on Fireworks/);
+      assert.doesNotMatch(`${reon.stdout}${reon.stderr}`, /doesn't go through Fireworks/);
       const after = readBlob(dbPath);
       assert.equal(after.aiSettings.modelConfig.composer.modelName, "example-general-model");
       assert.ok(after.aiSettings.userAddedModels.includes("example-general-model"));
@@ -760,7 +809,7 @@ describe("cursor harness integration", () => {
       assert.equal(first.code, 0, first.stderr);
       const second = await runCli(args, opts);
       assert.equal(second.code, 0, second.stderr);
-      assert.doesNotMatch(second.stdout, /isn't on Fireworks/);
+      assert.doesNotMatch(second.stdout, /doesn't go through Fireworks/);
       const blob = readBlob(dbPath);
       assert.equal(cursorCurrentModelId(blob, CURSOR_DEFAULT_MODE), "gemini-4-neon");
       assert.ok(blob.aiSettings.fireconnectAddedModels.includes("gemini-4-neon"));
@@ -828,6 +877,28 @@ describe("cursor harness integration", () => {
     });
   });
 
+  itIfSqlite("the switch note prints a stored selection without control characters", async () => {
+    await withTempHome("cursor-reon-control-", async (home) => {
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob());
+      const env = { FIREWORKS_API_KEY: "" };
+      const first = await (await runCli(["login", "--api-key", "fw_test_cataloged_key_12345"], { home, env }), await runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home, env }));
+      assert.equal(first.code, 0, first.stderr);
+
+      const blob = readBlob(dbPath);
+      const tainted = "native-example\u001b[2J\nfake line";
+      blob.aiSettings.modelConfig.composer.modelName = tainted;
+      blob.aiSettings.modelConfig.composer.selectedModels = [{ modelId: tainted, parameters: [] }];
+      writeCursorDb(dbPath, blob);
+
+      const second = await runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home, env });
+      assert.equal(second.code, 0, second.stderr);
+      const note = second.stdout.split("\n").find((line) => line.includes("doesn't go through Fireworks"));
+      assert.ok(note, second.stdout);
+      assert.match(note, /^Built-in "native-example\[2Jfake line" doesn't go through Fireworks — switched to nexus\/auto\.$/);
+    });
+  });
+
   itIfSqlite("re-on replaces a Cursor-native selection (auto-smart) instead of preserving it", async () => {
     await withTempHome("cursor-reon-native-", async (home) => {
       const dbPath = path.join(home, "state.vscdb");
@@ -854,7 +925,7 @@ describe("cursor harness integration", () => {
       );
       assert.equal(second.code, 0, second.stderr);
       assert.match(second.stdout, /Cursor → Fireworks · auto/);
-      assert.match(second.stdout, /Built-in "auto-smart" isn't on Fireworks/);
+      assert.match(second.stdout, /Built-in "auto-smart" doesn't go through Fireworks/);
 
       const after = readBlob(dbPath);
       assert.equal(after.aiSettings.modelConfig.composer.modelName, "nexus/auto");
@@ -926,7 +997,7 @@ describe("cursor harness integration", () => {
       );
       assert.equal(second.code, 0, second.stderr);
       assert.match(second.stdout, /Cursor → Fireworks · future-fw-model/);
-      assert.doesNotMatch(second.stdout, /isn't on Fireworks/);
+      assert.doesNotMatch(second.stdout, /doesn't go through Fireworks/);
 
       const after = readBlob(dbPath);
       assert.equal(after.aiSettings.modelConfig.composer.modelName, "future-fw-model");
@@ -989,7 +1060,7 @@ describe("cursor harness integration", () => {
       const second = await (await runCli(["login", "--api-key", apiKey], { home, env: { FIREWORKS_API_KEY: "" } }), await runCli(["cursor", "on", "--model", "deepseek-v4-flash", "--db-path", dbPath, "--force"], { home, env: { FIREWORKS_API_KEY: "" } }));
       assert.equal(second.code, 0, second.stderr);
       assert.match(second.stdout, /Cursor → Fireworks · deepseek-v4-flash/);
-      assert.doesNotMatch(second.stdout, /isn't on Fireworks/);
+      assert.doesNotMatch(second.stdout, /doesn't go through Fireworks/);
       assert.equal(readBlob(dbPath).aiSettings.modelConfig.composer.modelName, "deepseek-v4-flash");
     });
   });
@@ -1017,6 +1088,509 @@ describe("cursor harness integration", () => {
       const restored = readBlob(dbPath);
       // snapshot restore brings back the exact pre-on picker state
       assert.equal(restored.aiSettings.modelOverrideDisabled, undefined);
+    });
+  });
+
+  itIfSqlite("GPT built-ins are hidden like the rest, and a GPT selection moves to Nexus Auto", async () => {
+    await withTempHome("cursor-gpt-builtins-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      const original = baseBlob({
+        availableDefaultModels2: [{ name: "gpt-example" }, { name: "o1-example" }, { name: "example-builtin" }, { name: "gpt-oss-example" }],
+      });
+      writeCursorDb(dbPath, original);
+      const login = await runCli(["login", "--api-key", "fw_test_key_12345"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const on = () => runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home, env });
+      const hidden = () => readBlob(dbPath).aiSettings.modelOverrideDisabled ?? [];
+
+      const first = await on();
+      assert.equal(first.code, 0, first.stderr);
+      for (const id of ["gpt-example", "o1-example", "example-builtin", "gpt-oss-example"]) {
+        assert.ok(hidden().includes(id), id);
+      }
+      assert.equal(cursorCurrentModelId(readBlob(dbPath), "composer"), "nexus/auto");
+      assert.match(first.stdout, /Nexus Auto can still route to GPT or Claude/);
+
+      // A GPT selection (an earlier release kept them) moves to Nexus Auto.
+      const picked = readBlob(dbPath);
+      picked.aiSettings.modelConfig.composer.modelName = "gpt-example";
+      picked.aiSettings.modelConfig.composer.selectedModels = [{ modelId: "gpt-example", parameters: [] }];
+      picked.aiSettings.modelOverrideDisabled = hidden().filter((id) => id !== "gpt-example");
+      writeCursorDb(dbPath, picked);
+      const reon = await on();
+      assert.equal(reon.code, 0, reon.stderr);
+      assert.equal(cursorCurrentModelId(readBlob(dbPath), "composer"), "nexus/auto");
+      assert.ok(hidden().includes("gpt-example"));
+      assert.ok(!readBlob(dbPath).aiSettings.fireconnectAddedModels.includes("gpt-example"));
+
+      const off = await runCli(["cursor", "off", "--db-path", dbPath, "--force"], { home, env });
+      assert.equal(off.code, 0, off.stderr);
+      assert.deepEqual(readBlob(dbPath), original);
+    });
+  });
+
+
+  itIfSqlite("--model refuses a GPT model before anything is written, printing the id without control characters", async () => {
+    await withTempHome("cursor-gpt-model-flag-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob({ availableDefaultModels2: [{ name: "gpt-example" }] }));
+      const login = await runCli(["login", "--api-key", "fw_test_key_12345"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const before = JSON.stringify(readBlob(dbPath));
+      for (const model of ["gpt-example", "gpt-example-missing", "gpt-example\u001b[2J"]) {
+        const refused = await runCli(["cursor", "on", "--model", model, "--db-path", dbPath, "--force"], { home, env });
+        assert.notEqual(refused.code, 0, model);
+        assert.doesNotMatch(refused.stderr, /\u001b\[2J/);
+        assert.equal(JSON.stringify(readBlob(dbPath)), before, model);
+      }
+      const listed = await runCli(["cursor", "on", "--model", "gpt-example", "--db-path", dbPath, "--force"], { home, env });
+      assert.match(listed.stderr, /gpt-example isn't available through Fireworks in this app\. Pick auto \(it can still route to GPT or Claude\)/);
+    });
+  });
+
+
+  itIfSqlite("a nexus auto scope rides in Nexus Auto's id, and --reset brings back plain Auto", async () => {
+    await withTempHome("cursor-auto-scope-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      const original = baseBlob({ availableDefaultModels2: [{ name: "gpt-example" }, { name: "example-builtin" }] });
+      writeCursorDb(dbPath, original);
+      const login = await runCli(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const on = (...args) => runCli(["cursor", "on", ...args, "--db-path", dbPath, "--force"], { home, env });
+      const auto = (...args) => runCli(["auto", ...args], { home, env });
+      const ai = () => readBlob(dbPath).aiSettings;
+      const shows = (id) => !(ai().modelOverrideDisabled ?? []).includes(id) || (ai().modelOverrideEnabled ?? []).includes(id);
+      const selected = () => cursorCurrentModelId(readBlob(dbPath), "composer");
+
+      const unscoped = await on();
+      assert.equal(unscoped.code, 0, unscoped.stderr);
+      assert.equal(selected(), "nexus/auto");
+      assert.ok(!shows("gpt-example"));
+
+      // The app can't send the scope header, so Auto's row carries it in its id.
+      assert.equal((await auto("--providers", "fireworks")).code, 0);
+      const scoped = await on();
+      assert.equal(scoped.code, 0, scoped.stderr);
+      assert.equal(selected(), "nexus/auto/providers:fireworks");
+      assert.ok(ai().userAddedModels.includes("nexus/auto/providers:fireworks"));
+      assert.ok(!ai().userAddedModels.includes("nexus/auto"));
+      assert.ok(shows("nexus/auto/providers:fireworks"));
+      assert.ok(!shows("gpt-example"));
+      assert.ok(!shows("example-builtin"));
+      assert.match(scoped.stdout, /Cursor → Fireworks · auto \(fireworks only\)/);
+      assert.match(scoped.stdout, /Nexus Auto carries your `nexus auto` scope \(fireworks\) in its model id \(nexus\/auto\/providers:fireworks\)/);
+      assert.doesNotMatch(scoped.stdout, /stay in the picker|doesn't go through Fireworks|hidden by your|doesn't apply/);
+      const status = await runCli(["cursor", "status", "--db-path", dbPath], { home, env });
+      assert.equal(status.code, 0, status.stderr);
+      assert.match(status.stdout, /auto \(fireworks only\)/);
+      assert.doesNotMatch(status.stdout, /^\s*(?:Model:\s*)?providers:fireworks\s*$/m);
+
+      // Out-of-scope built-ins are refused before anything is written; auto is the scoped row.
+      // A GPT id gets the permanent refusal: `--reset` wouldn't make it selectable.
+      const before = JSON.stringify(readBlob(dbPath));
+      for (const [model, reason] of [
+        ["gpt-example", /gpt-example isn't available through Fireworks in this app/],
+        ["gemini-4-neon", /is hidden in this app while your `nexus auto` scope \(fireworks\) is set/],
+      ]) {
+        const refused = await on("--model", model);
+        assert.notEqual(refused.code, 0, model);
+        assert.match(refused.stderr, reason, model);
+        assert.equal(JSON.stringify(readBlob(dbPath)), before, model);
+      }
+      const pickedAuto = await on("--model", "auto");
+      assert.equal(pickedAuto.code, 0, pickedAuto.stderr);
+      assert.equal(selected(), "nexus/auto/providers:fireworks");
+
+      // Back to the default scope: plain Auto returns; the GPT built-ins stay hidden.
+      assert.equal((await auto("--reset")).code, 0);
+      const reset = await on();
+      assert.equal(reset.code, 0, reset.stderr);
+      assert.equal(selected(), "nexus/auto");
+      assert.ok(shows("nexus/auto"));
+      assert.ok(!ai().userAddedModels.includes("nexus/auto/providers:fireworks"));
+      assert.ok(!shows("nexus/auto/providers:fireworks"));
+      assert.ok(!shows("gpt-example"));
+      assert.ok(!shows("example-builtin"));
+
+      const off = await runCli(["cursor", "off", "--db-path", dbPath, "--force"], { home, env });
+      assert.equal(off.code, 0, off.stderr);
+      assert.deepEqual(readBlob(dbPath), original);
+    });
+  });
+
+  itIfSqlite("Claude and unlisted GPT catalog rows are never registered, and a scope hides the rest it excludes", async () => {
+    await withTempHome("cursor-auto-scope-closed-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const dbPath = path.join(home, "state.vscdb");
+        writeCursorDb(dbPath, baseBlob());
+        const enable = (autoProviders) => enableCursorFireworks({
+          dbPath,
+          dataDir: path.join(home, ".nexus", "cursor"),
+          home,
+          apiKey: "fw_test_key_12345",
+          extraModels: ["accounts/fireworks/models/kimi-example", "claude-example-5", "gpt-example-6"],
+          autoProviders,
+        });
+        const shows = (id) => {
+          const ai = readBlob(dbPath).aiSettings;
+          return !(ai.modelOverrideDisabled ?? []).includes(id) || (ai.modelOverrideEnabled ?? []).includes(id);
+        };
+
+        // Never registered, scope or not: the app answers `claude-*` itself, and a
+        // GPT id it doesn't list fails on the request shape it sends.
+        const unscoped = await enable(null);
+        assert.deepEqual([...unscoped.modelsAdded].sort(), ["kimi-example", "nexus/auto"]);
+
+        const scoped = await enable(["fireworks"]);
+        assert.deepEqual([...scoped.modelsAdded].sort(), ["kimi-example", "nexus/auto/providers:fireworks"]);
+        assert.deepEqual(
+          readBlob(dbPath).aiSettings.userAddedModels.filter((id) => /claude|gpt/.test(id)),
+          [],
+        );
+        assert.equal(shows("nexus/auto"), false);
+        assert.ok(shows("kimi-example"));
+      });
+    });
+  });
+
+  itIfSqlite("Fireworks takes precedence over the app's own rows: a shared name gets a full-id row", async () => {
+    await withTempHome("cursor-precedence-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const dbPath = path.join(home, "state.vscdb");
+        const fullKimi = "accounts/fireworks/models/kimi-example";
+        writeCursorDb(dbPath, baseBlob({
+          availableDefaultModels2: [
+            { name: "default" },
+            { name: "claude-example-9" },
+            { name: "gpt-example" },
+            { name: "kimi-example" },
+            { name: "composer-example" },
+            { name: "qwen-example" },
+          ],
+          aiSettings: {
+            ...baseBlob().aiSettings,
+            // The user's own full-id row for a model the app also lists.
+            userAddedModels: ["accounts/fireworks/models/qwen-example"],
+          },
+        }));
+        const enable = (modelId) => enableCursorFireworks({
+          dbPath,
+          dataDir: path.join(home, ".nexus", "cursor"),
+          home,
+          apiKey: "fw_test_key_12345",
+          modelId,
+          extraModels: [fullKimi, "accounts/fireworks/models/glm-example", "claude-example-9"],
+        });
+        const shows = (id) => {
+          const ai = readBlob(dbPath).aiSettings;
+          return !(ai.modelOverrideDisabled ?? []).includes(id) || (ai.modelOverrideEnabled ?? []).includes(id);
+        };
+
+        const first = await enable();
+        assert.deepEqual([...first.modelsAdded].sort(), ["glm-example", "nexus/auto", fullKimi].sort());
+        for (const id of ["claude-example-9", "gpt-example", "kimi-example", "composer-example", "qwen-example"]) {
+          assert.equal(shows(id), false, id);
+        }
+        assert.ok(readBlob(dbPath).aiSettings.userAddedModels.includes("accounts/fireworks/models/qwen-example"));
+        for (const id of [fullKimi, "glm-example"]) {
+          assert.ok(shows(id), id);
+        }
+
+        // An earlier release registered the short name and selected it in two modes.
+        const legacy = readBlob(dbPath);
+        const ai = legacy.aiSettings;
+        ai.userAddedModels = ai.userAddedModels.filter((id) => id !== fullKimi).concat("kimi-example");
+        ai.modelOverrideEnabled = ai.modelOverrideEnabled.filter((id) => id !== fullKimi).concat("kimi-example");
+        ai.fireconnectAddedModels = ai.fireconnectAddedModels.filter((id) => id !== fullKimi).concat("kimi-example");
+        const onKimi = { modelName: "kimi-example", selectedModels: [{ modelId: "kimi-example", parameters: [] }] };
+        ai.modelConfig = { composer: { ...onKimi, maxMode: true }, agent: onKimi };
+        writeCursorDb(dbPath, legacy);
+
+        const reon = await enable();
+        assert.equal(reon.model, fullKimi);
+        assert.equal(reon.replacedModel, "");
+        assert.ok(!reon.modelsAdded.includes("kimi-example"));
+        assert.ok(reon.modelsAdded.includes(fullKimi));
+        assert.equal(cursorCurrentModelId(readBlob(dbPath), "composer"), fullKimi);
+        assert.equal(cursorCurrentModelId(readBlob(dbPath), "agent"), fullKimi);
+        assert.equal(readBlob(dbPath).aiSettings.modelConfig.composer.maxMode, true);
+        assert.equal(shows("kimi-example"), false);
+
+        // A later re-on and `--model` keep the full id rather than shortening it.
+        assert.equal((await enable()).model, fullKimi);
+        assert.ok(readBlob(dbPath).aiSettings.userAddedModels.includes(fullKimi));
+        assert.equal((await enable("kimi-example")).model, fullKimi);
+
+        await assert.rejects(enable("claude-example-9"), /claude-example-9 isn't available through Fireworks in this app/);
+      });
+    });
+  });
+
+  itIfSqlite("on points the agent window's local picks at Nexus, and off puts back only what it still holds", async () => {
+    await withTempHome("cursor-molten-picks-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const appDir = path.join(home, "app-data");
+        const dbPath = path.join(appDir, "User", "globalStorage", "state.vscdb");
+        const prefsPath = path.join(appDir, "molten", "prefs.json");
+        await mkdir(path.dirname(dbPath), { recursive: true });
+        await mkdir(path.dirname(prefsPath), { recursive: true });
+        writeCursorDb(dbPath, baseBlob({
+          availableDefaultModels2: [{ name: "default" }, { name: "claude-example-9" }, { name: "gpt-example" }],
+        }));
+        const original = {
+          theme: "kept",
+          newChatModels: { local: { id: "nexus/auto", params: {} }, cloud: { id: "cloud-example", params: {} } },
+          lastUsedModels: { local: { id: "default", params: {} } },
+          planExecutionModel: { id: "claude-example-9", params: {} },
+        };
+        await writeFile(prefsPath, JSON.stringify(original), { mode: 0o644 });
+        const enable = () => enableCursorFireworks({
+          dbPath,
+          dataDir: path.join(home, ".nexus", "cursor"),
+          home,
+          apiKey: "fw_test_key_12345",
+          extraModels: ["accounts/fireworks/models/glm-example"],
+          autoProviders: ["fireworks"],
+        });
+        const readPrefs = async () => JSON.parse(await readFile(prefsPath, "utf8"));
+        const scoped = { id: "nexus/auto/providers:fireworks", params: {} };
+
+        const first = await enable();
+        assert.equal(first.moltenPicks, "set");
+        let prefs = await readPrefs();
+        assert.deepEqual(prefs.newChatModels.local, scoped);
+        assert.deepEqual(prefs.lastUsedModels.local, scoped);
+        assert.deepEqual(prefs.planExecutionModel, scoped);
+        assert.deepEqual(prefs.newChatModels.cloud, original.newChatModels.cloud);
+        assert.equal(prefs.theme, "kept");
+        assert.equal(statSync(prefsPath).mode & 0o777, 0o644);
+
+        // A pick of a row the picker shows is the user's and survives a re-on.
+        prefs.newChatModels.local = { id: "glm-example", params: {} };
+        await writeFile(prefsPath, JSON.stringify(prefs));
+        assert.equal((await enable()).moltenPicks, "unchanged");
+        assert.deepEqual((await readPrefs()).newChatModels.local, { id: "glm-example", params: {} });
+
+        await disableCursorFireworks({ home, dbPath, dataDir: path.join(home, ".nexus", "cursor") });
+        prefs = await readPrefs();
+        assert.deepEqual(prefs.newChatModels.local, { id: "glm-example", params: {} });
+        assert.deepEqual(prefs.lastUsedModels.local, original.lastUsedModels.local);
+        assert.deepEqual(prefs.planExecutionModel, original.planExecutionModel);
+        assert.deepEqual(prefs.newChatModels.cloud, original.newChatModels.cloud);
+        assert.equal(prefs.theme, "kept");
+      });
+    });
+  });
+
+  itIfSqlite("agent-window picks: a missing field is removed again on off, and unreadable prefs are left alone", async () => {
+    await withTempHome("cursor-molten-absent-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const appDir = path.join(home, "app-data");
+        const dbPath = path.join(appDir, "User", "globalStorage", "state.vscdb");
+        const prefsPath = path.join(appDir, "molten", "prefs.json");
+        const dataDir = path.join(home, ".nexus", "cursor");
+        await mkdir(path.dirname(dbPath), { recursive: true });
+        await mkdir(path.dirname(prefsPath), { recursive: true });
+        writeCursorDb(dbPath, baseBlob());
+        await writeFile(prefsPath, JSON.stringify({ theme: "kept" }));
+        const enable = () => enableCursorFireworks({ dbPath, dataDir, home, apiKey: "fw_test_key_12345" });
+
+        assert.equal((await enable()).moltenPicks, "set");
+        assert.ok((await readFile(prefsPath, "utf8")).includes('"nexus/auto"'));
+        await disableCursorFireworks({ home, dbPath, dataDir });
+        assert.deepEqual(JSON.parse(await readFile(prefsPath, "utf8")), { theme: "kept" });
+
+        await writeFile(prefsPath, "{not json");
+        assert.equal((await enable()).moltenPicks, "unreadable");
+        assert.equal(await readFile(prefsPath, "utf8"), "{not json");
+      });
+    });
+  });
+
+  itIfSqlite("agent-window picks never follow a symlinked prefs file, on or off", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("cursor-molten-symlink-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const appDir = path.join(home, "app-data");
+        const dbPath = path.join(appDir, "User", "globalStorage", "state.vscdb");
+        const prefsPath = path.join(appDir, "molten", "prefs.json");
+        const dataDir = path.join(home, ".nexus", "cursor");
+        const target = path.join(home, "elsewhere.json");
+        await mkdir(path.dirname(dbPath), { recursive: true });
+        await mkdir(path.dirname(prefsPath), { recursive: true });
+        writeCursorDb(dbPath, baseBlob());
+        const targetText = JSON.stringify({ newChatModels: { local: { id: "default", params: {} } } });
+        await writeFile(target, targetText);
+        await symlink(target, prefsPath);
+
+        const on = await enableCursorFireworks({ dbPath, dataDir, home, apiKey: "fw_test_key_12345" });
+        assert.equal(on.moltenPicks, "unreadable");
+        assert.equal(await readFile(target, "utf8"), targetText);
+
+        // A link planted after `on` is refused by `off` too, and the backup stays for a retry.
+        await rm(prefsPath);
+        await writeFile(prefsPath, targetText);
+        assert.equal((await enableCursorFireworks({ dbPath, dataDir, home, apiKey: "fw_test_key_12345" })).moltenPicks, "set");
+        await rm(prefsPath);
+        await symlink(target, prefsPath);
+        let failed = false;
+        await disableCursorFireworks({ home, dbPath, dataDir, onMoltenPicksFailed: () => { failed = true; } });
+        assert.ok(failed);
+        assert.equal(await readFile(target, "utf8"), targetText);
+      });
+    });
+  });
+
+  itIfSqlite("agent-window picks are skipped for a database outside the app's own layout", async () => {
+    await withTempHome("cursor-molten-custom-db-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const dbPath = path.join(home, "state.vscdb");
+        writeCursorDb(dbPath, baseBlob());
+        const result = await enableCursorFireworks({
+          dbPath, dataDir: path.join(home, ".nexus", "cursor"), home, apiKey: "fw_test_key_12345",
+        });
+        assert.equal(result.moltenPicks, "missing");
+      });
+    });
+  });
+
+  itIfSqlite("a Vertex scope is named as stored and keeps Gemini 4 Neon pickable", async () => {
+    await withTempHome("cursor-auto-scope-vertex-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob({ availableDefaultModels2: [{ name: "gpt-example" }] }));
+      const login = await runCli(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      assert.equal((await runCli(["auto", "--providers", "vertex"], { home, env })).code, 0);
+      const on = (...args) => runCli(["cursor", "on", ...args, "--db-path", dbPath, "--force"], { home, env });
+
+      const scoped = await on();
+      assert.equal(scoped.code, 0, scoped.stderr);
+      assert.match(scoped.stdout, /scope \(vertex\) in its model id \(nexus\/auto\/providers:vertex\)/);
+      assert.equal(cursorCurrentModelId(readBlob(dbPath), "composer"), "nexus/auto/providers:vertex");
+
+      const gpt = await on("--model", "gpt-example");
+      assert.notEqual(gpt.code, 0);
+      assert.match(gpt.stderr, /gpt-example isn't available through Fireworks in this app/);
+      assert.doesNotMatch(gpt.stderr, /nexus auto --reset/);
+      const gemini = await on("--model", "gemini-4-neon");
+      assert.doesNotMatch(gemini.stderr, /is hidden in this app/);
+    });
+  });
+
+  itIfSqlite("a scoped on moves modes off hidden models and other scopes' Auto rows", async () => {
+    await withTempHome("cursor-auto-scope-modes-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob({ availableDefaultModels2: [{ name: "gpt-example" }] }));
+      const login = await runCli(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const on = () => runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home, env });
+      assert.equal((await on()).code, 0);
+
+      // Picked before the scope: a GPT built-in here, plain Auto there.
+      const edited = readBlob(dbPath);
+      edited.aiSettings.modelConfig.composer = { modelName: "gpt-example", selectedModels: [{ modelId: "gpt-example", parameters: [] }] };
+      edited.aiSettings.modelConfig.cmd = { modelName: "nexus/auto", selectedModels: [{ modelId: "nexus/auto", parameters: [] }] };
+      writeCursorDb(dbPath, edited);
+      assert.equal((await runCli(["auto", "--providers", "fireworks"], { home, env })).code, 0);
+      const scoped = await on();
+      assert.equal(scoped.code, 0, scoped.stderr);
+      assert.match(scoped.stdout, /Built-in "gpt-example" doesn't go through Fireworks — switched to nexus\/auto\/providers:fireworks/);
+      assert.doesNotMatch(scoped.stdout, /hidden by your `nexus auto` scope/);
+      let after = readBlob(dbPath);
+      for (const mode of ["composer", "cmd"]) {
+        assert.equal(cursorCurrentModelId(after, mode), "nexus/auto/providers:fireworks", mode);
+      }
+
+      // A new scope replaces the old scope's row everywhere.
+      assert.equal((await runCli(["auto", "--providers", "fireworks,vertex"], { home, env })).code, 0);
+      const widened = await on();
+      assert.equal(widened.code, 0, widened.stderr);
+      after = readBlob(dbPath);
+      for (const mode of ["composer", "cmd"]) {
+        assert.equal(cursorCurrentModelId(after, mode), "nexus/auto/providers:fireworks+vertex", mode);
+      }
+      assert.ok(!after.aiSettings.userAddedModels.includes("nexus/auto/providers:fireworks"));
+      assert.ok(after.aiSettings.userAddedModels.includes("nexus/auto/providers:fireworks+vertex"));
+    });
+  });
+
+  itIfSqlite("other modes on a GPT id move to Nexus Auto, except reserved values and the user's own rows", async () => {
+    await withTempHome("cursor-gpt-other-modes-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob({ availableDefaultModels2: [{ name: "gpt-example" }] }));
+      const login = await runCli(["login", "--api-key", "fw_test_key_12345"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const on = () => runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home, env });
+      assert.equal((await on()).code, 0);
+
+      const mode = (id) => ({ modelName: id, selectedModels: [{ modelId: id, parameters: [] }] });
+      const picked = readBlob(dbPath);
+      picked.aiSettings.userAddedModels = [...picked.aiSettings.userAddedModels, "gpt-example-custom"];
+      picked.aiSettings.modelConfig = {
+        composer: mode("nexus/auto"),
+        "cmd-k": mode("gpt-example"),
+        background: mode("inherit"),
+        terminal: mode("gpt-example-custom"),
+      };
+      writeCursorDb(dbPath, picked);
+      const reon = await on();
+      assert.equal(reon.code, 0, reon.stderr);
+      const after = readBlob(dbPath);
+      assert.equal(cursorCurrentModelId(after, "composer"), "nexus/auto");
+      assert.equal(cursorCurrentModelId(after, "cmd-k"), "nexus/auto");
+      assert.equal(cursorCurrentModelId(after, "background"), "inherit");
+      assert.equal(cursorCurrentModelId(after, "terminal"), "gpt-example-custom");
+    });
+  });
+
+  itIfSqlite("a legacy registration of a GPT built-in is pruned, and turning the row on in the app doesn't bring it back", async () => {
+    await withTempHome("cursor-gpt-legacy-registration-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "" };
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob({ availableDefaultModels2: [{ name: "gpt-example" }] }));
+      // A cataloged key: the catalog is available and omits the GPT id.
+      const login = await runCli(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const on = () => runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home, env });
+      assert.equal((await on()).code, 0);
+
+      // An older release registered Cursor's own GPT row; the user also disabled it.
+      const legacy = readBlob(dbPath);
+      legacy.aiSettings.userAddedModels.push("gpt-example");
+      legacy.aiSettings.modelOverrideEnabled.push("gpt-example");
+      legacy.aiSettings.fireconnectAddedModels.push("gpt-example");
+      legacy.aiSettings.modelOverrideDisabled = [...(legacy.aiSettings.modelOverrideDisabled ?? []), "gpt-example"];
+      legacy.aiSettings.modelConfig.composer = { modelName: "gpt-example", selectedModels: [{ modelId: "gpt-example", parameters: [] }] };
+      writeCursorDb(dbPath, legacy);
+      // `status` reports the legacy GPT row as off the catalog, not served elsewhere.
+      const status = await runCliJson(["cursor", "status", "--db-path", dbPath, "--json"], { home, env });
+      assert.equal(status.code, 0, status.stderr);
+      assert.ok(status.json.modelAccess.blocked.some(({ model }) => model === "gpt-example"), JSON.stringify(status.json.modelAccess));
+
+      const reon = await on();
+      assert.equal(reon.code, 0, reon.stderr);
+      const after = readBlob(dbPath);
+      // The stale registration goes and the user's own "off" stands: the
+      // picker drops a disabled row even when it is also enabled.
+      assert.ok(!after.aiSettings.fireconnectAddedModels.includes("gpt-example"));
+      assert.ok(!after.aiSettings.userAddedModels.includes("gpt-example"));
+      assert.ok(after.aiSettings.modelOverrideDisabled.includes("gpt-example"));
+      assert.equal(cursorCurrentModelId(after, "composer"), "nexus/auto");
+
+      // Turned on in the app, the next `on` hides it again, tracked so `off` restores it.
+      const turnedOn = readBlob(dbPath);
+      turnedOn.aiSettings.modelOverrideDisabled = turnedOn.aiSettings.modelOverrideDisabled
+        .filter((id) => id !== "gpt-example");
+      writeCursorDb(dbPath, turnedOn);
+      const again = await on();
+      assert.equal(again.code, 0, again.stderr);
+      assert.ok(readBlob(dbPath).aiSettings.modelOverrideDisabled.includes("gpt-example"));
+      assert.ok(readBlob(dbPath).aiSettings.fireconnectDisabledModels.includes("gpt-example"));
     });
   });
 

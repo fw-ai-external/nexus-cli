@@ -120,6 +120,32 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.14 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.14");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.14/);
+    assert.deepEqual(release, {
+      version: "0.12.14",
+      highlights: [
+        "The default model list is shorter. You can still select an unlisted model your account can use with `--model <id>`. The picker now includes Ultramarine 1.5 Flash when your account has access to Inkling 2 Small. Your organization can still restrict access to Ultramarine itself.",
+        "In Grok Build and Cursor, the Fireworks picker now shows only Fireworks models and Nexus Auto. After changing `nexus auto --providers`, rerun `nexus grok on` or `nexus cursor on` to apply your choice.",
+        "You can now select a public LoRA add-on with `--model` even when it is missing from the list. Nexus checks that the add-on is ready and sends its full model name.",
+      ],
+      improvements: [
+        "You can now choose `max` reasoning effort for Kimi K3.2 Flash.",
+        "When the Codex model list has no GPT entries, Nexus shows only the GPT defaults that Fireworks lists, newest versions first. If none match, it shows all defaults.",
+        "Grok Build now uses your Nexus selection for new chats, the last chat and plan execution when the saved choice is hidden or set to Grok’s own Auto. `nexus grok off` restores those choices if you haven’t changed them.",
+      ],
+    });
+    const [highlights, improvements] = formatted.split("\nAlso improved:\n");
+    assert.ok(improvements);
+    for (const item of release.highlights) assert.ok(highlights.includes(item));
+    for (const item of release.improvements) assert.ok(improvements.includes(item));
+  });
+
   it("formats the v0.12.13 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.13");

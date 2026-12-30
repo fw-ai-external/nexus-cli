@@ -67,7 +67,25 @@ export function thirdPartyCatalogEntries(rows) {
  * @param {{ timeoutMs?: number, gatewayUrl?: string }} [options] bounds the whole lookup; 0 keeps the gateway default.
  * @returns {Promise<ThirdPartyCatalogEntry[] | null>}
  */
-export async function fetchBoundThirdPartyModels(apiKey, { timeoutMs = 0, gatewayUrl = "" } = {}) {
+export async function fetchBoundThirdPartyModels(apiKey, options = {}) {
+  const rows = await fetchThirdPartyModelRows(apiKey, { ...options, boundOnly: true });
+  try {
+    return rows && thirdPartyCatalogEntries(rows);
+  } catch (error) {
+    return noAnswer(error?.name || "unreadable rows");
+  }
+}
+
+/**
+ * The gateway's `thirdPartyModels` rows as sent: with `boundOnly: false`,
+ * every provider model Fireworks lists, whether or not the account can route
+ * it. `[]` and `null` mean what they do for {@link fetchBoundThirdPartyModels}.
+ * Never throws.
+ * @param {string} apiKey
+ * @param {{ boundOnly?: boolean, timeoutMs?: number, gatewayUrl?: string }} [options]
+ * @returns {Promise<object[] | null>}
+ */
+export async function fetchThirdPartyModelRows(apiKey, { boundOnly = true, timeoutMs = 0, gatewayUrl = "" } = {}) {
   // Specs stay offline, like the plan lookup; one that covers provider models
   // opts in and answers from the mock gateway.
   if (process.env.NEXUS_THIRD_PARTY_MODELS === "0"
@@ -96,7 +114,7 @@ export async function fetchBoundThirdPartyModels(apiKey, { timeoutMs = 0, gatewa
       if (remaining() <= 0) {
         return noAnswer("timed out");
       }
-      const query = new URLSearchParams({ boundOnly: "true", pageSize: String(PAGE_SIZE) });
+      const query = new URLSearchParams({ boundOnly: String(boundOnly), pageSize: String(PAGE_SIZE) });
       if (pageToken) {
         query.set("pageToken", pageToken);
       }
@@ -117,7 +135,7 @@ export async function fetchBoundThirdPartyModels(apiKey, { timeoutMs = 0, gatewa
       rows.push(...(Array.isArray(body?.thirdPartyModels) ? body.thirdPartyModels : []));
       pageToken = body?.nextPageToken ?? "";
       if (!pageToken) {
-        return thirdPartyCatalogEntries(rows);
+        return rows;
       }
     }
     return noAnswer("too many pages");

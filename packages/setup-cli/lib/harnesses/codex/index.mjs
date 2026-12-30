@@ -13,6 +13,7 @@ import {
   firerouterNamesAnthropicModel,
   isFirerouterModel,
   isRetiredModelId,
+  shortFireworksModelName,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import {
@@ -58,7 +59,7 @@ import {
 import {
   codexModelExclusionReason,
   isCodexOpenaiModelSlug,
-  isCodexSignInGptCandidate,
+  refreshCodexGptFallbackIds,
 } from "./catalog.mjs";
 import { ensureChatGptStopped, ensureCodexSessionsClosed, isCodexSessionRunning } from "./ide-running.mjs";
 import {
@@ -93,6 +94,7 @@ import { findCodexRollouts, readCodexUsage, readCodexUsages } from "./usage/repo
 import { promptCodexUsageSession, runCodexUsageLive } from "./usage/live.mjs";
 import { shouldRunClaudeUsageLive } from "../claude/usage/live.mjs";
 import { resolveServedModels, SERVED_LOOKUP_RATE_LIMITED } from "./usage/served-models.mjs";
+import { isCodexSignInGptCandidate } from "../../fireworks/model-specs.mjs";
 
 /** `codex usage` on a TTY lists this many days of sessions by default. */
 const CODEX_USAGE_DEFAULT_DAYS = 3;
@@ -274,6 +276,9 @@ export default defineHarnessProfile({
     const exclusionReason = codexModelExclusionReason(modelId);
     if (exclusionReason) {
       throw new Error(exclusionReason);
+    }
+    if (isFireworksKey(effectiveKey)) {
+      await refreshCodexGptFallbackIds(effectiveKey);
     }
     const keepModelId = modelId ? "" : await readCodexTomlIfExists(paths.configPath)
       .then(({ doc }) => (codexProviderStatus(doc) === "fireworks" ? codexCurrentModelId(doc) ?? "" : ""))
@@ -505,7 +510,7 @@ export default defineHarnessProfile({
       keyInConfig: provider === "fireworks" ? authMode === "literal" : null,
       ...(keyExport ? { keyFetchProblem } : {}),
       defaults: { main: CODEX_DEFAULT_MODEL },
-      current: { main: model },
+      current: { main: shortFireworksModelName(model) },
       modelCatalog: {
         set: Boolean(doc.root.model_catalog_json),
         path: catalogPath,

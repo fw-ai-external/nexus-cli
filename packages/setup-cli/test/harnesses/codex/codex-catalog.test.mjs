@@ -614,6 +614,45 @@ describe("codex-catalog buildCodexCatalog", () => {
     }
   }));
 
+  it("loadCodexCatalogBundle takes a coding model left off the default list unless the API denies it tools", () => withTempHomeEnv("codex-hidden-pin-", async () => {
+    const previousFetch = globalThis.fetch;
+    const hidden = (slug, extra = {}) => {
+      const model = mockServerlessModel({ id: `accounts/fireworks/models/${slug}`, use_cases: ["coding"], ...extra });
+      if (!("supports_tools" in extra)) delete model.supports_tools;
+      return model;
+    };
+    const rows = [
+      mockServerlessModel({ id: "accounts/fireworks/models/example-coding-model", use_cases: ["coding"] }),
+      hidden("glm-5p3", { aliases: ["accounts/fireworks/routers/glm-latest"] }),
+      hidden("glm-5p3", {
+        serverless_mode: "fast",
+        usage_identifier: "accounts/fireworks/routers/glm-5p3-fast",
+        aliases: ["accounts/fireworks/routers/glm-fast-latest"],
+      }),
+      hidden("ember-1", { supports_tools: false }),
+      hidden("example-untagged-tools", { use_cases: ["chat"] }),
+    ];
+    globalThis.fetch = async (url) => (String(url).includes("/v1/serverless/models")
+      ? { ok: true, json: async () => ({ object: "list", data: rows }) }
+      : { ok: true, json: async () => ({ tier: "PRO" }) });
+    setServerlessCatalogSnapshot(null);
+    try {
+      for (const id of ["glm-5p3", "glm-latest", "glm-5p3-fast", "glm-fast-latest"]) {
+        for (const options of [{ modelId: id }, { keepModelId: id }]) {
+          const loaded = await loadCodexCatalogBundle("fw_test_key", options);
+          assert.ok(!loaded.selectedWithoutTools, id);
+          assert.ok(loaded.codexCatalog.models.some((model) => codexModelRef(model.slug) === id), id);
+        }
+      }
+      for (const id of ["ember-1", "example-untagged-tools"]) {
+        assert.equal((await loadCodexCatalogBundle("fw_test_key", { modelId: id })).selectedWithoutTools, true, id);
+      }
+    } finally {
+      globalThis.fetch = previousFetch;
+      setServerlessCatalogSnapshot(null);
+    }
+  }));
+
   it("loadCodexCatalogBundle asks the gateway again before missing a model a fresh cache lacks", () => withTempHomeEnv("codex-noncoding-refetch-", async () => {
     const previousFetch = globalThis.fetch;
     const coding = mockServerlessModel({

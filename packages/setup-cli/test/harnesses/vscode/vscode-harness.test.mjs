@@ -748,7 +748,7 @@ describe("vscode harness integration", () => {
       assert.equal(r.json.provider, "fireworks");
       assert.equal(r.json.modelUrl, VSCODE_FIREWORKS_MODEL_URL);
       assert.equal(r.json.hasKey, true);
-      assert.deepEqual(r.json.registeredModels, ["accounts/fireworks/routers/glm-fast-latest"]);
+      assert.deepEqual(r.json.registeredModels, ["glm-fast-latest"]);
     });
   });
 

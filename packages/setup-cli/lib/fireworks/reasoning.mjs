@@ -42,7 +42,8 @@ const AUTO_LEVELS = [
  * A picker only renders a selectable Effort row when a model advertises more than
  * one tier, so every entry exposes the full low/medium/high ladder (the Fireworks
  * API accepts these values for reasoning models) and adds `max` only where the
- * docs confirm it (GLM 5.3 incl. Flash and DeepSeek V4.1 Flash). Some models
+ * model accepts it (GLM 5.3 incl. Flash, DeepSeek V4.1 Flash, Kimi K3.2 Flash).
+ * Some models
  * may treat the lower tiers as a no-op; the tier is still selectable rather
  * than absent.
  *
@@ -91,6 +92,9 @@ export const MODEL_REASONING = {
   // Kimi K3 / K3 Fast (current Kimi generation; supersedes kimi-k2p6 / kimi-k2p7-code).
   "accounts/fireworks/models/kimi-k3": {
     levels: STANDARD_LEVELS,
+  },
+  "accounts/fireworks/models/kimi-k3p2-flash": {
+    levels: MAX_LEVELS,
   },
 };
 

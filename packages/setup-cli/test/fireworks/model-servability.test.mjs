@@ -4,8 +4,9 @@ import {
   assertRequestedModelsServable,
   assertRequestedModelServable,
 } from "../../lib/fireworks/model-servability.mjs";
+import { GEMINI_4_NEON_MODEL_ID, shortFireworksModelRef } from "../../lib/fireworks/model-id.mjs";
 import { isModelIdValidationApplicable } from "../../lib/fireworks/model-access.mjs";
-import { cacheServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
+import { cacheServerlessCatalogSnapshot, setServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 import { mockServerlessModel, withTempHomeEnv } from "../helpers.mjs";
 
 // Each subtest must start cache-clean: the TTL-aware loader persists the mocked
@@ -284,11 +285,14 @@ describe("model-servability assertRequestedModelsServable", () => {
     });
   });
 
-  it("validates every applicable id in one fetch", async () => {
+  it("fetches the catalog once per batch", async () => {
     clearCatalogCache();
     let fetchCount = 0;
     const previousFetch = globalThis.fetch;
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (url) => {
+      if (new URL(String(url)).pathname !== "/v1/serverless/models") {
+        return Response.json({ error: "resource not found" }, { status: 404 });
+      }
       fetchCount += 1;
       return { ok: true, json: async () => ({ object: "list", data: [mockServerlessModel({ aliases: ["accounts/fireworks/routers/glm-latest"] })] }) };
     };
@@ -305,5 +309,209 @@ describe("model-servability assertRequestedModelsServable", () => {
     } finally {
       globalThis.fetch = previousFetch;
     }
+  });
+
+  describe("public LoRA pins outside the catalog", () => {
+    const catalogRows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        use_cases: ["coding"],
+        aliases: ["accounts/fireworks/routers/example-latest"],
+      }),
+    ];
+    const loraRecord = (overrides = {}) => ({
+      name: "accounts/fireworks/models/example-public-lora",
+      kind: "HF_PEFT_ADDON",
+      public: true,
+      state: "READY",
+      ...overrides,
+    });
+
+    async function withGateway(lookup, fn) {
+      clearCatalogCache();
+      const previousFetch = globalThis.fetch;
+      const lookups = [];
+      globalThis.fetch = async (url, init) => {
+        const { pathname } = new URL(String(url));
+        if (pathname === "/v1/serverless/models") {
+          return Response.json({ object: "list", data: catalogRows });
+        }
+        const match = pathname.match(/^\/v1\/accounts\/fireworks\/models\/([^/]+)$/);
+        const slug = match ? decodeURIComponent(match[1]) : pathname;
+        lookups.push({ slug, authorization: init?.headers?.Authorization });
+        return match ? lookup(slug) : Response.json({}, { status: 404 });
+      };
+      try {
+        return await fn(lookups);
+      } finally {
+        globalThis.fetch = previousFetch;
+        clearCatalogCache();
+      }
+    }
+
+    const check = (modelId) => assertRequestedModelServable(modelId, { apiKey: "fw_test_key" });
+
+    it("allows a public READY LoRA by full resource id and by slug", async () => {
+      await withGateway(() => Response.json(loraRecord()), async (lookups) => {
+        await check("accounts/fireworks/models/example-public-lora");
+        await check("example-public-lora");
+        await check("example-public-lora[1m]");
+        assert.deepEqual(lookups.map((entry) => entry.slug), Array(3).fill("example-public-lora"));
+        assert.ok(lookups.every((entry) => entry.authorization === "Bearer fw_test_key"));
+      });
+    });
+
+    it("resolves a LoRA to its full name and leaves catalog models as typed", async () => {
+      await withGateway(() => Response.json(loraRecord()), async () => {
+        const full = "accounts/fireworks/models/example-public-lora";
+        assert.equal(await check("example-public-lora"), full);
+        assert.equal(await check(full), full);
+        assert.equal(await check("example-public-lora[1m]"), `${full}[1m]`);
+        assert.equal(await check("accounts/fireworks/MODELS/example-public-lora"), full);
+        assert.equal(await check("example-coding-model"), "example-coding-model");
+        assert.equal(shortFireworksModelRef(full), full);
+        assert.equal(shortFireworksModelRef(`${full}[1m]`), `${full}[1m]`);
+        assert.equal(shortFireworksModelRef("accounts/fireworks/models/example-coding-model"), "example-coding-model");
+        assert.equal(shortFireworksModelRef("accounts/fireworks/MODELS/example-coding-model"), "example-coding-model");
+        assert.equal(shortFireworksModelRef("accounts/fireworks/models/example-latest"), "example-latest");
+        assert.equal(shortFireworksModelRef("accounts/fireworks/routers/example-router"), "example-router");
+      });
+    });
+
+    it("shortens reserved names the model list never has", async () => {
+      await withGateway(() => Response.json({}, { status: 404 }), async () => {
+        await check("example-coding-model");
+        for (const slug of ["auto", "auto-instant", "firerouter", "claude-example-1", "gpt-6-sol", "GPT-6-sol", "AUTO", GEMINI_4_NEON_MODEL_ID]) {
+          assert.equal(shortFireworksModelRef(`accounts/fireworks/models/${slug}`), slug);
+        }
+      });
+    });
+
+    it("rejects a malformed public path instead of recursing", async () => {
+      await withGateway(() => Response.json({}, { status: 404 }), async () => {
+        await check("example-coding-model");
+        for (const path of ["accounts/fireworks/models/", "accounts/fireworks/models/a/b"]) {
+          assert.equal(shortFireworksModelRef(path), path);
+          await assert.rejects(() => check(path), /isn't in this account's model list/);
+        }
+      });
+    });
+
+    it("shortens a public name nothing verified when no model list is cached", () => {
+      setServerlessCatalogSnapshot(null);
+      assert.equal(shortFireworksModelRef("accounts/fireworks/models/example-unverified-lora"), "example-unverified-lora");
+    });
+
+    it("keeps a verified LoRA's full name when no model list is cached", async () => {
+      const full = "accounts/fireworks/models/example-verified-lora";
+      await withGateway(() => Response.json({ ...loraRecord(), name: full }), async () => {
+        assert.equal(await check("example-verified-lora"), full);
+      });
+      setServerlessCatalogSnapshot(null);
+      assert.equal(shortFireworksModelRef(full), full);
+      assert.equal(shortFireworksModelRef(`${full}[1m]`), `${full}[1m]`);
+    });
+
+    it("rejects a typo the gateway answers with 404", async () => {
+      await withGateway(() => Response.json({ error: "resource not found" }, { status: 404 }), async (lookups) => {
+        await assert.rejects(
+          () => check("accounts/fireworks/models/example-public-lroa"),
+          (error) => /isn't in this account's model list/.test(error.message)
+            && !/couldn't check/.test(error.message),
+        );
+        assert.equal(lookups.length, 1);
+      });
+    });
+
+    for (const [label, overrides] of [
+      ["a non-public model", { public: false }],
+      ["a model with no public flag", { public: undefined }],
+      ["a model that is not READY", { state: "UPLOADING" }],
+      ["a model that is not a LoRA", { kind: "HF_BASE_MODEL" }],
+      ["a record naming another model", { name: "accounts/fireworks/models/example-other-lora" }],
+    ]) {
+      it(`rejects ${label}`, async () => {
+        await withGateway(() => Response.json(loraRecord(overrides)), async () => {
+          await assert.rejects(
+            () => check("accounts/fireworks/models/example-public-lora"),
+            /isn't in this account's model list/,
+          );
+        });
+      });
+    }
+
+    it("does not look up a model the catalog already lists", async () => {
+      await withGateway(() => Response.json(loraRecord()), async (lookups) => {
+        await check("accounts/fireworks/models/example-coding-model");
+        await check("example-coding-model");
+        assert.equal(lookups.length, 0);
+      });
+    });
+
+    it("refuses the pin without a lookup when the plan is limited to auto", () => withTempHomeEnv("servability-auto-only", async () => {
+      await withGateway(() => Response.json(loraRecord()), async (lookups) => {
+        cacheServerlessCatalogSnapshot({
+          entries: [{ id: "accounts/fireworks/routers/auto", shortId: "auto", name: "Auto" }],
+          pricingById: new Map(),
+          inputModalitiesById: new Map(),
+          routerBaseModelById: new Map(),
+          contextLengthById: new Map(),
+          supportsToolsById: new Map(),
+          accountModelIds: ["accounts/fireworks/routers/auto"],
+          limitedToAuto: true,
+        }, { apiKey: "fw_test_key" });
+        const gateway = globalThis.fetch;
+        globalThis.fetch = async (url, init) => {
+          if (new URL(String(url)).pathname.startsWith("/v1/accounts/fireworks/models/")) return gateway(url, init);
+          throw new Error("offline");
+        };
+        await assert.rejects(() => check("example-public-lora"), /isn't in this account's model list/);
+        assert.equal(lookups.length, 0);
+      });
+    }));
+
+    it("does not look up a model under another account", async () => {
+      await withGateway(() => Response.json(loraRecord()), async (lookups) => {
+        await assert.rejects(
+          () => check("accounts/example-account/models/example-public-lora"),
+          /isn't in this account's model list/,
+        );
+        assert.equal(lookups.length, 0);
+      });
+    });
+
+    for (const [label, lookup] of [
+      ["the lookup fails with a server error", () => Response.json({}, { status: 503 })],
+      ["the lookup can't reach the gateway", () => { throw new Error("offline"); }],
+      ["the lookup returns a body that isn't JSON", () => new Response("<html>", { status: 200 })],
+      ["the lookup returns an empty record", () => Response.json({})],
+    ]) {
+      it(`keeps rejecting and says the check was partial when ${label}`, async () => {
+        await withGateway(lookup, async () => {
+          await assert.rejects(
+            () => check("example-public-lora"),
+            /isn't in this account's model list.*couldn't check whether it is a public fine-tuned model/s,
+          );
+        });
+      });
+    }
+
+    it("rejects the batch when one unlisted id is not a public LoRA", async () => {
+      await withGateway(
+        (slug) => (slug === "example-public-lora"
+          ? Response.json(loraRecord())
+          : Response.json({ error: "resource not found" }, { status: 404 })),
+        async (lookups) => {
+          await assert.rejects(
+            () => assertRequestedModelsServable(
+              ["example-coding-model", "example-public-lora", "example-absent-model", "example-absent-model"],
+              { apiKey: "fw_test_key" },
+            ),
+            /Model "example-absent-model" isn't in this account's model list/,
+          );
+          assert.deepEqual(lookups.map((entry) => entry.slug).sort(), ["example-absent-model", "example-public-lora"]);
+        },
+      );
+    });
   });
 });

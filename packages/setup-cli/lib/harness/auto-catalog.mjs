@@ -30,10 +30,11 @@ import {
 import { buildCliModels, readCopilotCliState } from "../harnesses/copilot-cli/config.mjs";
 import {
   APPLICATION_USER_KEY,
-  CURSOR_AUTO_MODEL_ID,
   addUserModel,
+  cursorAutoModelId,
   cursorProviderStatus,
   fireconnectRegisteredModels,
+  isCursorAutoRow,
   readCursorState,
 } from "../harnesses/cursor/core.mjs";
 import { applyCursorWrites, isCursorRunning } from "../harnesses/cursor/sqlite.mjs";
@@ -219,12 +220,17 @@ async function ensureCursorAuto(home, { isRunning = isCursorRunning } = {}) {
   if (cursorProviderStatus(blob, openAIKey) !== "fireworks") {
     return false;
   }
-  const toShortRef = (id) => shortFireworksModelRef(String(id ?? ""));
-  if (fireconnectRegisteredModels(blob).map(toShortRef).includes(CURSOR_AUTO_MODEL_ID)
-    || (blob?.aiSettings?.userAddedModels ?? []).map(toShortRef).includes(CURSOR_AUTO_MODEL_ID)) {
+  // Any Auto row counts, scoped or not: the next `on` moves it to the current scope.
+  if ([...fireconnectRegisteredModels(blob), ...(blob?.aiSettings?.userAddedModels ?? [])].some(isCursorAutoRow)) {
     return false;
   }
-  const next = addUserModel(blob, "auto");
+  // Cursor can't send the scope header, so the row carries it in its id.
+  // No shortening: `on` keeps full ids for Fireworks models that share a name with the app's own.
+  const next = addUserModel(
+    blob,
+    cursorAutoModelId((await readGlobalConfig(home)).auto.providers),
+    { shortenFireworks: false },
+  );
   await applyCursorWrites(resolvedDbPath, [
     { op: "set", key: APPLICATION_USER_KEY, value: JSON.stringify(next) },
   ]);

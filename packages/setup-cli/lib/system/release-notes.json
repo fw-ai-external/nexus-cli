@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.12.14",
+      "highlights": [
+        "The default model list is shorter. You can still select an unlisted model your account can use with `--model <id>`. The picker now includes Ultramarine 1.5 Flash when your account has access to Inkling 2 Small. Your organization can still restrict access to Ultramarine itself.",
+        "In Grok Build and Cursor, the Fireworks picker now shows only Fireworks models and Nexus Auto. After changing `nexus auto --providers`, rerun `nexus grok on` or `nexus cursor on` to apply your choice.",
+        "You can now select a public LoRA add-on with `--model` even when it is missing from the list. Nexus checks that the add-on is ready and sends its full model name."
+      ],
+      "improvements": [
+        "You can now choose `max` reasoning effort for Kimi K3.2 Flash.",
+        "When the Codex model list has no GPT entries, Nexus shows only the GPT defaults that Fireworks lists, newest versions first. If none match, it shows all defaults.",
+        "Grok Build now uses your Nexus selection for new chats, the last chat and plan execution when the saved choice is hidden or set to Grok’s own Auto. `nexus grok off` restores those choices if you haven’t changed them."
+      ]
+    },
+    {
       "version": "0.12.13",
       "highlights": [
         "Claude Code: Feedback Mode now follows your Fireworks account's default until you choose `nexus feedback on` or `nexus feedback off`, and `nexus feedback reset` returns to following your account while keeping your cooldown. An account policy can disable prompts without changing your saved local choice. Surveys now allow up to 3 answers per cooldown window with a shared minimum gap between prompts (20 minutes at the default 60-minute window, scaling with `--cooldown` and `NEXUS_FEEDBACK_COOLDOWN_MIN`), dismissing a prompt also paces the next one, and the daily dismiss-only `/rate` tip banner has been removed. In `nexus feedback --json`, `localEnabled`, `accountPolicy`, `cadence.minGapMs`, `window.lastNudgedAt`, and `window.minGapRemainingMs` replace `cadence.rateTipWindowStartHour`, `cadence.rateTipWindowEndHour`, `window.rateTipShownToday`, and `window.rateTipWindowHour`. On Claude Code 2.1.287 or newer, `nexus update` adds the Nexus plugin to connected profiles; restart Claude Code to apply it.",

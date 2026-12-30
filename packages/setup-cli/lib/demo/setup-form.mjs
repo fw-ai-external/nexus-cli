@@ -18,6 +18,7 @@ import {
   demoModelLabel,
   demoModelRates,
   hasDemoTokenRates,
+  isDemoCatalogModel,
 } from "./demo-models.mjs";
 import {
   CUSTOM_MATCHUP_ID,
@@ -62,7 +63,8 @@ export function createFormState({ defaults }) {
 }
 
 function modelField(key, current) {
-  const ids = curatedDemoModels().map((m) => m.id);
+  const listed = curatedDemoModels().map((m) => m.id);
+  const ids = !listed.includes(current) && isDemoCatalogModel(current) ? [...listed, current] : listed;
   return ids.includes(current)
     ? { type: "choice", key, options: ids, index: Math.max(0, ids.indexOf(current)) }
     : { type: "readonly", display: current };

@@ -237,8 +237,8 @@ export function createLineupLoader({ modelsCachePath, catalogDir, fallback }) {
       if (!entries.some((e) => autoCatalogEntryId(e))) entries.push(autoCatalogEntry());
       const custom = await readJson(manualModelsPath) ?? [];
       const reservedNames = custom.map((m) => m.name);
-      const lineup = serverlessLineup(entries, catalog, reservedNames)
-        ?? servedStaticLineup(entries, reservedNames);
+      const lineup = serverlessLineup(entries, catalog, reservedNames, accountModelIds)
+        ?? servedStaticLineup(entries, reservedNames, accountModelIds);
       // Custom models (on --model …) aren't in the lineup: merge their routes
       // into the live map so requests work between poller ticks too. The store
       // is durable (off-safe): manual-models.json.
@@ -1030,7 +1030,7 @@ async function main() {
   // profile is static (Desktop reads it at launch), so when the serverless
   // cache changes the shim rewrites inferenceModels — preserving connectors —
   // and the next app launch shows the new model without re-running `on`.
-  let lastModelNames = "";
+  let lastPickerRows = "";
   setInterval(async () => {
     try {
       const lineup = await lineupLoader();
@@ -1045,17 +1045,16 @@ async function main() {
         }
         lineup.modelMap.models[m.name] = m.shortId;
       }
-      const names = lineup.models.map((m) => m.name).join(",");
-      if (names === lastModelNames) return;
-      lastModelNames = names;
+      const rows = pickerRowsKey(lineup.models);
+      if (rows === lastPickerRows) return;
+      lastPickerRows = rows;
       const stateFile = path.join(dataDir, "profile-state.json");
       const profileState = await readJson(stateFile);
       if (!profileState?.enabled || !profileState.profileId) return;
       const profilePath = path.join(thirdPartyDir(home), "configLibrary", `${profileState.profileId}.json`);
       const profile = await readJson(profilePath);
       if (!profile) return;
-      const current = (Array.isArray(profile.inferenceModels) ? profile.inferenceModels : []).map((m) => m.name).join(",");
-      if (current === names) return;
+      if (pickerRowsKey(profile.inferenceModels) === rows) return;
       profile.inferenceModels = lineup.models.map(({ route: _route, ...entry }) => entry);
       await writeFileAtomic(profilePath, JSON.stringify(profile, null, 2), { mode: 0o600 });
       console.log(`[nexus-shim] model list refreshed in the profile (${lineup.models.length} entries; restart Desktop to see them)`);
@@ -1063,6 +1062,14 @@ async function main() {
       console.log(`[nexus-shim] model-list refresh skipped: ${error?.message ?? error}`);
     }
   }, 30_000).unref();
+}
+
+/**
+ * A model joining or leaving the line-up can give an id to another model, so
+ * the ids alone don't show that the profile's labels are out of date.
+ */
+export function pickerRowsKey(models) {
+  return JSON.stringify((Array.isArray(models) ? models : []).map((m) => [m?.name, m?.labelOverride]));
 }
 
 /**

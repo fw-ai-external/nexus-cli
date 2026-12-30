@@ -47,6 +47,7 @@ import {
   isGemini4NeonModelId,
   isRetiredModelId,
   normalizeModelId,
+  shortFireworksModelName,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
@@ -885,13 +886,15 @@ export default defineHarnessProfile({
     // Normalize first so friendly aliases like `native` are seen as the native
     // sentinel (claude-default) before the servability check, not as a bare,
     // unrecognized model id.
-    const extraPickerModel = claudeExtraPickerModelFromCtx(ctx);
-    const slotOverrides = claudeSlotOverridesFromCtx(ctx);
-    await assertRequestedModelsServable(
-      [extraPickerModel, ...Object.values(slotOverrides)]
-        .filter((modelId) => modelId && !isClaudeNativeModel(modelId)),
+    const requested = { ...claudeSlotOverridesFromCtx(ctx), extra: claudeExtraPickerModelFromCtx(ctx) };
+    const checked = Object.entries(requested)
+      .filter(([, modelId]) => modelId && !isClaudeNativeModel(modelId));
+    const servable = await assertRequestedModelsServable(
+      checked.map(([, modelId]) => modelId),
       { apiKey: fireworksKey },
     );
+    checked.forEach(([slot], index) => { requested[slot] = servable[index]; });
+    const { extra: extraPickerModel, ...slotOverrides } = requested;
     const nativeBaseline = claudeNativeAuthBaseline(
       snapshot.settings,
       snapshot.backup,
@@ -920,7 +923,7 @@ export default defineHarnessProfile({
       accountModelIds: servedAccountModelIds,
     } = await servedCatalogForOn(fireworksKey);
     const plan = resolveClaudeActivationPlan({
-      ctx,
+      ctx: { ...ctx, ...slotOverrides },
       snapshot,
       activeMappingIsCurrent,
       // Without this account's catalog the migration runs as before. A
@@ -1240,9 +1243,11 @@ export default defineHarnessProfile({
       // enough; refetching made every status wait on the listing.
       await warmClaudePricing({ token, helperKeyMode, home: ctx.home, reuseFreshCache: true });
     }
-    const currentMapping = mappingFromSettings(settings);
+    const currentMapping = Object.fromEntries(
+      Object.entries(mappingFromSettings(settings)).map(([slot, model]) => [slot, shortFireworksModelName(model)]),
+    );
     // Claude's own rows are not Nexus registrations and are not reported.
-    const registeredModels = claudeRegisteredPickerModels(settings);
+    const registeredModels = claudeRegisteredPickerModels(settings).map(shortFireworksModelName);
     const payload = {
       harness: HARNESS.CLAUDE,
       provider: providerStatusFromEnv(env),

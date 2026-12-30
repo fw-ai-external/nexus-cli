@@ -12,7 +12,7 @@ import {
   shortFireworksModelRef,
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
-import { isFirerouterModelPattern } from "../../fireworks/model-specs.mjs";
+import { isFirerouterModelPattern, isCodexSignInGptCandidate } from "../../fireworks/model-specs.mjs";
 import { isModelEnabledOnAccount, isModelInCatalog } from "../../fireworks/model-access.mjs";
 import { loadServerlessCatalogFor } from "../../fireworks/model-servability.mjs";
 import { writeJson } from "../../io/json.mjs";
@@ -41,9 +41,8 @@ import {
   codexModelSlug,
   isCodexFireworksPickerRow,
   isCodexOpenaiModelSlug,
-  isCodexSignInGptCandidate,
   isCodexStaleFirerouterRow,
-  isUnverifiedCodexSignInRow,
+  codexSignInRowToPrune,
   refreshCodexCatalogRows,
   withCodexAutoRows,
   withCodexConstantFields,
@@ -51,6 +50,7 @@ import {
 } from "./catalog.mjs";
 import { readCodexPlanCoverage } from "./plan-coverage.mjs";
 import {
+  isCodingModelLeftOffPicker,
   preferLatestAliases,
   prettyModelName,
 } from "../../fireworks/models.mjs";
@@ -799,14 +799,17 @@ function selectedCatalogEntry(snapshot, selectedRef) {
   const id = (snapshot.accountModelIds ?? []).find((candidate) => candidate.includes("/")
     && shortFireworksModelRef(candidate) === selectedRef) ?? selectedRef;
   // The synthesized row carries no model kind: only a model the catalog lists
-  // with tool calling (never an embedding or image model) gets one.
-  if (snapshot.supportsToolsById?.get(id) !== true) {
+  // with tool calling (never an embedding or image model) gets one. The API
+  // often omits that field, so a known coding model passes unless it says no.
+  const supportsTools = snapshot.supportsToolsById?.get(id)
+    ?? isCodingModelLeftOffPicker(snapshot.routerBaseModelById?.get(id) ?? id);
+  if (supportsTools !== true) {
     return null;
   }
   return {
     id,
     shortId: selectedRef,
-    displayName: prettyModelName(selectedRef),
+    displayName: snapshot.pricingById?.get(id)?.label ?? prettyModelName(selectedRef),
     kind: "serverless",
   };
 }
@@ -1153,9 +1156,10 @@ export async function enableCodexFireworks({
   // FireRouter rows only survive when the selection itself is a FireRouter
   // route (an explicit `--model firerouter...`); every other `on` drops them,
   // stale labelled rows included.
+  const pruneSignInRow = codexSignInRowToPrune(storedModel);
   const keptManagedModels = managedModels.filter(
     (row) => !isCodexStaleFirerouterRow(row)
-      && !isUnverifiedCodexSignInRow(row)
+      && !pruneSignInRow(row)
       && !isAutoInstantModelId(row?.slug ?? "")
       && (isFirerouterModelPattern(storedModel) || !isFirerouterModelPattern(row?.slug ?? "")),
   );
@@ -1200,7 +1204,8 @@ export async function enableCodexFireworks({
     }
     catalogModelsWritten = nextCatalog.models.map((entry) => entry.slug).filter(Boolean).map(codexModelRef);
   } else if (hasManagedCatalogFile || (unverifiedSelection && referencesManagedCatalog)) {
-    const addSelection = modelId || (preserveCustomCodexCatalog && storedModel === CODEX_DEFAULT_MODEL);
+    const addSelection = modelId || isCodexOpenaiModelSlug(storedModel)
+      || (preserveCustomCodexCatalog && storedModel === CODEX_DEFAULT_MODEL);
     const signInBase = addSelection
       ? addCodexSelectedModel(keptManagedModels, null, storedModel, planCoverage)
       : keptManagedModels;
@@ -1222,7 +1227,7 @@ export async function enableCodexFireworks({
   const nextCatalogPath = unverifiedSelection && referencesManagedCatalog ? catalogRef : effectiveCatalogPath;
   const nextRaw = patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: nextCatalogPath });
   const switchingFromPrunedRow = !isolate && catalogToWrite && currentGatewayModel && currentGatewayModel !== storedModel
-    && managedModels.some((row) => codexModelRef(row?.slug) === currentGatewayModel && isUnverifiedCodexSignInRow(row))
+    && managedModels.some((row) => codexModelRef(row?.slug) === currentGatewayModel && pruneSignInRow(row))
     && !codexCatalogContainsModel(catalogToWrite, currentGatewayModel);
   // Only carry permissions forward for an in-place refresh of the active catalog.
   const pickerPermissions = referencesManagedCatalog && !isolate ? upgradeSnapshot : undefined;

@@ -56,7 +56,7 @@ Model picker
   Fireworks catalog → appended in /model
 
 Also in your model list:
-  deepseek-flash-latest, ember-1, glm-fast-latest, …
+  glm-flash-latest, glm-5p4, kimi-latest, …
 
 Restart Claude Code to use the new setup.
 
@@ -80,7 +80,7 @@ Model: auto
 
 Registered models:
   auto
-  deepseek-flash-latest
+  glm-flash-latest
   ...
 ```
 
@@ -332,8 +332,11 @@ the bundled list without using your sign-in. For the Codex CLI, Nexus verifies o
 direct native binaries in known install locations, Homebrew Cask, npm under the active
 nvm version, and standard npm global prefixes. Volta and Bun shims are not verified.
 Nexus can also read the bundled CLI in the system ChatGPT app on macOS. For other
-layouts, or if no install can be verified, Nexus uses the cached or default list.
-`NEXUS_CODEX_MODEL_PROBE=0` skips the lookup. A re-run keeps the model you're on.
+layouts, or if no install can be verified, Nexus uses the cached Codex list.
+When that list has no GPT models, Nexus shows the shipped defaults that Fireworks
+lists, or all defaults if none match. Other GPT models require access through
+your Fireworks account.
+`NEXUS_CODEX_MODEL_PROBE=0` skips the local Codex probe. A re-run keeps the model you're on.
 
 **Notes that matter:**
 
@@ -423,9 +426,20 @@ nexus pi-roam off
 
 Nexus CLI writes Cursor's `state.vscdb` directly: your key goes to its secure storage, the base
 URL points at Fireworks, and Fireworks models are registered per mode. `--model <id>` applies
-to every mode you already have (it never invents modes). While connected, **only Fireworks
-models answer** — Cursor's built-ins are hidden until `nexus cursor off`, which removes only
-what Nexus CLI added. `--db-path <path>` for a non-default database (e.g. Insiders).
+to every mode you already have (it never invents modes). While connected to Fireworks, the picker
+lists only Fireworks models and Nexus Auto; Cursor's built-ins, GPT and Claude included, are hidden
+until `nexus cursor off`, which removes only what Nexus CLI added. Cursor answers every `claude-*`
+name and the names it lists from its own backend, and sends some GPT models a request Fireworks
+rejects, so GPT and Claude models are never listed, and any other Fireworks model whose short name
+matches one of Cursor's own is listed under its full `accounts/fireworks/models/<id>` id. Nexus Auto still routes to GPT or Claude through your
+[Provider Keys](https://docs.fireworks.ai/nexus/provider-keys). Cursor can't send request headers,
+so `nexus cursor on` carries a `nexus auto --providers` scope in Auto's model id instead
+(`nexus/auto/providers:fireworks`), which FireRouter limits the same way; `nexus auto --reset`,
+then `nexus cursor on`, brings back plain `nexus/auto`. Grok Build's agent window keeps its own
+picks for new chats, the last chat and plan execution; `on` points any that name a hidden row or
+Grok's own Auto at the Nexus selection, and `off` puts back each one you haven't changed since. In Azure/Foundry mode every built-in outside the selected deployment stays hidden. Grok Build is Cursor's new
+name, and `nexus grok` is the same command. `--db-path <path>` for a non-default database
+(e.g. Insiders).
 
 ```bash
 nexus cursor
@@ -705,10 +719,17 @@ nexus model list --json
 ```
 
 Lists coding-ready serverless models plus the `-latest` router aliases
-(`glm-latest`, `kimi-fast-latest`, `minimax-latest`, …). Prefer the aliases over pinned
+(`glm-flash-latest`, `kimi-latest`, …). Prefer the aliases over pinned
 versions — they follow new releases on their own. Results are cached for **1 hour**;
 offline, the last cached list is shown instead of an error. Retired routers never appear
 (see [Nexus Auto](#firerouter-is-now-nexus-auto)).
+
+To keep the list short, it leaves out some models your account can still use, such as `glm-latest`,
+`glm-fast-latest` and `ember-1`. Select one by its ID with `--model`.
+
+The list also has Ultramarine 1.5 Flash, a fine-tuned model built on Inkling 2 Small. Select it
+with `--model ultramarine-1p5-flash`. It is listed whenever your account can use Inkling 2 Small. If your
+organization's Model Access policy blocks Ultramarine 1.5 Flash itself, selecting it fails.
 
 **Ultra-fast serving mode.** Ultra-fast routers, such as
 `deepseek-v4p1-flash-1017-ultrafast`, appear under **FAST ROUTERS** alongside the
@@ -821,8 +842,8 @@ or a command's `--help` for options.
 auto-selects based on your setup; `--providers fireworks` restricts it to Fireworks-hosted
 models, and `--providers vertex` restricts it to Google Vertex AI. Combine them with
 `--providers fireworks,vertex`. Claude Desktop picks up the scope on the next
-request, and Cursor cannot carry it. For other harnesses, re-enable with
-`nexus <harness> on` to apply the scope.
+request. For other harnesses, re-enable with `nexus <harness> on` to apply the scope;
+Cursor and Grok Build carry it in Auto's model id (`nexus/auto/providers:fireworks`).
 Your account's model restrictions always apply first.
 
 To pin Gemini 4 Neon in Claude Code, run `nexus claude on --model gemini-4-neon`.

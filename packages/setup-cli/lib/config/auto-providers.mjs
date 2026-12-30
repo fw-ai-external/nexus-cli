@@ -5,8 +5,6 @@
  * nothing extra is written, and `auto` chooses based on the user's setup.
  */
 
-import { HARNESS } from "../harness/id.mjs";
-
 export const NEXUS_PROVIDERS_HEADER = "x-nexus-providers";
 
 export const AUTO_PROVIDER_KEY_HEADERS = Object.freeze({
@@ -19,11 +17,10 @@ export const AUTO_PROVIDER_KEY_HEADERS = Object.freeze({
  * Nexus to write into. (Claude Desktop is *not* here: its requests pass
  * through the Nexus shim, which applies the current scope live.) Displayed
  * to users wherever the steps are shown, so nobody is told to re-run a
- * harness this can't affect.
+ * harness this can't affect. (Cursor and Grok Build have no header channel
+ * either: they carry the scope in Auto's model id, autoProvidersModelSuffix.)
  */
-export const AUTO_UNSUPPORTED_HARNESSES = Object.freeze([
-  { id: HARNESS.CURSOR, label: "Cursor IDE" },
-]);
+export const AUTO_UNSUPPORTED_HARNESSES = Object.freeze([]);
 
 const AUTO_UNSUPPORTED_IDS = new Set(AUTO_UNSUPPORTED_HARNESSES.map(({ id }) => id));
 
@@ -94,6 +91,44 @@ export function normalizeAutoSettings(raw) {
 /** @param {string[] | null} providers */
 export function formatAutoProviders(providers) {
   return providers?.length ? providers.join(",") : "";
+}
+
+/**
+ * FireRouter's header-free form of the scope, for a harness that can't send
+ * headers: `auto/providers:fireworks+vertex` limits that `auto` request as the
+ * header does. `+`, not `,`, because some model fields split on commas.
+ * Empty for an unset or empty scope, which leaves `auto` unscoped.
+ * @param {string[] | null} providers
+ */
+export function autoProvidersModelSuffix(providers) {
+  return providers?.length ? `/providers:${providers.join("+")}` : "";
+}
+
+const AUTO_PROVIDERS_SUFFIX_RE = /\/providers:[^/]*$/i;
+
+/**
+ * The model id without a {@link autoProvidersModelSuffix}, so a scoped `auto`
+ * row reads as `auto` in catalog checks.
+ * @param {string} model
+ */
+export function stripAutoProvidersSuffix(model) {
+  return String(model ?? "").replace(AUTO_PROVIDERS_SUFFIX_RE, "");
+}
+
+/**
+ * How output names a scoped Auto row: `auto (fireworks,vertex only)`, with
+ * `shorten` applied to the id without the suffix. Null for any other id.
+ * @param {string} model
+ * @param {(id: string) => string} shorten
+ * @returns {string | null}
+ */
+export function scopedAutoDisplay(model, shorten) {
+  const unscoped = stripAutoProvidersSuffix(model);
+  if (unscoped === String(model ?? "")) {
+    return null;
+  }
+  const providers = String(model).slice(unscoped.length + "/providers:".length).replace(/\+/g, ",");
+  return `${shorten(unscoped)} (${providers} only)`;
 }
 
 /**
