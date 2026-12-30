@@ -8,6 +8,7 @@ import {
   demoFireworksPickerIdsFromCatalog,
   refreshDemoPickerFromServerlessCatalog,
   isAnthropicSlotModel,
+  isDemoCatalogModel,
   defaultLeftModel,
   defaultRightModel,
   demoSideDisplayLabel,
@@ -212,6 +213,45 @@ test("demoModelRates: anthropic slot ignores the live slot mapping — always re
     assert.equal(rates.inputPerMillion, baseline.inputPerMillion);
     assert.equal(rates.outputPerMillion, baseline.outputPerMillion);
     assert.equal(rates.label, "Claude Opus 5 (via Anthropic)");
+  }
+});
+
+test("matchup models left out of the default list stay in the demo while the account can use them", () => {
+  const snapshot = buildServerlessCatalogSnapshot([DEMO_ALIAS_ROWS[0]]);
+  setServerlessCatalogSnapshot({
+    ...snapshot,
+    accountModelIds: ["glm-fast-latest", "glm-5p2-fast", "minimax-latest"],
+  });
+  refreshDemoPickerFromServerlessCatalog();
+  try {
+    const ids = demoModelCatalog().map((entry) => entry.id);
+    assert.ok(ids.includes("glm-fast-latest"));
+    assert.ok(!ids.includes("kimi-fast-latest"));
+    assert.ok(!ids.includes("minimax-latest"));
+    assert.equal(defaultRightModel(), "glm-fast-latest");
+    assert.equal(isDemoCatalogModel("minimax-latest"), true);
+    assert.equal(isDemoCatalogModel("glm-5p2-fast"), false, "pinned versions are still not offered");
+    assert.equal(isDemoCatalogModel("kimi-fast-latest"), false);
+  } finally {
+    setServerlessCatalogSnapshot(null);
+    refreshDemoPickerFromServerlessCatalog();
+  }
+});
+
+test("an enabled matchup model is offered when the default list has no other rows", () => {
+  setServerlessCatalogSnapshot({
+    ...buildServerlessCatalogSnapshot([]),
+    accountModelIds: ["glm-fast-latest", "kimi-fast-latest"],
+  });
+  refreshDemoPickerFromServerlessCatalog();
+  try {
+    const ids = demoModelCatalog().map((entry) => entry.id);
+    assert.ok(ids.includes("glm-fast-latest"));
+    assert.ok(ids.includes("kimi-fast-latest"));
+    assert.equal(defaultRightModel(), "glm-fast-latest");
+  } finally {
+    setServerlessCatalogSnapshot(null);
+    refreshDemoPickerFromServerlessCatalog();
   }
 });
 

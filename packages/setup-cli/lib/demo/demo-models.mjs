@@ -20,6 +20,7 @@ import {
 } from "../fireworks/model-specs.mjs";
 import {
   getServerlessCatalogSnapshot,
+  isCachedServerlessModelRef,
   lookupCachedServerlessPricing,
   lookupCatalogEntryById,
 } from "../fireworks/serverless-catalog-cache.mjs";
@@ -29,6 +30,7 @@ import {
   preferLatestAliases,
   prettyModelName,
 } from "../fireworks/models.mjs";
+import { demoMatchupModelIds } from "./demo-matchups.mjs";
 import { providerListPricing } from "./list-pricing.mjs";
 
 function prettyClaudeLabel(modelId) {
@@ -113,17 +115,33 @@ export function demoFireworksPickerIdsFromCatalog(entries) {
   const ids = trimmed
     .map((entry) => entry.shortId)
     .filter((shortId) => shortId === "auto" || isDemoLatestRouterShortId(shortId));
-  return [...new Set(["auto", ...ids])].sort((left, right) => (
+  return sortDemoPickerIds(["auto", ...ids]);
+}
+
+/** @param {string[]} ids */
+function sortDemoPickerIds(ids) {
+  return [...new Set(ids)].sort((left, right) => (
     demoPickerSortKey(left).localeCompare(demoPickerSortKey(right))
   ));
 }
 
+/**
+ * The default model list leaves some matchup models out, so add back the ones
+ * this account can still use.
+ */
+function demoPickerIdsFromSnapshot() {
+  const snapshot = getServerlessCatalogSnapshot();
+  return snapshot
+    ? sortDemoPickerIds([
+      ...demoFireworksPickerIdsFromCatalog(snapshot.entries ?? []),
+      ...demoMatchupModelIds().filter(isCachedServerlessModelRef),
+    ])
+    : null;
+}
+
 /** Refresh picker ids from the warmed serverless catalog snapshot, if any. */
 export function refreshDemoPickerFromServerlessCatalog() {
-  const entries = getServerlessCatalogSnapshot()?.entries ?? [];
-  demoPickerFireworksIds = entries.length > 0
-    ? demoFireworksPickerIdsFromCatalog(entries)
-    : null;
+  demoPickerFireworksIds = demoPickerIdsFromSnapshot();
 }
 
 /**
@@ -133,11 +151,7 @@ export function refreshDemoPickerFromServerlessCatalog() {
  * @returns {string[]}
  */
 function demoFireworksPickerIds() {
-  if (demoPickerFireworksIds) {
-    return demoPickerFireworksIds;
-  }
-  const entries = getServerlessCatalogSnapshot()?.entries ?? [];
-  return entries.length > 0 ? demoFireworksPickerIdsFromCatalog(entries) : ["auto"];
+  return demoPickerFireworksIds ?? demoPickerIdsFromSnapshot() ?? ["auto"];
 }
 
 /** @param {string} id */
@@ -177,7 +191,8 @@ export function isAnthropicSlotModel(id) {
 
 /** @param {string} id */
 export function isDemoCatalogModel(id) {
-  return demoModelCatalog().some((e) => e.id === id);
+  return demoModelCatalog().some((e) => e.id === id)
+    || (isDemoLatestRouterShortId(id) && isCachedServerlessModelRef(id));
 }
 
 /** @param {string} id */

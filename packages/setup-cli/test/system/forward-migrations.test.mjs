@@ -47,6 +47,7 @@ import { copilotCliPathsFor, cursorPathsFor, pathOverrideFlags } from "../../lib
 import {
   APPLICATION_USER_KEY,
   CURSOR_FIREWORKS_BASE_URL,
+  readCursorState,
 } from "../../lib/harnesses/cursor/core.mjs";
 import { grokByokPath } from "../../lib/harnesses/cursor/grok-byok.mjs";
 import { applyItemTableWrites, ensureItemTable } from "../../lib/harnesses/vscode/vscdb-sqlite.mjs";
@@ -1239,6 +1240,49 @@ describe("runHarnessForwardMigrations", () => {
       const [provider] = JSON.parse(await readFile(jsonPath, "utf8"));
       assert.deepEqual(provider.models.map((m) => m.id), ["auto", "firerouter"]);
       assert.deepEqual(provider.models[1], firerouter);
+    });
+  });
+
+  it("adds Cursor's Nexus Auto row with the nexus auto scope in its id, and only when no Auto row exists", async () => {
+    await withTempHome("forward-migrate-cursor-auto-scope-", async (home) => {
+      await withIsolatedProfileEnv(home, async () => {
+        const previousSeam = process.env.NEXUS_VSCODE_SECRET_PLAINTEXT;
+        process.env.NEXUS_VSCODE_SECRET_PLAINTEXT = "1";
+        try {
+          const { dbPath } = cursorPathsFor({ home });
+          await mkdir(path.dirname(dbPath), { recursive: true });
+          await ensureItemTable(dbPath);
+          const blob = {
+            openAIBaseUrl: CURSOR_FIREWORKS_BASE_URL,
+            useOpenAIKey: true,
+            aiSettings: {
+              userAddedModels: ["kimi-example"],
+              modelOverrideEnabled: ["kimi-example"],
+              fireconnectAddedModels: ["kimi-example"],
+            },
+          };
+          await applyItemTableWrites(dbPath, [
+            { op: "set", key: APPLICATION_USER_KEY, value: JSON.stringify(blob) },
+            { op: "set", key: "secret://cursorAuth/openAIKey", value: "fw_test_key_12345" },
+          ]);
+          const registered = async () => (await readCursorState(dbPath, { keychain: false })).blob.aiSettings.userAddedModels;
+
+          await writeGlobalConfig(home, {
+            harnesses: { cursor: { enabled: true, provider: "fireworks" } },
+            auto: { providers: ["fireworks"] },
+          });
+          assert.equal(await ensureAutoCatalogEntry("cursor", home, { isRunning: () => false }), true);
+          assert.deepEqual(await registered(), ["kimi-example", "nexus/auto/providers:fireworks"]);
+
+          // Any Auto row counts: the next `on` moves it to the current scope.
+          await writeGlobalConfig(home, { auto: { providers: null } });
+          assert.equal(await ensureAutoCatalogEntry("cursor", home, { isRunning: () => false }), false);
+          assert.deepEqual(await registered(), ["kimi-example", "nexus/auto/providers:fireworks"]);
+        } finally {
+          if (previousSeam === undefined) delete process.env.NEXUS_VSCODE_SECRET_PLAINTEXT;
+          else process.env.NEXUS_VSCODE_SECRET_PLAINTEXT = previousSeam;
+        }
+      });
     });
   });
 

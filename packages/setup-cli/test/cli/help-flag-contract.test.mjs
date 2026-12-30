@@ -61,7 +61,8 @@ describe("harness help flag contract", () => {
     // `grok` has no row of its own in the harness list, so cursor's help names it.
     assert.match(helpTextFor("cursor"), /`nexus grok` is the same command/);
     // The alias help points its user at the alias, not at `nexus cursor`.
-    assert.match(helpTextFor("grok"), /Grok Build's built-ins are hidden\. Run `nexus grok off` to restore them\./);
+    assert.match(helpTextFor("grok"), /While Nexus CLI routes Grok Build to Fireworks, its built-ins are hidden and only Fireworks models are listed/);
+    assert.match(helpTextFor("grok"), /Run `nexus grok off` to put the built-ins back as they were before\./);
     assert.doesNotMatch(helpTextFor("grok"), /nexus cursor off/);
     for (const harnessId of ["codex", "chatgpt"]) {
       assert.match(helpTextFor(harnessId), /runs on\.\n\nThe Codex CLI/, `${harnessId}: note not separated from the route line`);

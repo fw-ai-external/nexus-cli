@@ -137,7 +137,7 @@ class FireworksHttpError extends Error {
 }
 
 /** Resolve the effective gateway origin (explicit override, env override, or default). */
-function resolveServerlessGatewayUrl(gatewayUrl = "") {
+export function resolveServerlessGatewayUrl(gatewayUrl = "") {
   return (gatewayUrl?.trim() || process.env.NEXUS_GATEWAY_URL?.trim() || FIREWORKS_GATEWAY_URL)
     .replace(/\/+$/, "");
 }
@@ -745,25 +745,61 @@ function pickerTier(model) {
   return usageId.endsWith("-flex") ? "flex" : tier;
 }
 
+// Left out of the default list to keep it short. Each stays callable by a typed
+// id. Ultra-fast, Flex and US router rows are listed as before, and so are Fast
+// rows unless named below.
+const PICKER_HIDDEN_MODEL_SLUGS = new Set([
+  "deepseek-v4p1-flash",
+  "deepseek-v4p1-flash-1017",
+  "ember-1",
+  "glm-5p3",
+  "kimi-k3",
+  "minimax-m3",
+  "minimax-m3p1-flash",
+]);
+const PICKER_HIDDEN_TIERS = new Set(["standard", "priority", "spot"]);
+const PICKER_HIDDEN_FAST_SLUGS = new Set(["glm-5p3", "kimi-k3"]);
+
+/**
+ * Whether the default list leaves this base model out only to stay short: a
+ * known coding model, unlike the other models missing from the picker.
+ * @param {string} baseModelId
+ */
+export function isCodingModelLeftOffPicker(baseModelId) {
+  return PICKER_HIDDEN_MODEL_SLUGS.has(shortIdFromResourceName(baseModelId));
+}
+
+function isHiddenFromPicker(model) {
+  if (isUsRouterId(usageIdOf(model))) {
+    return false;
+  }
+  const slug = shortIdFromResourceName(model.name ?? model.id ?? "");
+  const tier = pickerTier(model);
+  return tier === "fast"
+    ? PICKER_HIDDEN_FAST_SLUGS.has(slug)
+    : PICKER_HIDDEN_MODEL_SLUGS.has(slug) && PICKER_HIDDEN_TIERS.has(tier);
+}
+
 /**
  * Filter flat `/v1/serverless/models` rows for the coding picker when the
  * catalog carries `use_cases` tags. Keeps rows tagged `coding`, auto router
  * rows, and untagged `ultrafast` mode rows whose base model is tagged `coding`.
  * Flex rows are held to the same base-model rule, tagged or not, and are
  * listed only when `allowFlex` is true. Flex Spot rows are never listed.
- * Both Flex rules hold for a catalog without tags too.
+ * Both Flex rules hold for a catalog without tags too, as does leaving out
+ * the models in {@link PICKER_HIDDEN_MODEL_SLUGS}.
  * @param {object[]} models
  * @param {{ allowFlex?: boolean }} [options]
  */
 export function selectCodingPickerModels(models, { allowFlex = false } = {}) {
   const offered = models.filter((model) => {
     const tier = pickerTier(model);
-    return tier !== "flex-spot" && (tier !== "flex" || allowFlex === true);
+    return tier !== "flex-spot" && (tier !== "flex" || allowFlex === true) && !isHiddenFromPicker(model);
   });
   if (!models.some((model) => modelUseCases(model) !== null)) {
     return offered;
   }
-  // A gated Flex row's tag still marks its base model as a coding model.
+  // A gated Flex row's or hidden model's tag still marks its base model as a coding model.
   const codingBaseModelIds = new Set(
     models
       .filter((model) => hasCodingUseCase(model))
@@ -950,6 +986,7 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
   const thirdParty = boundThirdParty
     ?? (latestMatchesKeyAndGateway ? latestCached.snapshot.entries.filter(isThirdPartyCatalogEntry) : []);
   addThirdPartyEntries(built, thirdParty);
+  addLoraAddonEntries(built, fullSnapshot);
   // Explicit flags may name a non-coding model; automatic selection stays on the coding picker.
   built.accountModelIds = accountModelIdsFromEntries([...fullSnapshot.entries, ...built.entries]);
   if (autoOnly === null) {
@@ -1020,6 +1057,58 @@ function addThirdPartyEntries(snapshot, thirdParty) {
     }
     snapshot.inputModalitiesById.set(entry.id, ["text", "image"]);
     snapshot.supportsToolsById.set(entry.id, true);
+  }
+}
+
+// The serverless listing has no row for a LoRA add-on.
+const PICKER_LORA_ADDONS = [
+  {
+    id: "accounts/fireworks/models/ultramarine-1p5-flash",
+    displayName: "Ultramarine 1.5 Flash",
+    baseModelId: "accounts/fireworks/models/inkling-2-small",
+    rates: { input: 0.3, cachedInput: 0.03, output: 1 },
+  },
+];
+
+/**
+ * Whether a catalog row is a LoRA add-on. Inference resolves one only by its
+ * full resource name, so the row's `shortId` is that name too.
+ * @param {CatalogEntry} entry
+ */
+export function isLoraAddonCatalogEntry(entry) {
+  return entry?.loraAddon === true;
+}
+
+/**
+ * Append the listed LoRA add-ons whose base model the account can use.
+ * @param {ReturnType<typeof buildServerlessCatalogSnapshot>} snapshot
+ * @param {ReturnType<typeof buildServerlessCatalogSnapshot>} accountSnapshot every model the account can use
+ */
+function addLoraAddonEntries(snapshot, accountSnapshot) {
+  const taken = new Set(snapshot.entries.map((entry) => entry.id));
+  for (const addon of PICKER_LORA_ADDONS) {
+    const baseServed = accountSnapshot.entries.some((entry) => entry.id === addon.baseModelId);
+    if (!baseServed || taken.has(addon.id)) {
+      continue;
+    }
+    snapshot.entries.push({
+      id: addon.id,
+      shortId: addon.id,
+      displayName: addon.displayName,
+      kind: KIND_SERVERLESS,
+      created: null,
+      loraAddon: true,
+    });
+    snapshot.pricingById.set(addon.id, buildPricingRecord(addon.id, addon.displayName, addon.rates, "standard"));
+    const contextLength = accountSnapshot.contextLengthById.get(addon.baseModelId);
+    if (contextLength) {
+      snapshot.contextLengthById.set(addon.id, contextLength);
+    }
+    const modalities = accountSnapshot.inputModalitiesById.get(addon.baseModelId);
+    if (modalities) {
+      snapshot.inputModalitiesById.set(addon.id, modalities);
+    }
+    snapshot.supportsToolsById.set(addon.id, true);
   }
 }
 
@@ -1287,10 +1376,14 @@ export function preferLatestAliases(fullCatalog) {
   // Provider models keep every version: each is a separate model people pin,
   // not one family's old and new release.
   const thirdParty = fullCatalog.filter(isThirdPartyCatalogEntry);
+  // A LoRA add-on is its own model, not a version of another row's family.
+  const loraAddons = fullCatalog.filter(isLoraAddonCatalogEntry);
   // Flex routers keep every version too: none has a `-latest` alias, and an
   // older model's Flex router is priced and served apart from a newer one's.
   const flex = fullCatalog.filter((entry) => !isThirdPartyCatalogEntry(entry) && isFlexEntry(entry));
-  const catalog = fullCatalog.filter((entry) => !isThirdPartyCatalogEntry(entry) && !isFlexEntry(entry));
+  const catalog = fullCatalog.filter((entry) => (
+    !isThirdPartyCatalogEntry(entry) && !isLoraAddonCatalogEntry(entry) && !isFlexEntry(entry)
+  ));
   const aliasFamilies = catalogAliasFamilies(catalog);
   const parsed = parseCatalogFamilies(catalog, aliasFamilies);
   const aliasTargets = new Map();
@@ -1317,7 +1410,7 @@ export function preferLatestAliases(fullCatalog) {
       return !newest || compareVersions(version, newest) === 0;
     })
     .map(({ entry }) => entry)
-    .concat(flex, thirdParty);
+    .concat(loraAddons, flex, thirdParty);
 }
 
 /**

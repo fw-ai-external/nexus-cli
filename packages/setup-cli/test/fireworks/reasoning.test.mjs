@@ -16,8 +16,8 @@ describe("fireworks-reasoning", () => {
     }
   });
 
-  it("advertises max for GLM 5.3 and DeepSeek V4.1, standard ladder elsewhere", () => {
-    for (const slug of ["glm-5p3", "glm-5p3-fast", "glm-5p3-flash", "deepseek-v4p1-flash"]) {
+  it("advertises max for GLM 5.3, DeepSeek V4.1 and Kimi K3.2 Flash, standard ladder elsewhere", () => {
+    for (const slug of ["glm-5p3", "glm-5p3-fast", "glm-5p3-flash", "deepseek-v4p1-flash", "kimi-k3p2-flash"]) {
       const config = MODEL_REASONING[`accounts/fireworks/models/${slug}`];
       assert.deepEqual(config.levels.map((level) => level.effort), ["low", "medium", "high", "max"], slug);
     }
@@ -39,6 +39,10 @@ describe("fireworks-reasoning", () => {
     );
     assert.deepEqual(
       reasoningEffortNamesFor("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+      ["low", "medium", "high", "max"],
+    );
+    assert.deepEqual(
+      reasoningEffortNamesFor("accounts/fireworks/models/kimi-k3p2-flash-0101"),
       ["low", "medium", "high", "max"],
     );
     for (const slug of ["minimax-m3p1-flash", "muse-spark-open"]) {

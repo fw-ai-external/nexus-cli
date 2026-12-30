@@ -4,6 +4,7 @@ import {
   MODEL_API_OVERRIDES as MODEL_OVERRIDES,
   DEFAULT_FIREWORKS_MODEL_LIMITS,
   DEFAULT_MODEL_CAPABILITIES,
+  isCodexSignInGptCandidate,
   lookupFireworksModelLimits,
   lookupModelSpec,
   resolveFireworksModelLabel,
@@ -22,11 +23,13 @@ import {
   isFirerouterModel,
   isGemini4NeonModelId,
   shortFireworksModelRef,
+  stripContextSuffix,
 } from "../../fireworks/model-id.mjs";
 import { rowSupportsImageInput } from "../../fireworks/vision.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import { cachedListRateTable } from "../../pricing/list-price-cache.mjs";
 import { codexPlanCoverageOf } from "./plan-coverage.mjs";
+import { cachedCodexGatewayGptIds, refreshCodexGatewayGptModels } from "./gateway-gpt-models.mjs";
 import { cachedCodexStockModels, cachedCodexStockVersion } from "./stock-models.mjs";
 
 export { MODEL_OVERRIDES };
@@ -177,11 +180,18 @@ export function isStaleCodexAutoLabel(row) {
  * instructions) carries an earlier release's effort ladder, such as the
  * three-level one before `xhigh` was added.
  */
-export function isStaleCodexOpenaiFallbackLadder(row) {
-  return typeof row?.slug === "string"
+function isStaleCodexOpenaiFallbackLadder(row) {
+  return CODEX_OPENAI_FALLBACK_IDS.includes(row?.slug)
     && !row.base_instructions
-    && isCodexOpenaiModelSlug(row.slug)
+    && isCodexFallbackSignInDescription(row)
     && JSON.stringify(row.supported_reasoning_levels) !== JSON.stringify(CODEX_OPENAI_FALLBACK_LEVELS);
+}
+
+// The upgrade scan includes bundled rows. A native row with just a billing
+// note can look like a fallback, but its effort levels belong to Codex.
+export function hasStaleCodexOpenaiFallbackLadder(models) {
+  const native = new Set(cachedCodexStockModels()?.map((row) => row.slug));
+  return models.some((row) => !native.has(row?.slug) && isStaleCodexOpenaiFallbackLadder(row));
 }
 
 /** Whether an auto row carries an earlier release's effort ladder. */
@@ -309,7 +319,10 @@ export function buildCodexCatalogEntry(model) {
 
   const reasoning = reasoningConfigFor(model.name);
   const reasoningSummaryFormat = reasoning.levels.length > 1 ? "experimental" : "none";
-  const slug = fireworksModelSlug(model.name);
+  // Codex sends the slug as the model ID, and a LoRA add-on resolves only by
+  // its full resource name.
+  const ref = stripContextSuffix(shortFireworksModelRef(model.name) ?? "");
+  const slug = ref.startsWith("accounts/fireworks/models/") ? ref : fireworksModelSlug(model.name);
 
   return {
     slug,
@@ -373,7 +386,7 @@ export function buildCodexFirerouterCatalogEntry(modelId = FIREROUTER_ROUTER_ID)
 
 // Shipped defaults for when the bundled Codex picker cannot be read. Pricing
 // data can supply metadata for these models, but cannot establish access.
-const CODEX_OPENAI_FALLBACK_IDS = Object.freeze(["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"]);
+const CODEX_OPENAI_FALLBACK_IDS = Object.freeze(["gpt-6.3-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"]);
 const CODEX_OPENAI_FALLBACK_CONTEXT_WINDOW = 1_050_000;
 const CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT = "medium";
 // Effort tiers for a GPT row built without stock Codex's own row, in Codex's
@@ -399,14 +412,30 @@ export function bundledCodexGptIds(stock) {
 }
 
 /**
- * Bundled GPT model IDs, or the shipped fallback IDs if none are bundled.
- * Neither source establishes access to account-specific models.
- * @param {Array<{ slug: string }> | null} [stock] stock Codex's bundled rows
- * @returns {string[]}
+ * The gateway can narrow and order the shipped fallback, but its listing
+ * alone cannot establish sign-in coverage for an account model.
+ * @param {readonly string[]} shipped
+ * @param {string[]} listed
  */
+export function codexFallbackSignInIds(shipped, listed) {
+  const eligible = listed.filter((id) => shipped.includes(id));
+  return eligible.length ? eligible : [...shipped];
+}
+
 export function codexOpenaiModelIds(stock = cachedCodexStockModels()) {
   const fromCodex = bundledCodexGptIds(stock);
-  return fromCodex.length ? fromCodex : [...CODEX_OPENAI_FALLBACK_IDS];
+  return fromCodex.length ? fromCodex : codexFallbackSignInIds(CODEX_OPENAI_FALLBACK_IDS, cachedCodexGatewayGptIds());
+}
+
+/**
+ * Refresh the gateway's GPT list when stock Codex's list has no GPT rows to
+ * stand in for. Best-effort and bounded.
+ * @param {string} apiKey
+ * @returns {Promise<boolean>} true when fresh ids were cached
+ */
+export async function refreshCodexGptFallbackIds(apiKey) {
+  if (bundledCodexGptIds(cachedCodexStockModels()).length) return false;
+  return refreshCodexGatewayGptModels(apiKey);
 }
 
 /**
@@ -420,10 +449,6 @@ export function isCodexOpenaiModelSlug(slug) {
   }
   return CODEX_OPENAI_FALLBACK_IDS.includes(slug)
     || bundledCodexGptIds(cachedCodexStockModels()).includes(slug);
-}
-
-export function isCodexSignInGptCandidate(slug) {
-  return typeof slug === "string" && slug.startsWith("gpt-") && !slug.startsWith("gpt-oss-");
 }
 
 function codexSignInDescription(label) {
@@ -470,8 +495,14 @@ export function isCodexFireworksPickerRow(row) {
   return row?.priority === CODEX_FIREWORKS_PRIORITY && !isCodexSignInRow(row);
 }
 
-export function isUnverifiedCodexSignInRow(row) {
-  return isCodexSignInRow(row) && !isCodexOpenaiModelSlug(row.slug);
+export function codexSignInRowToPrune(selected) {
+  const stock = cachedCodexStockModels();
+  const bundled = bundledCodexGptIds(stock);
+  // Bundled pickers keep earlier shipped picks. A narrowed fallback keeps
+  // only the current pick outside its list, and only if it was shipped.
+  const keep = new Set(bundled.length ? [...bundled, ...CODEX_OPENAI_FALLBACK_IDS] : codexOpenaiModelIds(stock));
+  if (CODEX_OPENAI_FALLBACK_IDS.includes(selected)) keep.add(selected);
+  return (row) => isCodexSignInRow(row) && !keep.has(row.slug);
 }
 
 /** `gpt-6.1-sol` -> `GPT-6.1 Sol`, for when models.dev has no name yet. */
@@ -589,17 +620,22 @@ export function withCodexSignInRows(models = [], savedModels = models, coverage 
   const blockSlugs = new Set(block.map((row) => row.slug));
   const stockVersion = cachedCodexStockVersion();
   return [...block, ...models.filter((row) => !blockSlugs.has(row?.slug))
-    .map((row) => withCodexBillingNote(row, coverage, stockVersion))];
+    .map((row) => isStaleCodexOpenaiFallbackLadder(row)
+      ? refreshedCodexSignInRows([row.slug], [row], modelsDev, stock, coverage)[0]
+      : withCodexBillingNote(row, coverage, stockVersion))];
 }
 
 /**
- * The bundled or shipped sign-in model IDs that `models` lacks.
+ * Missing sign-in models, including a shipped selection outside the block.
  * @param {Array<{ slug?: string }>} models
+ * @param {string | null} [selected]
  * @returns {string[]}
  */
-export function missingCodexSignInRows(models = []) {
+export function missingCodexSignInRows(models = [], selected = null) {
   const slugs = new Set(models.map((row) => row?.slug));
-  return codexOpenaiModelIds().filter((id) => !slugs.has(id));
+  const expected = new Set(codexOpenaiModelIds());
+  if (CODEX_OPENAI_FALLBACK_IDS.includes(selected)) expected.add(selected);
+  return [...expected].filter((id) => !slugs.has(id));
 }
 
 export function hasStaleCodexBundledMetadata(models, coverage = null) {
@@ -614,7 +650,12 @@ export function hasStaleCodexBundledMetadata(models, coverage = null) {
   if (models.some((row) => row && !bundled.has(row.slug) && withCodexBillingNote(row, coverage, stockVersion) !== row)) {
     return true;
   }
-  if (!bundledIds.length) return false;
+  if (!bundledIds.length) {
+    // The listing can reorder the same IDs or promote an existing account
+    // row into the sign-in block. Only compare the block, leaving pins alone.
+    return codexOpenaiModelIds(stock).some((id, index) =>
+      models[index]?.slug !== id || !isCodexSignInRow(models[index]));
+  }
   const block = refreshedCodexSignInRows(bundledIds, models, {}, stock, coverage);
   return withCodexConstantFields(block, stock).some((row) => {
     const saved = savedBySlug.get(row.slug);

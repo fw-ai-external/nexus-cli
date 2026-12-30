@@ -13,8 +13,9 @@
  * before switching a model.
  */
 import process from "node:process";
-import { isCodexSignInGptCandidate } from "../harnesses/codex/catalog.mjs";
+import { isCodexSignInGptCandidate } from "./model-specs.mjs";
 import { HARNESS } from "../harness/id.mjs";
+import { stripAutoProvidersSuffix } from "../config/auto-providers.mjs";
 import {
   AUTO_MODEL_ID,
   NEXUS_AUTO_MODEL_ID,
@@ -23,7 +24,7 @@ import {
   isFirerouterRouteRef,
   isGemini4NeonModelId,
   normalizeModelId,
-  shortFireworksModelRef,
+  shortFireworksModelName,
 } from "./model-id.mjs";
 import { catalogKeyFingerprint, catalogTtlMs, readCatalogCache } from "./serverless-catalog-cache.mjs";
 
@@ -45,7 +46,7 @@ export function isModelIdValidationApplicable(modelId) {
   if (!modelId) {
     return false;
   }
-  const ref = shortFireworksModelRef(modelId);
+  const ref = shortFireworksModelName(modelId);
   const servedOutsideCatalog = isFirerouterRouteRef(ref)
     || isAutoModelId(ref)
     || isAnthropicModelId(ref)
@@ -68,7 +69,7 @@ export function pickReplacementModel(entries, { exclude = [] } = {}) {
   const rows = (entries ?? []).filter((entry) => typeof entry?.shortId === "string" && entry.shortId);
   const excluded = new Set(exclude.map(catalogRef));
   const usable = rows.filter((entry) => !excluded.has(entry.shortId));
-  if (usable.some((entry) => entry.shortId === AUTO_MODEL_ID || shortFireworksModelRef(entry.id) === AUTO_MODEL_ID)) {
+  if (usable.some((entry) => entry.shortId === AUTO_MODEL_ID || shortFireworksModelName(entry.id) === AUTO_MODEL_ID)) {
     return AUTO_MODEL_ID;
   }
   const concrete = usable.filter((entry) => !isAutoModelId(entry.shortId));
@@ -106,7 +107,7 @@ export function isModelAccessDenial(status, body) {
  * @param {string} modelId
  */
 export function modelNotAvailableMessage(modelId) {
-  return `Model "${shortFireworksModelRef(modelId)}" isn't in this account's model list. `
+  return `Model "${shortFireworksModelName(modelId)}" isn't in this account's model list. `
     + "Check the spelling; if it's right, your organization's Model Access policy may block it. "
     + "Run `nexus model list --refresh` to see the models you can use.";
 }
@@ -117,7 +118,7 @@ export function modelNotAvailableMessage(modelId) {
  * @param {string} modelId
  */
 function catalogRef(modelId) {
-  return String(shortFireworksModelRef(normalizeModelId(String(modelId ?? "").trim())) ?? "")
+  return String(shortFireworksModelName(normalizeModelId(String(modelId ?? "").trim())) ?? "")
     .replace(/\[1m\]$/i, "");
 }
 
@@ -130,7 +131,8 @@ function catalogRef(modelId) {
  * @param {string} modelId
  */
 function configuredCatalogRef(modelId) {
-  const raw = String(modelId ?? "").trim();
+  // Cursor carries a `nexus auto` scope in Auto's id (`nexus/auto/providers:fireworks`).
+  const raw = stripAutoProvidersSuffix(String(modelId ?? "").trim());
   const lower = raw.toLowerCase();
   if (lower === "nexus-auto" || lower === NEXUS_AUTO_MODEL_ID) {
     return AUTO_MODEL_ID;

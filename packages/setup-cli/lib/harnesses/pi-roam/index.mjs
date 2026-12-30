@@ -2,7 +2,7 @@ import process from "node:process";
 import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { printNote, printPiRoamRestartHint } from "../../cli/messages.mjs";
 import { readGlobalConfig } from "../../config/global-config.mjs";
-import { defaultMainModel, shortFireworksModelRef } from "../../fireworks/model-id.mjs";
+import { defaultMainModel, shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import { envVarFromApiKeyRef, isEnvConfigRef } from "../../keys/config-ref.mjs";
 import { isFireworksShapedKey } from "../../keys/key-type.mjs";
@@ -85,7 +85,7 @@ function formatPiRoamReadErrorNote(message, repair = "`nexus pi-roam on`") {
 async function piRoamConfiguredModels(ctx) {
   const models = await readRouted(ctx);
   const first = models ? piRoamModelIds(models)[0] : "";
-  return first ? [{ slot: "main", model: shortFireworksModelRef(first) }] : [];
+  return first ? [{ slot: "main", model: shortFireworksModelName(first) }] : [];
 }
 
 export default defineHarnessProfile({
@@ -229,9 +229,9 @@ export default defineHarnessProfile({
       hasAuthToken,
       apiKeyMode,
       ...(usesNexusHelper ? { keyFetchProblem } : {}),
-      defaults: { main: shortFireworksModelRef(defaultMainModel()) },
-      current: { main: ids[0] ? shortFireworksModelRef(ids[0]) : null },
-      models: ids.map(shortFireworksModelRef),
+      defaults: { main: shortFireworksModelName(defaultMainModel()) },
+      current: { main: ids[0] ? shortFireworksModelName(ids[0]) : null },
+      models: ids.map(shortFireworksModelName),
       ...(read.error ? { readError: read.error } : {}),
     };
 

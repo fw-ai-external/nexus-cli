@@ -5,6 +5,7 @@ import {
 } from "../fireworks/model-access.mjs";
 import { AZURE_PROVIDER_LABEL } from "../fireworks/azure-core.mjs";
 import { isFirerouterModel, isFirerouterModelPattern } from "../fireworks/model-id.mjs";
+import { scopedAutoDisplay } from "../config/auto-providers.mjs";
 
 const HARNESS_LABELS = {
   claude: "Claude Code",
@@ -53,6 +54,11 @@ export function shortModelId(model) {
     return "(unset)";
   }
   const stripped = model.replace(/\[1m\]$/i, "");
+  // A scoped Auto row (`nexus/auto/providers:fireworks`, Cursor) reads as `auto (fireworks only)`.
+  const scoped = scopedAutoDisplay(stripped, shortModelId);
+  if (scoped) {
+    return scoped;
+  }
   // Keep the firerouter/... routing prefix for compound slugs; collapsing to
   // the last segment would report an id the gateway doesn't serve.
   if (isFirerouterModelPattern(stripped) && !isFirerouterModel(stripped)) {

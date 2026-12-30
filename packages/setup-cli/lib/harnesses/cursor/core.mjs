@@ -8,8 +8,10 @@ import {
   NEXUS_AUTO_MODEL_ID,
   defaultMainModel,
   fullFireworksResourceId,
+  isAnthropicModelId,
   isAutoModelId,
   isFirerouterModelPattern,
+  isOpenaiModelSegment,
   isGemini4NeonModelId,
   isRetiredModelId,
   normalizeModelId,
@@ -17,7 +19,15 @@ import {
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
 import { isCachedServerlessModelRef } from "../../fireworks/serverless-catalog-cache.mjs";
+import { isThirdPartyModelId } from "../../fireworks/model-specs.mjs";
+import { stripControlChars } from "../../cli/messages.mjs";
 import { planCatalogRefresh } from "../../harness/catalog-refresh.mjs";
+import {
+  autoProvidersModelSuffix,
+  autoScopeAllows,
+  formatAutoProviders,
+  stripAutoProvidersSuffix,
+} from "../../config/auto-providers.mjs";
 import { writeJson } from "../../io/json.mjs";
 import { appUserDataDir } from "../../io/user-data-dir.mjs";
 import {
@@ -61,6 +71,7 @@ import {
   mergeGrokByokFireworks,
   releaseGrokByokRecovery,
 } from "./grok-byok.mjs";
+import { disableMoltenPicks, enableMoltenPicks } from "./molten-picks.mjs";
 
 /**
  * Cursor stores AI settings in a SQLite DB (`state.vscdb`), not a JSON file.
@@ -120,17 +131,61 @@ function cursorModelRef(model) {
 }
 
 /**
- * User-facing note: only Fireworks picker models work while Nexus routes
- * Cursor. `command` and `label` let the `grok` alias name itself.
+ * Nexus Auto's row for a `nexus auto` scope. Cursor can't send the
+ * `x-nexus-providers` header, so the scope rides in the model id
+ * (`nexus/auto/providers:fireworks`), which FireRouter reads the same way.
+ * @param {string[] | null} providers
+ * @returns {string}
+ */
+export function cursorAutoModelId(providers) {
+  return `${CURSOR_AUTO_MODEL_ID}${autoProvidersModelSuffix(providers)}`;
+}
+
+/**
+ * Whether an id is a Nexus Auto row, scoped or not.
+ * @param {string} id
+ */
+export function isCursorAutoRow(id) {
+  return stripAutoProvidersSuffix(cursorModelRef(String(id ?? "").trim())) === CURSOR_AUTO_MODEL_ID;
+}
+
+/**
+ * User-facing note on what the picker shows while Nexus routes Cursor.
+ * `command` and `label` let the `grok` alias name itself.
  * @param {{ command?: string, label?: string }} [opts]
  * @returns {string}
  */
 export function cursorFireworksOnlyNote({ command = "cursor", label = "Cursor" } = {}) {
-  return `Only Fireworks models work while Nexus CLI is on; ${label}'s built-ins are hidden. `
-    + `Run \`nexus ${command} off\` to restore them.`;
+  return `While Nexus CLI routes ${label} to Fireworks, its built-ins are hidden and only Fireworks models are listed: `
+    + `${label} answers every \`claude-*\` name and the names it lists from its own backend, and sends some GPT models a request Fireworks rejects. `
+    + "GPT and Claude models are never listed; any other Fireworks model that shares a built-in's name is listed under its full `accounts/fireworks/models/` id. "
+    + "Nexus Auto can still route to GPT or Claude through your Provider Keys; a `nexus auto` scope is carried in its model id. "
+    + "With --azure, every built-in outside the selected deployment stays hidden. "
+    + `Run \`nexus ${command} off\` to put the built-ins back as they were before.`;
 }
 
 export const CURSOR_FIREWORKS_ONLY_NOTE = cursorFireworksOnlyNote();
+
+/**
+ * Whether a Cursor model id names an OpenAI model (`gpt-*`, the `o<digit>`
+ * series, `openai/...`). The app gives these its own request shape, which the
+ * gateway can reject, so they are never listed while routed. `gpt-oss-*` is an
+ * open-weight model Fireworks hosts itself, not an OpenAI-served one.
+ * @param {string} id
+ * @returns {boolean}
+ */
+export function isCursorOpenaiBuiltinModel(id) {
+  const ref = String(id ?? "").trim().toLowerCase();
+  // `openai/gpt-oss-*` names the same open-weight model as `gpt-oss-*`.
+  const bare = ref.startsWith("openai/") ? ref.slice("openai/".length) : ref;
+  if (!ref || bare.startsWith("gpt-oss")) {
+    return false;
+  }
+  return ref.startsWith("openai/") || isOpenaiModelSegment(ref);
+}
+
+/** Cursor's reserved picker values, never real models. */
+const PICKER_SENTINELS = new Set(["default", "inherit", "none"]);
 
 /** Field we own on the blob to track which models nexus registered. */
 const FIRECONNECT_ADDED_FIELD = "fireconnectAddedModels";
@@ -357,17 +412,19 @@ export function removeFireconnectModels(blob) {
  * and rewrite bare `auto` / `auto-*` mixes to `nexus/auto*` so they don't
  * collide with Cursor's own `auto` router.
  * Azure deployment names and unrelated models pass through unchanged.
+ * `toRef` lets `on` keep the full id of a Fireworks model whose short name
+ * is one of the app's own.
  */
-function shortenCursorFireworksModelRefs(blob) {
+function shortenCursorFireworksModelRefs(blob, toRef = cursorModelRef) {
   return withAiSettings(blob, (ai) => {
     ai.userAddedModels = dedupe(
-      [...(ai.userAddedModels ?? [])].map(cursorModelRef),
+      [...(ai.userAddedModels ?? [])].map(toRef),
     );
     ai.modelOverrideEnabled = dedupe(
-      [...(ai.modelOverrideEnabled ?? [])].map(cursorModelRef),
+      [...(ai.modelOverrideEnabled ?? [])].map(toRef),
     );
     ai[FIRECONNECT_ADDED_FIELD] = dedupe(
-      [...(ai[FIRECONNECT_ADDED_FIELD] ?? [])].map(cursorModelRef),
+      [...(ai[FIRECONNECT_ADDED_FIELD] ?? [])].map(toRef),
     );
 
     const config = { ...(ai.modelConfig ?? {}) };
@@ -375,13 +432,13 @@ function shortenCursorFireworksModelRefs(blob) {
       config[mode] = {
         ...value,
         ...(typeof value?.modelName === "string"
-          ? { modelName: cursorModelRef(value.modelName) }
+          ? { modelName: toRef(value.modelName) }
           : {}),
         ...(Array.isArray(value?.selectedModels)
           ? {
             selectedModels: value.selectedModels.map((selected) => ({
               ...selected,
-              modelId: cursorModelRef(selected.modelId),
+              modelId: toRef(selected.modelId),
             })),
           }
           : {}),
@@ -434,7 +491,7 @@ function servableChecker(servableIds, { includeKnownFireworks = true } = {}) {
  * @param {{ servable: (id: string) => boolean }} opts
  * @returns {object} new blob
  */
-export function pruneUnservableAddedModels(blob, { servable }) {
+export function pruneUnservableAddedModels(blob, { servable, keepVisible = () => false }) {
   const tracked = blob?.aiSettings?.[FIRECONNECT_ADDED_FIELD] ?? [];
   const stale = tracked.filter((id) => !servable(id));
   if (stale.length === 0) {
@@ -442,7 +499,12 @@ export function pruneUnservableAddedModels(blob, { servable }) {
   }
   return withAiSettings(blob, (ai) => {
     ai.userAddedModels = (ai.userAddedModels ?? []).filter((id) => !stale.includes(id));
-    ai.modelOverrideEnabled = (ai.modelOverrideEnabled ?? []).filter((id) => !stale.includes(id));
+    // `keepVisible`: a stale registration of a model the route still serves
+    // keeps its enabled entry, which is what shows a built-in that isn't on
+    // by default.
+    ai.modelOverrideEnabled = (ai.modelOverrideEnabled ?? []).filter(
+      (id) => !stale.includes(id) || keepVisible(id),
+    );
     ai[FIRECONNECT_ADDED_FIELD] = tracked.filter((id) => !stale.includes(id));
   });
 }
@@ -451,9 +513,9 @@ export function pruneUnservableAddedModels(blob, { servable }) {
  * Hide Cursor's built-in models from the picker while routing is active:
  * every model Cursor itself offers (`availableDefaultModels2`) or the user
  * once enabled (`modelOverrideEnabled`) that the provider can't serve is added
- * to `modelOverrideDisabled` AND removed from `modelOverrideEnabled` — the
- * picker lets an enabled id override a disabled one, so both lists must agree
- * for a model to actually disappear. Both edits are tracked
+ * to `modelOverrideDisabled` AND removed from `modelOverrideEnabled`. The
+ * picker drops a disabled id even when it is enabled, but the model settings
+ * page shows an enabled id as on, so both lists must agree. Both edits are tracked
  * (fireconnectDisabledModels / fireconnectToggledOffModels) so `off` restores
  * exactly what we changed. User-added custom models are never hidden, and
  * tracked ids that became servable (catalog grew) are re-enabled.
@@ -465,8 +527,7 @@ export function pruneUnservableAddedModels(blob, { servable }) {
  */
 export function disableUnservableModels(blob, { servable, extraCandidates = [] }) {
   const userOwns = new Set(blob?.aiSettings?.userAddedModels ?? []);
-  // Cursor's reserved picker sentinels, never real models.
-  const sentinels = new Set(["default", "inherit", "none"]);
+  const sentinels = PICKER_SENTINELS;
   const candidates = dedupe([
     ...(Array.isArray(blob?.availableDefaultModels2) ? blob.availableDefaultModels2 : [])
       .map((model) => model?.name)
@@ -483,12 +544,16 @@ export function disableUnservableModels(blob, { servable, extraCandidates = [] }
     for (const id of tracked.filter((id) => servable(id))) {
       disabled = disabled.filter((hidden) => hidden !== id);
       tracked = tracked.filter((hidden) => hidden !== id);
-      if (toggledOff.includes(id)) {
-        if (!enabled.includes(id)) {
-          enabled.push(id);
-        }
-        toggledOff = toggledOff.filter((hidden) => hidden !== id);
+    }
+    // Put back enabled entries we stripped from models that are servable now,
+    // whether or not we also added the disabled entry: when the user had
+    // already disabled one, only this tracker records our edit, and their
+    // enabled entry is what made it visible.
+    for (const id of toggledOff.filter((id) => servable(id))) {
+      if (!enabled.includes(id)) {
+        enabled.push(id);
       }
+      toggledOff = toggledOff.filter((hidden) => hidden !== id);
     }
     for (const id of candidates) {
       if (servable(id) || userOwns.has(id)) {
@@ -500,8 +565,8 @@ export function disableUnservableModels(blob, { servable, extraCandidates = [] }
           tracked.push(id);
         }
       }
-      // An enabled id overrides a disabled one in Cursor's picker — strip it
-      // from enabled too, even if we (or the user) already disabled it.
+      // The settings page shows an enabled id as on — strip it from enabled
+      // too, even if we (or the user) already disabled it.
       if (enabled.includes(id)) {
         enabled = enabled.filter((model) => model !== id);
         if (!toggledOff.includes(id)) {
@@ -994,11 +1059,31 @@ export async function removeCursorBackup(dataDir, dbPath) {
 }
 
 /**
+ * ` (fireworks,vertex)` for a stored scope; empty for one that names no
+ * recognized provider.
+ * @param {string[] | null} providers
+ */
+function cursorScopeSuffix(providers) {
+  const scope = formatAutoProviders(providers);
+  return scope ? ` (${scope})` : "";
+}
+
+/**
  * Enable Fireworks routing for Cursor: snapshot the pre-Fireconnect state, set
  * the base URL + OpenAI-key flag, register the resolved model, point every
  * existing mode at it, and hide built-in models the gateway can't serve.
  * Re-`on` without a prior backup does not overwrite the original snapshot
  * (so `off` can still restore it).
+ *
+ * Every built-in is hidden, GPT models included: the app answers names it
+ * lists from its own backend and gives some GPT names a request shape the
+ * gateway rejects. Nexus Auto still reaches GPT and Claude through FireRouter.
+ *
+ * Cursor can't send the `x-nexus-providers` header, so a `nexus auto` scope
+ * (`autoProviders`) rides in Nexus Auto's id instead (cursorAutoModelId),
+ * replacing the row for any other scope. Models of providers outside the
+ * scope (GPT, Claude, Gemini 4 Neon without `vertex`) are hidden and refused as
+ * `--model`, and a selection on one moves to Nexus Auto.
  *
  * Also syncs Grok Build's agent window store; grok-byok.mjs explains why and
  * what `grokByok` reports.
@@ -1010,9 +1095,10 @@ export async function removeCursorBackup(dataDir, dbPath) {
  *   apiKey: string,
  *   modelId?: string,
  *   catalogUnavailable?: boolean,
+ *   autoProviders?: string[] | null,
  *   markGrokMissing?: typeof markCursorBackupGrokMissing,
  * }} opts
- * @returns {Promise<{ model: string, grokByok: string }>}
+ * @returns {Promise<{ model: string, moltenPicks: string, autoScoped: boolean, autoScope: string, autoModel: string, scopeReplacedModel: string, grokByok: string }>}
  */
 export async function enableCursorFireworks({
   dbPath,
@@ -1022,11 +1108,30 @@ export async function enableCursorFireworks({
   modelId,
   extraModels = [],
   catalogUnavailable = false,
+  autoProviders = null,
   markGrokMissing = markCursorBackupGrokMissing,
 }) {
   if (!apiKey) {
     throw new Error(MISSING_FIREWORKS_API_KEY_MESSAGE);
   }
+  // An empty scope sends no header elsewhere, so it leaves Auto unscoped here too.
+  const autoScoped = Boolean(autoProviders?.length);
+  const autoId = cursorAutoModelId(autoProviders);
+  // Built-ins a scope keeps out of the picker: their provider is outside it.
+  const scopeAllows = (provider) => autoScopeAllows({ auto: { providers: autoProviders } }, provider);
+  const scopedOut = (id) => {
+    if (!autoScoped) {
+      return false;
+    }
+    const ref = cursorModelRef(String(id ?? "").trim());
+    // An account's catalog can list Anthropic models too, served by its Provider Key.
+    return (isCursorOpenaiBuiltinModel(id) && !scopeAllows("openai"))
+      || (isAnthropicModelId(ref) && !scopeAllows("anthropic"))
+      || (isGemini4NeonModelId(ref) && !scopeAllows("vertex"));
+  };
+  // An Auto row for another scope (or none) would route outside this one.
+  const staleAuto = (id) => isCursorAutoRow(id) && cursorModelRef(String(id ?? "").trim()) !== autoId;
+  const toAutoId = (id) => (isCursorAutoRow(id) ? autoId : id);
 
   const appUserRaw = await readCursorValue(dbPath, APPLICATION_USER_KEY);
   const appUserExisted = Boolean(appUserRaw);
@@ -1034,6 +1139,48 @@ export async function enableCursorFireworks({
 
   let blob = appUserRaw ? JSON.parse(appUserRaw) : {};
   normalizeAiSettingsInPlace(blob);
+  const cursorBuiltinNames = new Set(
+    (Array.isArray(blob?.availableDefaultModels2) ? blob.availableDefaultModels2 : [])
+      .map((model) => model?.name)
+      .filter(Boolean),
+  );
+  // Fireworks takes precedence over the app's own models. The app answers a
+  // name it lists from its own backend, so a Fireworks-hosted model with the
+  // same short name gets a row under its full id, and the app's row is hidden.
+  const builtinNamesLower = new Set(
+    [...cursorBuiltinNames].map((name) => name.toLowerCase()).filter((name) => !PICKER_SENTINELS.has(name)),
+  );
+  const isBuiltinName = (id) => builtinNamesLower.has(String(id ?? "").trim().toLowerCase());
+  const fullIdForCollision = (ref) => (
+    isBuiltinName(ref) && !isCursorAutoRow(ref) && !isThirdPartyModelId(ref) && !isCursorOpenaiBuiltinModel(ref)
+      ? fullFireworksResourceId(ref)
+      : ref
+  );
+  const storedRef = (id) => fullIdForCollision(toAutoId(cursorModelRef(String(id ?? "").trim())));
+  // Never Nexus rows: the app's own name for a model, `claude-*` (the app
+  // serves every Claude name itself), and GPT ids (the app's request shape for
+  // them fails at the gateway).
+  const notNexusRow = (id) => {
+    const raw = String(id ?? "").trim();
+    const ref = cursorModelRef(raw);
+    return isBuiltinName(raw)
+      || isAnthropicModelId(ref)
+      || isCursorOpenaiBuiltinModel(ref)
+      || (isThirdPartyModelId(ref) && isBuiltinName(ref));
+  };
+  if (modelId?.trim() && notNexusRow(storedRef(resolveCursorModelId(modelId.trim())))) {
+    throw new Error(
+      `${stripControlChars(modelId.trim())} isn't available through Fireworks in this app. `
+        + "Pick auto (it can still route to GPT or Claude) or a Fireworks model.",
+    );
+  }
+  // After the refusal above: `--reset` wouldn't make GPT or Claude selectable.
+  if (modelId?.trim() && scopedOut(modelId)) {
+    throw new Error(
+      `${stripControlChars(modelId.trim())} is hidden in this app while your \`nexus auto\` scope${cursorScopeSuffix(autoProviders)} is set. `
+        + "Pick auto or a Fireworks model, or run `nexus auto --reset` first.",
+    );
+  }
 
   const editorBackupDir = cursorBackupDirFor(home, dataDir, dbPath);
   const backup = await readCursorBackup(editorBackupDir, dbPath);
@@ -1051,8 +1198,18 @@ export async function enableCursorFireworks({
   if (providerStatus === "azure") {
     blob = removeFireconnectModels(blob);
   }
-  blob = shortenCursorFireworksModelRefs(blob);
+  blob = shortenCursorFireworksModelRefs(blob, (id) => {
+    const short = cursorModelRef(id);
+    return /^accounts\//i.test(String(id ?? "").trim()) ? fullIdForCollision(short) : short;
+  });
   const requestedModel = modelId?.trim() ?? "";
+  const catalogModels = dedupe(
+    extraModels.filter((id) => !scopedOut(id)).map(storedRef).filter((id) => !notNexusRow(id)),
+  );
+  const includeResolvedModel = Boolean(requestedModel)
+    || catalogUnavailable
+    || providerStatus !== "fireworks"
+    || !hasBackup;
   // What the gateway can serve: the key-type default plus the registerable
   // catalog. Used to tell real Fireworks ids apart from Cursor-native ones.
   // When the catalog fetch failed, also trust what a previous online run
@@ -1060,20 +1217,11 @@ export async function enableCursorFireworks({
   // destroy a working setup. Ids Cursor itself offers as built-ins (and that
   // aren't known Fireworks ids) stay untrusted, so stale native registrations
   // like auto-smart still self-heal offline.
-  const cursorBuiltinNames = new Set(
-    (Array.isArray(blob?.availableDefaultModels2) ? blob.availableDefaultModels2 : [])
-      .map((model) => model?.name)
-      .filter(Boolean),
-  );
-  const includeResolvedModel = Boolean(requestedModel)
-    || catalogUnavailable
-    || providerStatus !== "fireworks"
-    || !hasBackup;
-  const servable = servableChecker([
+  const catalogServable = servableChecker([
     ...(includeResolvedModel
       ? [resolveCursorModelId(requestedModel)]
       : []),
-    ...extraModels,
+    ...catalogModels,
     ...fireconnectRegisteredModels(blob).filter(isGemini4NeonModelId),
     ...(catalogUnavailable
       ? fireconnectRegisteredModels(blob).filter(
@@ -1083,10 +1231,21 @@ export async function enableCursorFireworks({
       )
       : []),
   ]);
+  const servable = (id) => (catalogServable(id) || cursorModelRef(String(id ?? "").trim()) === autoId)
+    && !scopedOut(id)
+    && !staleAuto(id)
+    && !notNexusRow(id);
   const currentMode = existingModes(blob).includes(CURSOR_DEFAULT_MODE)
     ? CURSOR_DEFAULT_MODE
     : existingModes(blob)[0];
   const currentModel = currentMode ? cursorCurrentModelId(blob, currentMode) : "";
+  // A selection on the app's row for a Fireworks model moves to that model's full-id row.
+  const currentPick = currentModel
+    && currentModel !== "default"
+    && !isCursorOpenaiBuiltinModel(currentModel)
+    && !isCursorAutoRow(currentModel)
+    ? storedRef(normalizeModelId(currentModel))
+    : currentModel;
   // Re-`on` keeps the user's selection — but only when the gateway can serve
   // it. A Cursor-native id (auto-smart & friends) would 404 on Fireworks, so
   // it falls through to the default and is reported as `replacedModel`.
@@ -1095,32 +1254,36 @@ export async function enableCursorFireworks({
     && currentModel
     && currentModel !== "default"
     && !isRetiredModelId(currentModel)
-    && servable(currentModel);
-  const resolvedModel = cursorModelRef(
-    preserveModeSelections
-      ? normalizeModelId(currentModel)
-      : resolveCursorModelId(requestedModel),
-  );
+    && servable(currentPick);
+  const resolvedModel = preserveModeSelections
+    ? currentPick
+    : storedRef(resolveCursorModelId(requestedModel));
+  // The full-id row a kept selection moved to may not be registered yet.
+  const movedPick = preserveModeSelections && currentPick !== currentModel ? currentPick : "";
   // Only unservable picks earn the "isn't on Fireworks" note — explicit
   // --model switches and firerouter picks drop a perfectly
   // valid Fireworks model too, and the note would be wrong for those.
-  const replacedModel = !preserveModeSelections
+  const switchedFrom = !preserveModeSelections
     && providerStatus === "fireworks"
     && currentModel
     && currentModel !== "default"
     && currentModel !== resolvedModel
-    && !servable(currentModel)
+    && !servable(currentPick)
     ? currentModel
     : "";
+  // A model the scope hides is still served: it gets its own note. Auto
+  // moving to this scope's row needs none.
+  const scopeReplacedModel = scopedOut(switchedFrom) && !notNexusRow(switchedFrom) ? switchedFrom : "";
+  const replacedModel = scopeReplacedModel || isCursorAutoRow(switchedFrom) ? "" : switchedFrom;
 
   let next = setOpenAiBaseUrl(blob, fireworksInferenceUrl(CURSOR_FIREWORKS_BASE_URL, activeAccountResidency("cursor")));
   next = setUseOpenAiKey(next, true);
-  const keepRegistered = (id) => (
-    servable(id) || (requestedModel && !cursorBuiltinNames.has(id))
+  const keepRegistered = (id) => !staleAuto(id) && !notNexusRow(id) && (
+    servable(id) || Boolean(requestedModel)
   );
   const staleRegistered = (next.aiSettings?.fireconnectAddedModels ?? [])
     .filter((id) => !keepRegistered(id));
-  next = pruneUnservableAddedModels(next, { servable: keepRegistered });
+  next = pruneUnservableAddedModels(next, { servable: keepRegistered, keepVisible: servable });
   // Retired rows (FireRouter, auto-instant) never survive a re-`on`, even
   // when the catalog is unavailable and registered rows are otherwise
   // trusted: prune them explicitly, like the upgrade migration does.
@@ -1130,36 +1293,56 @@ export async function enableCursorFireworks({
   // SELECTING nexus/auto (the plain-on default) with no picker row for it, and
   // a re-`on` adds nothing to an already-routed install. Backfill it like
   // `upgrade`'s ensureCursorAuto so the row always exists on a fireworks key.
-  const registeredShortIds = new Set(
+  // Already in stored form: shortened above, full ids kept for collisions.
+  const registeredIds = new Set(
     (next.aiSettings?.userAddedModels ?? [])
-      .map((id) => cursorModelRef(String(id ?? "")))
+      .map((id) => String(id ?? "").trim())
       .filter(Boolean),
   );
-  const autoBackfill = registeredShortIds.has(CURSOR_AUTO_MODEL_ID) ? [] : [CURSOR_AUTO_MODEL_ID];
+  const autoBackfill = registeredIds.has(autoId) ? [] : [autoId];
   // Shared catalog-refresh policy: prune unservable ids (above) AND register
   // newly served ones, so the picker tracks the live catalog instead of going
   // stale until the next fresh setup or upgrade. addUserModel dedupes, so
   // overlapping ids (nexus/auto in both lists) are added once.
   const missingCatalog = planCatalogRefresh({
-    currentIds: [...registeredShortIds],
-    freshIds: extraModels
-      .map((id) => cursorModelRef(String(id ?? "")))
-      .filter(Boolean),
+    currentIds: [...registeredIds],
+    freshIds: catalogModels,
   }).added;
   const modelsToAdd = !(hasBackup && providerStatus === "fireworks")
     // Shared fresh-install policy (see lib/harness/catalog-refresh.mjs).
     // addUserModel dedupes, so the overlap between extraModels and
     // autoBackfill is added once.
-    ? [resolvedModel, ...extraModels, ...autoBackfill]
+    ? [resolvedModel, ...catalogModels, ...autoBackfill]
     // `--model` picks the active model; the list still tracks the catalog.
-    : [...(requestedModel ? [resolvedModel] : []), ...autoBackfill, ...missingCatalog];
+    : [
+      ...(requestedModel ? [resolvedModel] : []),
+      ...(movedPick ? [movedPick] : []),
+      ...autoBackfill,
+      ...missingCatalog,
+    ];
   for (const id of modelsToAdd) {
     if (id) {
-      next = addUserModel(next, id);
+      next = addUserModel(next, id, { shortenFireworks: false });
     }
   }
   if (!preserveModeSelections) {
-    next = setAllExistingModes(next, resolvedModel);
+    next = setAllExistingModes(next, resolvedModel, { shortenFireworks: false });
+  } else {
+    // The kept selection is the default mode's, and modes on the same app row
+    // follow it to its full-id row. Another mode left on an app row that is
+    // now hidden, on a model the scope hides, or on Auto for another scope (and
+    // the user didn't add it) moves to this scope's Auto, never off a reserved
+    // value (`inherit`, `none`) or a custom model.
+    const userOwns = new Set(next.aiSettings?.userAddedModels ?? []);
+    for (const mode of existingModes(next)) {
+      const model = cursorCurrentModelId(next, mode);
+      const hiddenAppRow = notNexusRow(model) && !servable(model);
+      if (movedPick && model === currentModel) {
+        next = setModeModel(next, mode, movedPick, { shortenFireworks: false });
+      } else if ((hiddenAppRow || scopedOut(model) || staleAuto(model)) && !userOwns.has(model)) {
+        next = setModeModel(next, mode, autoId);
+      }
+    }
   }
   next = disableUnservableModels(next, { servable, extraCandidates: staleRegistered });
 
@@ -1195,10 +1378,25 @@ export async function enableCursorFireworks({
     }
   }
 
+  // The agent window keeps its own picks; one naming a row this `on` hid or
+  // replaced would fall back to the app's own Auto, off Fireworks.
+  const shownRows = new Set(next.aiSettings?.userAddedModels ?? []);
+  const moltenPicks = await enableMoltenPicks({
+    dbPath,
+    backupDir: editorBackupDir,
+    modelId: resolvedModel,
+    keep: (id) => shownRows.has(id),
+  });
+
   return {
     model: resolvedModel,
     replacedModel,
+    moltenPicks,
     modelsAdded: fireconnectRegisteredModels(next),
+    autoScoped,
+    autoScope: autoScoped ? formatAutoProviders(autoProviders) : "",
+    autoModel: autoId,
+    scopeReplacedModel,
     encrypted: isSecretEncryptionAvailable({ variant: "cursor", localStatePath }),
     obfuscatedKey,
     grokByok,
@@ -1358,11 +1556,12 @@ export async function enableCursorAzure({
  *   onDeferred?: () => void,
  *   onAzureDisabled?: () => void,
  *   onEditorRestored?: (dbPath: string) => void,
+ *   onMoltenPicksFailed?: () => void,
  * }} opts
  * @returns {Promise<"restored" | "stripped" | "none">}
  */
 export async function disableCursorFireworks({
-  dbPath, dataDir, home = "", editorDataDir = "", onDeferred, onAzureDisabled, onEditorRestored,
+  dbPath, dataDir, home = "", editorDataDir = "", onDeferred, onAzureDisabled, onEditorRestored, onMoltenPicksFailed,
 }) {
   const backupDir = cursorBackupDirFor(home, dataDir, dbPath, editorDataDir);
   const backup = await readCursorBackup(backupDir, dbPath);
@@ -1390,6 +1589,7 @@ export async function disableCursorFireworks({
       throw new Error(GROK_BYOK_CLEANUP_FAILED_MESSAGE);
     }
     if (hasBackup) await removeCursorBackup(backupDir, dbPath);
+    if (await disableMoltenPicks({ dbPath, backupDir }) === "failed") onMoltenPicksFailed?.();
     if (grokByok === "deferred") onDeferred();
     onEditorRestored?.(dbPath);
   }
@@ -1450,8 +1650,10 @@ export async function disableCursorFireworks({
     // Nothing in the editor, but the agent-window store may still have a
     // pending snapshot, a non-owner marker, or another owner to respect.
     const recovered = await restoreWindow("");
+    const picks = await disableMoltenPicks({ dbPath, backupDir });
+    if (picks === "failed") onMoltenPicksFailed?.();
     if (recovered === "deferred") onDeferred();
-    return recovered === "restored" || recovered === "stripped" ? "restored" : "none";
+    return recovered === "restored" || recovered === "stripped" || picks === "restored" ? "restored" : "none";
   }
 
   // The markers are the only gate; Cursor need not look "active". A teardown

@@ -11,8 +11,8 @@ import {
   isLegacyCodexAutoSlug,
   isStaleCodexAutoLabel,
   isStaleCodexAutoLadder,
-  isStaleCodexOpenaiFallbackLadder,
-  isUnverifiedCodexSignInRow,
+  hasStaleCodexOpenaiFallbackLadder,
+  codexSignInRowToPrune,
   hasStaleCodexBundledMetadata,
   missingCodexSignInRows,
 } from "./catalog.mjs";
@@ -92,10 +92,10 @@ export const CODEX_GPT_EFFORT_NOTE =
   "Added Extra High effort to the GPT models in Codex. Restart Codex to pick it up.";
 
 export const CODEX_BUNDLED_METADATA_NOTE =
-  "Refreshed Codex's model picker with the bundled model settings. Restart Codex to pick it up.";
+  "Refreshed the GPT models in Codex's model picker. Restart Codex to pick it up.";
 
 export const CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE =
-  "Refreshed Codex's model picker to remove saved GPT entries that Nexus can't verify. Restart Codex to pick it up.";
+  "Refreshed Codex's model picker to remove outdated GPT entries. Restart Codex to pick it up.";
 
 export const CODEX_AUTO_SLUG_NOTE =
   "Nexus Auto now shows in the ChatGPT app's model picker as a regular model, with its effort "
@@ -198,10 +198,11 @@ async function codexReonReason(home) {
   if (models.some((row) => isLegacyCodexAutoSlug(row?.slug))) {
     return CODEX_AUTO_SLUG_NOTE;
   }
-  if (models.some(isUnverifiedCodexSignInRow)) {
+  const selected = codexCurrentModelId(doc);
+  if (models.some(codexSignInRowToPrune(selected))) {
     return CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE;
   }
-  const missing = missingCodexSignInRows(models);
+  const missing = missingCodexSignInRows(models, selected);
   if (missing.length) {
     return modelsAddedNote(missing);
   }
@@ -214,7 +215,7 @@ async function codexReonReason(home) {
   if (hasStaleCodexBundledMetadata(models, readCodexPlanCoverage(path.dirname(configPath)))) {
     return CODEX_BUNDLED_METADATA_NOTE;
   }
-  return models.some(isStaleCodexOpenaiFallbackLadder) ? CODEX_GPT_EFFORT_NOTE : "";
+  return hasStaleCodexOpenaiFallbackLadder(models) ? CODEX_GPT_EFFORT_NOTE : "";
 }
 
 /**

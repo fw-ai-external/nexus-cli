@@ -5,10 +5,12 @@ import {
   KNOWN_AUTO_MODEL_IDS,
   canonicalAutoModelId,
   isAutoModelId,
+  isCodexSignInGptCandidate,
   isFirerouterModelPattern,
   isRouterShortId,
   isThirdPartyModelId,
 } from "./model-specs.mjs";
+import { getServerlessCatalogSnapshot, isCachedServerlessModelRef } from "./serverless-catalog-cache.mjs";
 
 export {
   AUTO_INSTANT_MODEL_ID,
@@ -61,12 +63,75 @@ function withCanonicalFireworksAccountPrefix(model) {
   return `${FIREWORKS_ACCOUNT_PREFIX}${model.slice(FIREWORKS_ACCOUNT_PREFIX.length)}`;
 }
 
+/** Reserved names Nexus matches by slug, which the account's list never has. */
+function isServedOutsideModelList(slug) {
+  return isRetiredModelId(slug)
+    || isAutoModelId(slug)
+    || isFirerouterModelPattern(slug)
+    || isAnthropicModelId(slug)
+    || isGemini4NeonModelId(slug)
+    || isCodexSignInGptCandidate(slug);
+}
+
+const verifiedPublicLoras = new Set();
+
+/**
+ * Remember, for this process, a public LoRA the gateway confirmed. Its name must
+ * stay full even when the cached model list is missing or too old to say so.
+ */
+export function rememberVerifiedPublicLora(fullName) {
+  verifiedPublicLoras.add(stripContextSuffix(fullName).toLowerCase());
+}
+
+/**
+ * Whether a full public model name is missing from the account's cached model
+ * list, as a LoRA add-on is. Without a list, only a verified LoRA counts.
+ */
+function isUnlistedPublicModel(model) {
+  if (verifiedPublicLoras.has(stripContextSuffix(model).toLowerCase())) return true;
+  return /^accounts\/fireworks\/models\/[^/]+$/i.test(model)
+    && !isServedOutsideModelList(stripContextSuffix(shortFireworksModelName(model)).toLowerCase())
+    && (getServerlessCatalogSnapshot()?.accountModelIds?.length ?? 0) > 0
+    && !isCachedServerlessModelRef(shortFireworksModelName(model));
+}
+
+/**
+ * The LoRA add-on row for a model typed as its slug or its full resource name,
+ * with or without a [1m] suffix.
+ * @param {Array<{ id?: string, loraAddon?: boolean }>} entries
+ * @param {string} model
+ */
+export function findLoraAddonEntry(entries, model) {
+  if (typeof model !== "string" || !Array.isArray(entries)) return undefined;
+  const bare = stripContextSuffix(model);
+  const slug = bare.includes("/") ? /^accounts\/fireworks\/models\/([^/]+)$/i.exec(bare)?.[1] : bare;
+  if (!slug) return undefined;
+  const full = `accounts/fireworks/models/${slug}`;
+  return entries.find((entry) => entry?.loraAddon === true && entry.id === full);
+}
+
+function isListedLoraAddon(model) {
+  return findLoraAddonEntry(getServerlessCatalogSnapshot()?.entries, model) !== undefined;
+}
+
 /**
  * Convert a public Fireworks model/router resource name to the short reference
  * accepted by the inference gateway. Existing short and non-public refs are
- * returned unchanged, and a Claude Code [1m] suffix is preserved.
+ * returned unchanged, and a Claude Code [1m] suffix is preserved. A full name
+ * the account's model list lacks stays full: the gateway resolves a LoRA
+ * add-on only by that name.
  */
 export function shortFireworksModelRef(model) {
+  return typeof model === "string" && (isUnlistedPublicModel(model) || isListedLoraAddon(model))
+    ? model
+    : shortFireworksModelName(model);
+}
+
+/**
+ * {@link shortFireworksModelRef} for comparing and displaying: always short,
+ * so not a name to write to a harness.
+ */
+export function shortFireworksModelName(model) {
   if (typeof model !== "string") {
     return model;
   }
@@ -194,6 +259,23 @@ export function firerouterNamesAnthropicModel(model) {
 }
 
 /**
+ * Whether one model-id segment names an OpenAI model or family: `openai`,
+ * `gpt`, `gpt-*`, `openai-*`, or the o-series reasoning ids (`o1`, `o3-mini`,
+ * ...). Case-insensitive. The one place these family rules live, so callers
+ * that layer their own exceptions on top can't drift apart.
+ * @param {string} segment
+ * @returns {boolean}
+ */
+export function isOpenaiModelSegment(segment) {
+  const seg = String(segment ?? "").trim().toLowerCase();
+  return seg === "openai"
+    || seg === "gpt"
+    || seg.startsWith("gpt-")
+    || seg.startsWith("openai-")
+    || /^o\d/.test(seg);
+}
+
+/**
  * Whether a FireRouter selection routes to an OpenAI model in the slash path
  * (e.g. firerouter/gpt-5p6, firerouter/openai/<id>), so a configured OpenAI
  * key should ride along as `x-openai-api-key` (matches `openai`, `gpt`,
@@ -212,15 +294,7 @@ export function firerouterRequiresOpenaiKey(model) {
     return false;
   }
   const stripped = stripContextSuffix(String(model ?? "").trim());
-  return stripped.split("/").some((part) => {
-    const seg = part.trim().toLowerCase();
-    return seg === "openai"
-      || seg === "gpt"
-      || seg.startsWith("gpt-")
-      || seg.startsWith("openai-")
-      // OpenAI reasoning models: o1, o3, o4-mini, ...
-      || /^o\d/.test(seg);
-  });
+  return stripped.split("/").some(isOpenaiModelSegment);
 }
 
 /**
@@ -294,11 +368,7 @@ export function isClosedFirerouterMember(member) {
     || seg.startsWith("claude-")
     || CLAUDE_MODEL_ALIASES.has(seg)
     || OPENAI_MODEL_FAMILIES.includes(seg)
-    || seg === "openai"
-    || seg === "gpt"
-    || seg.startsWith("gpt-")
-    || seg.startsWith("openai-")
-    || /^o\d/.test(seg);
+    || isOpenaiModelSegment(seg);
 }
 
 /** Whether a model reference is a bare Claude Code `/model` picker alias. */
@@ -371,7 +441,8 @@ export function fullFireworksResourceId(model) {
 
 /**
  * Normalize a user-supplied model id to the short slug Fireworks accepts.
- * Full accounts/fireworks/... refs are shortened; bare slugs pass through.
+ * Full accounts/fireworks/... refs are shortened as {@link shortFireworksModelRef}
+ * does; bare slugs pass through.
  * @param {string} model
  * @returns {string}
  */

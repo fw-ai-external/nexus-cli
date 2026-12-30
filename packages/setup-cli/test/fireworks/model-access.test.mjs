@@ -139,6 +139,7 @@ describe("configured spellings", () => {
     const catalog = [{ id: "auto", shortId: "auto" }, ...CATALOG];
     const blocked = blockedConfiguredModels([
       { slot: "main", model: "nexus/auto" },        // Cursor
+      { slot: "main", model: "nexus/auto/providers:fireworks+vertex" }, // Cursor with a `nexus auto` scope
       { slot: "main", model: "nexus-auto" },        // Hermes
       { slot: "main", model: "fireworks/example-latest" }, // Copilot CLI
       { slot: "main", model: "fireworks/blocked-model" },

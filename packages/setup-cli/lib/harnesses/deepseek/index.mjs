@@ -5,7 +5,7 @@ import {
 import {
   printDeepseekRestartHint,
 } from "../../cli/messages.mjs";
-import { defaultMainModel } from "../../fireworks/model-id.mjs";
+import { defaultMainModel, shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import { byokEnvFromHeaders, firerouterByokHeaders } from "../../firerouter/core.mjs";
 import { savedAutoProviderKeys } from "../../config/auto-providers.mjs";
@@ -134,7 +134,7 @@ export default defineHarnessProfile({
       hasAuthToken,
       apiKeyMode,
       defaults: { main: defaultMainModel() },
-      current: { main: model },
+      current: { main: shortFireworksModelName(model) },
     };
 
     payload.modelAccess = await harnessModelAccess(HARNESS.DEEPSEEK, ctx);

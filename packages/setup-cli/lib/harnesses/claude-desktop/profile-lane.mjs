@@ -33,7 +33,7 @@ import {
 } from "../../keys/api-key.mjs";
 import { loadServerlessCatalogFor } from "../../fireworks/model-servability.mjs";
 import { catalogKeyFingerprint } from "../../fireworks/serverless-catalog-cache.mjs";
-import { canonicalRequestedModelId, GEMINI_4_NEON_MODEL_ID, isGemini4NeonModelId, normalizeModelId, shortFireworksModelRef } from "../../fireworks/model-id.mjs";
+import { canonicalRequestedModelId, GEMINI_4_NEON_MODEL_ID, findLoraAddonEntry, isGemini4NeonModelId, normalizeModelId, shortFireworksModelRef } from "../../fireworks/model-id.mjs";
 import { isFirerouterModelPattern, resolveFireworksModelLabel } from "../../fireworks/model-specs.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { copyPrivateTree, ensurePrivateParent, restoreTreeModes, writePrivateFileAtomic } from "../../io/private-files.mjs";
@@ -1197,7 +1197,8 @@ export async function customModelEntry(home, shortId, { catalogIds, usedNames, a
     : (Array.isArray(snapshot.accountModelIds) ? snapshot.accountModelIds : []);
   const neon = isGemini4NeonModelId(shortId);
   const enabled = enabledIds.includes(shortId) || enabledIds.includes(shortFireworksModelRef(shortId));
-  const exact = cache.find((e) => e?.shortId === shortId || e?.id === shortId
+  // A LoRA add-on row is listed by its full name and typed by its slug.
+  const exact = findLoraAddonEntry(cache, shortId) ?? cache.find((e) => e?.shortId === shortId || e?.id === shortId
     || (neon && (isGemini4NeonModelId(e?.shortId) || isGemini4NeonModelId(e?.id))));
   // A model the account serves under its own id keeps that route; a router
   // built on it may be another serving mode.
@@ -1267,8 +1268,8 @@ export async function loadDesktopLineup({ apiKey, signedCatalogPath, reservedNam
   } catch (error) {
     catalogError = error;
   }
-  const full = serverlessLineup(entries, await readJson(signedCatalogPath), reservedNames);
-  const curated = full ? null : servedStaticLineup(entries, reservedNames);
+  const full = serverlessLineup(entries, await readJson(signedCatalogPath), reservedNames, accountModelIds);
+  const curated = full ? null : servedStaticLineup(entries, reservedNames, accountModelIds);
   return {
     full: Boolean(full),
     models: full?.models ?? curated.models,

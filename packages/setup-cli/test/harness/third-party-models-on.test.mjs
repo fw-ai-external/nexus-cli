@@ -97,13 +97,18 @@ describe("on lists the provider models the account can route", () => {
     });
   }
 
-  itIfSqlite("cursor lists them", async () => {
+  // Cursor answers every `claude-*` name from its own backend, and sends GPT ids
+  // it doesn't list in a shape the gateway rejects, so it lists neither.
+  itIfSqlite("cursor lists them, except Claude and GPT", async () => {
     const home = await signedInHome("fc-third-party-cursor-");
     const dbPath = path.join(home, "state.vscdb");
     await run(home, ["cursor", "on", "--db-path", dbPath, "--force"]);
     const out = spawnSync("sqlite3", [dbPath, "SELECT value FROM ItemTable;"], sqliteOptions(home));
     assert.equal(out.status, 0, out.stderr);
-    assertListsBound(out.stdout, "cursor on");
+    assert.ok(mentions(out.stdout, "gemini-example-1"), "cursor on: gemini-example-1 missing");
+    for (const id of [...BOUND.filter((id) => /^(claude|gpt)-/.test(id)), ...NOT_ROUTABLE]) {
+      assert.ok(!mentions(out.stdout, id), `cursor on: ${id} must not be listed`);
+    }
   });
 
   itIfSqlite("copilot-app lists them", async () => {

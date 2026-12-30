@@ -6,7 +6,7 @@ import {
   printNote,
   printPiRestartHint,
 } from "../../cli/messages.mjs";
-import { assertNotFirerouterModelId, defaultMainModel, shortFireworksModelRef } from "../../fireworks/model-id.mjs";
+import { assertNotFirerouterModelId, defaultMainModel, shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import {
   PI_API_KEY_ENV_REF,
   PI_AZURE_PROVIDER,
@@ -77,7 +77,7 @@ async function piConfiguredModels(ctx) {
   if (provider !== "fireworks") {
     return [];
   }
-  const model = typeof settings.defaultModel === "string" ? shortFireworksModelRef(settings.defaultModel) : "";
+  const model = typeof settings.defaultModel === "string" ? shortFireworksModelName(settings.defaultModel) : "";
   return model ? [{ slot: "main", model }] : [];
 }
 
@@ -282,7 +282,7 @@ const piProfile = {
     const authKey = piStoredApiKeyRef(auth);
     const model = typeof settings.defaultModel === "string" ? settings.defaultModel : null;
     const currentModel = provider === "fireworks" && model
-      ? shortFireworksModelRef(model)
+      ? shortFireworksModelName(model)
       : null;
     const payload = {
       harness: HARNESS.PI,

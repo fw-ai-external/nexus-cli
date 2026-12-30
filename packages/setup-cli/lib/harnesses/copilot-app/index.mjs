@@ -9,6 +9,7 @@ import { ensureHomeForHarness, copilotAppPathsFor } from "../../harness/context.
 import { HARNESS } from "../../harness/id.mjs";
 import { isHarnessEnabled } from "../../config/global-config.mjs";
 import { harnessStatusKeySource } from "../../keys/api-key.mjs";
+import { shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import {
   COPILOT_FIREWORKS_BASE_URL,
@@ -136,7 +137,7 @@ const profile = {
       providerName: provider ? provider.name : null,
       hasKey: Boolean(apiKey),
       keyType: provider_ === "none" ? "none" : "fireworks",
-      registeredModels: models.map((model) => model.model_id),
+      registeredModels: models.map((model) => shortFireworksModelName(model.model_id)),
     };
 
     payload.modelAccess = await harnessModelAccess(HARNESS.COPILOT_APP, ctx);
@@ -150,7 +151,7 @@ const profile = {
       provider: payload.provider,
       keyConfigured: payload.hasKey,
       authMode: "literal",
-      model: models[0] ? models[0].model_id : null,
+      model: payload.registeredModels[0] ?? null,
       registeredModels: payload.registeredModels,
       endpoint: payload.baseUrl,
       keySource: harnessStatusKeySource(HARNESS.COPILOT_APP, payload.provider, { whenFireworks: false }),

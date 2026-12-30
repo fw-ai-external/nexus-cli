@@ -906,3 +906,7 @@ export const MODEL_API_OVERRIDES = Object.fromEntries(
     .filter(([, spec]) => spec.api)
     .map(([slug, spec]) => [`accounts/fireworks/models/${slug}`, spec.api]),
 );
+
+export function isCodexSignInGptCandidate(slug) {
+  return typeof slug === "string" && slug.startsWith("gpt-") && !slug.startsWith("gpt-oss-");
+}

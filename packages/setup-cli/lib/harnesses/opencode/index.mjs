@@ -4,7 +4,7 @@ import {
   printStructuredHarnessStatus,
   printModelAccessNote,
 } from "../../harness/status-display.mjs";
-import { defaultMainModel } from "../../fireworks/model-id.mjs";
+import { defaultMainModel, shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { readJsonIfExists } from "../../io/json.mjs";
 import {
   OPENCODE_API_KEY_ENV_REF,
@@ -227,7 +227,7 @@ export default defineHarnessProfile({
           ? DEFAULT_AZURE_MODEL
           : defaultMainModel(),
       },
-      current: { main: model },
+      current: { main: shortFireworksModelName(model) },
     };
 
     payload.modelAccess = await harnessModelAccess(HARNESS.OPENCODE, ctx);

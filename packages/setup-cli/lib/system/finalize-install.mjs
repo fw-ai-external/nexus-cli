@@ -6,6 +6,7 @@ import { reconcileHarnessConfigOnUpgrade } from "../keys/sync.mjs";
 import { reprobeKeyStorage } from "../keys/secret-store.mjs";
 import { resolveFireworksApiKeyValue } from "../keys/api-key.mjs";
 import { loadServerlessCatalog } from "../fireworks/models.mjs";
+import { refreshCodexGptFallbackIds } from "../harnesses/codex/catalog.mjs";
 import { refreshCodexStockModels } from "../harnesses/codex/stock-models.mjs";
 import { reapplyClaudeKeyHelperOnUpgrade } from "../harnesses/claude/upgrade-reon.mjs";
 import { reapplyCodexOnUpgrade } from "../harnesses/codex/upgrade-reon.mjs";
@@ -24,7 +25,8 @@ import { reapplySavedProviderKeysOnUpgrade } from "./provider-keys-upgrade.mjs";
  * Refresh every model source the harness pickers are built from, before the
  * upgrade's harness steps rebuild them: the Fireworks serverless catalog,
  * models.dev (OpenAI and Anthropic models with their list prices), and stock
- * Codex's own model list when Codex is connected. They run together, each
+ * Codex's own model list when Codex is connected (the gateway's GPT models
+ * when that list has none). They run together, each
  * bounded by its own timeout, and all are best-effort: offline keeps the
  * last-known snapshots, and a keyless install skips the serverless catalog.
  * @param {string} home
@@ -39,7 +41,10 @@ export async function refreshModelSources(home) {
       : false,
     refreshListPriceCache({ force: true }),
     isEnabledFireworksHarness(harnesses, HARNESS.CODEX)
-      ? refreshCodexStockModels()
+      ? refreshCodexStockModels().then(async (fresh) => {
+        await refreshCodexGptFallbackIds(apiKey);
+        return fresh;
+      })
       : false,
   ]);
   return { serverless, modelsDev, codex };

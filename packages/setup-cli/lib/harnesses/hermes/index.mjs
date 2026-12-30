@@ -1,7 +1,7 @@
 import process from "node:process";
 import { printModelAccessNote, printStructuredHarnessStatus } from "../../harness/status-display.mjs";
 import { printHermesRestartHint } from "../../cli/messages.mjs";
-import { defaultMainModel } from "../../fireworks/model-id.mjs";
+import { defaultMainModel, shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import { byokEnvFromHeaders } from "../../firerouter/core.mjs";
 import {
@@ -143,7 +143,7 @@ export default defineHarnessProfile({
       hasAuthToken,
       apiKeyMode,
       defaults: { main: hermesModelId(defaultMainModel()) },
-      current: { main: routed ? hermesCurrentModelId(config) : null },
+      current: { main: routed ? shortFireworksModelName(hermesCurrentModelId(config)) : null },
     };
 
     payload.modelAccess = await harnessModelAccess(HARNESS.HERMES, ctx);

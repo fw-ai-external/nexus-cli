@@ -1242,6 +1242,41 @@ test("serverlessLineup family fallbacks never route to a model the catalog doesn
   assert.ok(!Object.values(lineup.modelMap.models).includes("glm-latest"));
 });
 
+test("a family default left out of the picker keeps its route", async () => {
+  const { serverlessLineup, servedStaticLineup } = await import("../../../lib/harnesses/claude-desktop/lineup.mjs");
+  const catalog = { surfaces: { chat: { model_selector_config: [{ models: [
+    { id: "claude-opus-4-8" }, { id: "claude-sonnet-4-8" },
+  ] }] } } };
+  const entries = [{ id: "auto", shortId: "auto" }];
+  const lineups = [
+    serverlessLineup(entries, catalog, [], ["auto", "glm-latest"]),
+    servedStaticLineup(entries, [], ["auto", "glm-latest"]),
+  ];
+  for (const lineup of lineups) {
+    assert.deepEqual(lineup.models.map((m) => m.route), ["auto"]);
+    assert.equal(lineup.modelMap.families.sonnet, "glm-latest");
+    assert.equal(lineup.modelMap.families.haiku, "auto");
+  }
+  assert.equal(lineups[1].modelMap.models["claude-sonnet-4-8"], "glm-latest");
+});
+
+test("a model leaving a full picker changes the rows the profile is compared on", async () => {
+  const { serverlessLineup } = await import("../../../lib/harnesses/claude-desktop/lineup.mjs");
+  const { pickerRowsKey } = await import("../../../lib/harnesses/claude-desktop/shim.mjs");
+  const catalog = { surfaces: { chat: { model_selector_config: [{ models: [
+    { id: "claude-opus-4-8" }, { id: "claude-sonnet-4-8" },
+  ] }] } } };
+  const auto = { id: "auto", shortId: "auto" };
+  const glm = { shortId: "glm-latest", displayName: "GLM" };
+  const glmFast = { shortId: "glm-fast-latest", displayName: "GLM Fast" };
+  const before = serverlessLineup([auto, glm, glmFast], catalog).models;
+  const after = serverlessLineup([auto, glmFast], catalog).models;
+  assert.deepEqual(after.map((m) => m.name), before.map((m) => m.name));
+  assert.notEqual(pickerRowsKey(after), pickerRowsKey(before));
+  assert.equal(pickerRowsKey(after.map(({ route: _route, ...entry }) => entry)), pickerRowsKey(after));
+  assert.equal(pickerRowsKey(undefined), "[]");
+});
+
 test("upgrade scrub removes FireRouter custom models from manual list, shim map, and profile", async () => {
   const { migrateClaudeDesktopFirerouterOnUpgrade } = await import("../../../lib/harnesses/claude-desktop/upgrade-migrations.mjs");
   const { shimStatePath } = await import("../../../lib/harnesses/claude-desktop/profile-lane.mjs");
@@ -1311,6 +1346,23 @@ test("customModelEntry admits an explicit model enabled on the account outside t
   assert.equal(await customModelEntry(home, "example-blocked-model", {
     accountModelIds: ["example-general-model"],
   }), null);
+}));
+
+test("customModelEntry routes a listed LoRA add-on by its full name, typed either way", DESKTOP_FLOW, () => withTempDesktopHome("desktop-custom-lora-", async (home) => {
+  const dir = path.join(home, ".nexus", "claude-desktop", "catalog");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-sonnet-4-8" }] }] } },
+  }));
+  const full = "accounts/fireworks/models/ultramarine-1p5-flash";
+  await writeFile(path.join(home, ".nexus", "catalog-cache.json"), JSON.stringify({
+    snapshot: { entries: [{ id: full, shortId: full, displayName: "Ultramarine 1.5 Flash", loraAddon: true }] },
+  }));
+  for (const typed of ["ultramarine-1p5-flash", full]) {
+    const pair = await customModelEntry(home, typed, { accountModelIds: [full] });
+    assert.equal(pair?.shortId, full);
+  }
+  assert.equal(await customModelEntry(home, "ultramarine-1", { accountModelIds: [full] }), null);
 }));
 
 test("customModelEntry reads the cached account list only when none was loaded", DESKTOP_FLOW, () => withTempDesktopHome("desktop-custom-noncoding-disk-", async (home) => {

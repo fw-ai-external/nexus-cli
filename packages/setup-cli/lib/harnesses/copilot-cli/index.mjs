@@ -17,6 +17,7 @@ import {
   isAutoModelId,
   isAutoInstantModelId,
   isGemini4NeonModelId,
+  shortFireworksModelName,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import {
@@ -173,6 +174,7 @@ export default defineHarnessProfile({
     const enabled = await isHarnessEnabled(ctx.home, HARNESS.COPILOT_CLI);
     const state = await readCopilotCliState(paths.providersPath, paths.settingsPath);
     const provider = state.configured ? "fireworks" : "none";
+    const selectedId = copilotCliModelIdFromSelection(state.selectedModel);
 
     const payload = {
       harness: HARNESS.COPILOT_CLI,
@@ -182,8 +184,8 @@ export default defineHarnessProfile({
       providersPath: paths.providersPath,
       hasKey: Boolean(state.apiKey),
       keyType: provider === "none" ? "none" : "fireworks",
-      selectedModel: state.selectedModel,
-      registeredModels: state.models,
+      selectedModel: selectedId ? copilotCliSelectionId(shortFireworksModelName(selectedId)) : state.selectedModel,
+      registeredModels: state.models.map(shortFireworksModelName),
     };
 
     payload.modelAccess = await harnessModelAccess(HARNESS.COPILOT_CLI, ctx);

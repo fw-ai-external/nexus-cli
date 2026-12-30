@@ -1,4 +1,5 @@
 import {
+  stripControlChars,
   printHarnessConnected,
   printNote,
   printRestartHint,
@@ -13,7 +14,6 @@ import {
 import { isFireworksKey } from "../../keys/key-type.mjs";
 import {
   CURSOR_DEFAULT_MODE,
-  CURSOR_FIREWORKS_ONLY_NOTE,
   ensureCursorStopped,
   cursorCurrentModelId,
   cursorProviderStatus,
@@ -21,12 +21,14 @@ import {
   enableCursorAzure,
   enableCursorFireworks,
   fireconnectRegisteredModels,
+  isCursorOpenaiBuiltinModel,
   readCursorState,
   relocateLegacyCursorBackups,
 } from "./core.mjs";
 import { DEFAULT_AZURE_MODEL } from "../../fireworks/azure-core.mjs";
+import { shortFireworksModelName } from "../../fireworks/model-id.mjs";
 import { grokByokSyncNote } from "./grok-byok.mjs";
-import { cursorAppLabel } from "./app-label.mjs";
+import { GROK_BUILD_LABEL, cursorAppLabel } from "./app-label.mjs";
 import { defineHarnessProfile, harnessModelAccess } from "../../harness/engine.mjs";
 import {
   cursorPathsFor,
@@ -52,6 +54,25 @@ async function cursorResolveKey(ctx) {
   return isFireworksKey(openAIKey) ? openAIKey.trim() : "";
 }
 
+/**
+ * What the picker shows after `on`. Named for the app Nexus wrote (Grok Build
+ * or Cursor) and the command that drives it.
+ * @param {string} label
+ * @param {{ autoScoped?: boolean, autoScope?: string, autoModel?: string }} result
+ */
+export function cursorPickerNote(label, result) {
+  const command = label === GROK_BUILD_LABEL ? "grok" : "cursor";
+  if (result.autoScoped) {
+    // Name the stored scope: it may allow Vertex, not only Fireworks.
+    const scope = result.autoScope ? ` (${stripControlChars(result.autoScope)})` : "";
+    return `Nexus Auto carries your \`nexus auto\` scope${scope} in its model id (${stripControlChars(result.autoModel ?? "")}), `
+      + "so it routes only within the scope. "
+      + `Run \`nexus auto --reset\` and then \`nexus ${command}\` to let it use your Provider Keys again.`;
+  }
+  return `Only Fireworks models are listed while Nexus CLI is on; ${label}'s built-ins are hidden until \`nexus ${command} off\`. `
+    + "Nexus Auto can still route to GPT or Claude through your Provider Keys.";
+}
+
 /** The Fireworks models Cursor selects while routed (see HarnessAdapter.configuredModels). */
 async function cursorConfiguredModels(ctx) {
   const { blob, openAIKey } = await readCursorState(cursorPathsFor(ctx).dbPath, { keychain: false });
@@ -72,6 +93,9 @@ export default defineHarnessProfile({
   id: HARNESS.CURSOR,
   label: "Cursor",
   configuredModels: cursorConfiguredModels,
+  // A GPT id skips the catalog check so `on` refuses it with the reason;
+  // `status` still reports a legacy GPT row as blocked.
+  validatesRequestedModel: isCursorOpenaiBuiltinModel,
   resolveKey: cursorResolveKey,
   keyEnvRef: "${FIREWORKS_API_KEY}",
   getExistingHarnessKey: cursorResolveKey,
@@ -114,7 +138,7 @@ export default defineHarnessProfile({
       printRestartHint(`Quit & reopen ${result?.appLabel || "Cursor"} for the change to take effect.`);
     },
   },
-  enable: async ({ ctx, paths, effectiveKey, modelId }) => {
+  enable: async ({ ctx, paths, effectiveKey, modelId, autoProviders = null }) => {
     // Register the preferred catalog. A
     // TTL-cached snapshot serves offline; a cold start with no network must
     // fail the `on` rather than register from an empty model list. When no
@@ -133,14 +157,28 @@ export default defineHarnessProfile({
       modelId,
       extraModels,
       catalogUnavailable: !catalogAvailable,
+      autoProviders,
     });
   },
   printConnected: ({ ctx, result }) => {
     printHarnessConnected(cursorAppLabel({ home: ctx.home }), { model: result.model });
+    // Both ids come from the app's database: print them without control characters.
+    const switchedTo = stripControlChars(result.model);
     if (result.replacedModel) {
-      printNote(`Built-in "${result.replacedModel}" isn't on Fireworks — switched to ${result.model}.`);
+      printNote(`Built-in "${stripControlChars(result.replacedModel)}" doesn't go through Fireworks — switched to ${switchedTo}.`);
     }
-    printNote(CURSOR_FIREWORKS_ONLY_NOTE);
+    if (result.scopeReplacedModel) {
+      printNote(`"${stripControlChars(result.scopeReplacedModel)}" is hidden by your \`nexus auto\` scope — switched to ${switchedTo}.`);
+    }
+    printNote(cursorPickerNote(cursorAppLabel({ home: ctx.home }), result));
+    if (result.moltenPicks === "set") {
+      printNote(`New chats in ${cursorAppLabel({ home: ctx.home })}'s agent window start on ${switchedTo}.`);
+    } else if (result.moltenPicks === "unreadable" || result.moltenPicks === "failed") {
+      printNote(
+        `Couldn't update the model picks in ${cursorAppLabel({ home: ctx.home })}'s agent window. `
+        + `If a new chat there starts on another model, pick ${switchedTo}.`,
+      );
+    }
     const grokNote = grokByokSyncNote(result.grokByok);
     if (grokNote) {
       printNote(grokNote);
@@ -177,6 +215,11 @@ export default defineHarnessProfile({
       dataDir: paths.dataDir,
       home: ctx.home,
       onAzureDisabled: () => { azureReplacementDisabled = true; },
+      onMoltenPicksFailed: () => printNote(
+        `Couldn't restore the model picks in ${cursorAppLabel({ home: ctx.home })}'s agent window; `
+        + "it may still start new chats on a Nexus model. Nexus kept their backup. "
+        + "Quit the app and run `nexus grok off` again, or pick another model there.",
+      ),
       onDeferred: ctx.explicitOff ? () => printNote(
         "NEXUS_GROK_BYOK_SYNC is off. Grok Build's agent window may still use Nexus. "
         + "To disconnect it manually, open Settings → Models and turn off the Nexus route. "
@@ -248,7 +291,7 @@ export default defineHarnessProfile({
     }
 
     const keyType = provider === "none" ? "none" : "fireworks";
-    const registered = fireconnectRegisteredModels(blob);
+    const registered = fireconnectRegisteredModels(blob).map(shortFireworksModelName);
 
     const payload = {
       harness: HARNESS.CURSOR,
@@ -260,7 +303,7 @@ export default defineHarnessProfile({
       keyType,
       registeredModels: registered,
       current: {
-        main: cursorCurrentModelId(blob, CURSOR_DEFAULT_MODE) || null,
+        main: shortFireworksModelName(cursorCurrentModelId(blob, CURSOR_DEFAULT_MODE)) || null,
       },
     };
 

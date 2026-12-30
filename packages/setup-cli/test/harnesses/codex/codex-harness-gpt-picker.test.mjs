@@ -395,7 +395,7 @@ describe("codex harness integration", () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-codex-signin-rows-"));
     await mkdir(path.join(home, ".codex"), { recursive: true });
     const env = { HOME: home, FIREWORKS_API_KEY: "" };
-    const signInSlugs = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"];
+    const signInSlugs = ["gpt-6.3-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"];
     const catalogSlugs = async () => JSON.parse(await readFile(codexCatalogPath(home), "utf8"))
       .models.map((row) => row.slug);
     seedServerlessCatalogCache(home, [
@@ -413,6 +413,8 @@ describe("codex harness integration", () => {
     assert.equal(astra.display_name, "GPT-6 Astra");
     assert.equal(astra.context_window, 1_050_000);
     assert.deepEqual(astra.input_modalities, ["text", "image"]);
+    assert.equal(rows.find((row) => row.slug === "gpt-6.3-astra").display_name, "GPT-6.3 Astra");
+    assert.equal(rows.find((row) => row.slug === "gpt-6.2-sol").display_name, "GPT-6.2 Sol");
     assert.deepEqual(slugs.filter((slug) => slug.startsWith("firerouter")), []);
 
     // A re-on refreshes the catalog without dropping or duplicating the block.

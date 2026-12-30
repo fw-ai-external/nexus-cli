@@ -32,6 +32,11 @@ const DEMO_MATCHUP_PRESETS = Object.freeze([
 ]);
 
 /** @returns {string[]} */
+export function demoMatchupModelIds() {
+  return [...new Set(DEMO_MATCHUP_PRESETS.flatMap((p) => [p.leftModel, p.rightModel]))];
+}
+
+/** @returns {string[]} */
 export function demoMatchupOptionIds() {
   return [...DEMO_MATCHUP_PRESETS.map((p) => p.id), CUSTOM_MATCHUP_ID];
 }

@@ -31,6 +31,7 @@ import {
 } from "../../../lib/harnesses/codex/upgrade-reon.mjs";
 import { parseToml } from "../../../lib/harnesses/codex/toml.mjs";
 import { CODEX_GPT_FIREWORKS_BILLED_NOTE, buildCodexCatalogEntry, buildCodexOpenaiCatalogEntry, codexOpenaiModelIds, withCodexSignInRows } from "../../../lib/harnesses/codex/catalog.mjs";
+import { codexGatewayGptIds, setCodexGatewayGptIdsForTests } from "../../../lib/harnesses/codex/gateway-gpt-models.mjs";
 import { setCodexStockModelsForTests } from "../../../lib/harnesses/codex/stock-models.mjs";
 import { migrateCodexCatalogConstantsOnUpgrade } from "../../../lib/harnesses/codex/upgrade-migrations.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
@@ -98,7 +99,9 @@ describe("reapplyCodexOnUpgrade", () => {
       await withTempHome("codex-rebuild-catalog-", async (home) => inHome(home, async () => {
         setCodexStockModelsForTests(null);
         try {
-          const [model] = codexOpenaiModelIds();
+          setCodexGatewayGptIdsForTests([]);
+          const [model, listed] = codexOpenaiModelIds();
+          setCodexGatewayGptIdsForTests([listed]);
           const configPath = codexConfigPath(home);
           const catalogPath = codexCatalogPath(home);
           await mkdir(path.dirname(configPath), { recursive: true });
@@ -112,9 +115,10 @@ describe("reapplyCodexOnUpgrade", () => {
           assert.equal(config.root.model_catalog_json, CODEX_CATALOG_TOML_REF);
           assert.equal(config.root.model, model);
           const catalog = JSON.parse(await readFile(catalogPath, "utf8"));
-          assert.ok(Array.isArray(catalog.models));
+          assert.equal(catalog.models[0].slug, listed);
           assert.ok(catalog.models.some((row) => row.slug === model));
         } finally {
+          setCodexGatewayGptIdsForTests(undefined);
           setCodexStockModelsForTests(undefined);
         }
       }));
@@ -1209,6 +1213,124 @@ describe("reapplyCodexOnUpgrade", () => {
         setServerlessCatalogSnapshot(null);
       }
     });
+  });
+
+  it("refreshes a changed fallback order once even when every slug is present", async () => {
+    await withTempHome("codex-fallback-order-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      setCodexStockModelsForTests(null);
+      setCodexGatewayGptIdsForTests([]);
+      try {
+        const ranked = codexGatewayGptIds(codexOpenaiModelIds());
+        setCodexGatewayGptIdsForTests(ranked.toReversed());
+        cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot([mockServerlessModel()]));
+        await reapplyCodexOnUpgrade(home);
+        const file = codexCatalogPath(home);
+        const order = async () => JSON.parse(await readFile(file, "utf8")).models
+          .slice(0, ranked.length).map((row) => row.slug);
+        assert.deepEqual(await order(), ranked.toReversed());
+        setCodexGatewayGptIdsForTests(ranked);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        assert.deepEqual(await order(), ranked);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      } finally {
+        setCodexGatewayGptIdsForTests(undefined);
+        setCodexStockModelsForTests(undefined);
+        setServerlessCatalogSnapshot(null);
+      }
+    }));
+  });
+
+  it("keeps native effort levels when a bundled row has only the billing note", async () => {
+    await withTempHome("codex-native-effort-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const [slug] = codexOpenaiModelIds(null);
+      const levels = [{ effort: "medium" }];
+      setCodexStockModelsForTests([{ slug, display_name: "Example", supported_reasoning_levels: levels }], "1.0.0");
+      try {
+        const configPath = codexConfigPath(home);
+        const catalogPath = codexCatalogPath(home);
+        await writeFile(path.join(path.dirname(configPath), "models_cache.json"),
+          JSON.stringify({ client_version: "1.0.0", models: [{ slug: "gpt-example" }] }));
+        await enableCodexFireworks({
+          configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY, modelId: "auto", catalog: { models: [] },
+        });
+        const [native] = JSON.parse(await readFile(catalogPath, "utf8")).models;
+        assert.equal(native.description, CODEX_GPT_FIREWORKS_BILLED_NOTE);
+        assert.deepEqual(native.supported_reasoning_levels, levels);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      } finally {
+        setCodexStockModelsForTests(undefined);
+      }
+    }));
+  });
+
+  it("a narrower gateway listing alone refreshes the picker once and keeps the pin and account rows", async () => {
+    await withTempHome("codex-narrow-upgrade", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      setCodexStockModelsForTests(null);
+      setCodexGatewayGptIdsForTests([]);
+      try {
+        const [listed, pinned, account, omitted] = codexOpenaiModelIds();
+        cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot([
+          mockServerlessModel({ name: `accounts/fireworks/models/${account}`, displayName: "Account model" }),
+        ]));
+        await reapplyCodexOnUpgrade(home);
+        const configPath = codexConfigPath(home);
+        const raw = await readFile(configPath, "utf8");
+        await writeFile(configPath, raw.replace(/^model = .*$/m, `model = "${pinned}"`));
+        const models = async () => JSON.parse(await readFile(codexCatalogPath(home), "utf8")).models;
+        assert.ok((await models()).some((row) => row.slug === omitted));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+        setCodexGatewayGptIdsForTests([listed]);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE]);
+        const after = await models();
+        assert.ok(!after.some((row) => row.slug === omitted));
+        assert.ok(after.some((row) => row.slug === pinned));
+        const accountRow = after.find((row) => row.slug === account);
+        assert.equal(accountRow?.display_name, "Account model");
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        const catalog = JSON.parse(await readFile(codexCatalogPath(home), "utf8"));
+        const legacy = catalog.models.find((row) => row.slug === pinned);
+        legacy.supported_reasoning_levels.splice(3);
+        legacy.default_reasoning_level = "high";
+        await writeFile(codexCatalogPath(home), JSON.stringify(catalog));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_GPT_EFFORT_NOTE]);
+        const upgraded = await models();
+        const current = upgraded.find((row) => row.slug === pinned);
+        assert.deepEqual(current.supported_reasoning_levels.map(({ effort }) => effort), ["low", "medium", "high", "xhigh"]);
+        assert.equal(current.default_reasoning_level, "high");
+        assert.deepEqual(upgraded.find((row) => row.slug === account), accountRow);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        // A missing shipped pin is still eligible outside the narrowed list.
+        catalog.models = upgraded.filter((row) => row.slug !== pinned);
+        await writeFile(codexCatalogPath(home), JSON.stringify(catalog));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [
+          `Added ${pinned} to Codex's model list. Restart Codex to pick it up.`,
+        ]);
+        assert.ok((await models()).some((row) => row.slug === pinned));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        // Even in the right position, an account row needs sign-in metadata
+        // when the expanded fallback block now includes its shipped ID.
+        const restored = await models();
+        catalog.models = [restored[0], accountRow, ...restored.slice(1).filter((row) => row.slug !== account)];
+        await writeFile(codexCatalogPath(home), JSON.stringify(catalog));
+        setCodexGatewayGptIdsForTests([listed, account]);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        const expanded = await models();
+        assert.equal(expanded[1].slug, account);
+        assert.notEqual(expanded[1].display_name, accountRow.display_name);
+        assert.equal(expanded.filter((row) => row.slug === account).length, 1);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      } finally {
+        setCodexGatewayGptIdsForTests(undefined);
+        setCodexStockModelsForTests(undefined);
+        setServerlessCatalogSnapshot(null);
+      }
+    }));
   });
 
   it("gives an earlier release's three-level Auto row xhigh and max, then leaves it alone", async () => {

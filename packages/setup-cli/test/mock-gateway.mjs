@@ -46,6 +46,17 @@ const server = createServer((req, res) => {
     res.end();
     return;
   }
+  // A public LoRA add-on, which the serverless catalog never lists.
+  if (req.url === "/v1/accounts/fireworks/models/example-public-lora") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      name: "accounts/fireworks/models/example-public-lora",
+      kind: "HF_PEFT_ADDON",
+      public: true,
+      state: "READY",
+    }));
+    return;
+  }
   // Provider models the account can route: only for keys marked
   // "thirdparty". "thirdparty-down" answers 503, a lookup with no answer.
   if (/^\/v1\/accounts\/[^/]+\/thirdPartyModels(\?|$)/.test(req.url ?? "")) {
@@ -76,6 +87,17 @@ const server = createServer((req, res) => {
           row("claude-example-unbound", "PROVIDER_TYPE_ANTHROPIC", { vendor: "anthropic", bound: false }),
           row("gpt-0-unbound", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
           row("grok-example", "PROVIDER_TYPE_GROK", { vendor: "xai" }),
+          // The whole listing, bound or not: what the Codex GPT fallback reads.
+          ...(new URL(req.url, "http://localhost").searchParams.get("boundOnly") === "false"
+            ? [
+              row("gpt-6-luna", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
+              row("gpt-6.2-sol", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
+              row("gpt-6.3-astra", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
+              row("gpt-6.3-astra", "PROVIDER_TYPE_BEDROCK", { vendor: "openai", bound: false }),
+              row("gpt-6.2-astra", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
+              row("gpt-6-example", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
+            ]
+            : []),
         ],
       }));
       return;
@@ -101,8 +123,8 @@ const server = createServer((req, res) => {
           aliases: ["accounts/fireworks/routers/glm-latest"],
         },
         {
-          id: "accounts/fireworks/models/kimi-k3",
-          display_name: "Kimi K3",
+          id: "accounts/fireworks/models/kimi-k2p6",
+          display_name: "Kimi K2.6",
           serverless_mode: "standard",
           context_length: 1_048_576,
           supports_tools: true,
@@ -118,8 +140,8 @@ const server = createServer((req, res) => {
           supports_tools: true,
         },
         {
-          id: "accounts/fireworks/models/kimi-k3",
-          display_name: "Kimi K3",
+          id: "accounts/fireworks/models/kimi-k2p6",
+          display_name: "Kimi K2.6",
           serverless_mode: "standard",
           context_length: 1_048_576,
           supports_tools: true,

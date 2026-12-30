@@ -83,14 +83,9 @@ describe("auto providers (pure parsing/storage)", () => {
   });
 
   it("knows which harnesses cannot carry the setting yet", () => {
-    assert.deepEqual(
-      AUTO_UNSUPPORTED_HARNESSES.map(({ id }) => id),
-      ["cursor"],
-    );
-    for (const { id } of AUTO_UNSUPPORTED_HARNESSES) {
-      assert.equal(autoHarnessSupported(id), false, id);
-    }
-    for (const id of ["claude", "claude-desktop", "deepseek", "opencode", "codex", "pi", "vscode", "copilot-app", "copilot-cli"]) {
+    // Cursor and Grok Build apply the scope through their picker.
+    assert.deepEqual(AUTO_UNSUPPORTED_HARNESSES, []);
+    for (const id of ["claude", "claude-desktop", "cursor", "deepseek", "opencode", "codex", "pi", "vscode", "copilot-app", "copilot-cli"]) {
       assert.equal(autoHarnessSupported(id), true, id);
     }
   });
@@ -171,7 +166,7 @@ describe("nexus auto (CLI)", () => {
     assert.doesNotMatch(result.stdout, /nexus opencode/);
   });
 
-  it("shows enabled-but-unsupported harnesses as not supported, with no re-run step", async () => {
+  it("lists Cursor with the harnesses to re-run, since its picker applies the scope", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-auto-unsupported-"));
     await writeGlobalConfig(home, {
       harnesses: {
@@ -186,13 +181,11 @@ describe("nexus auto (CLI)", () => {
     assert.match(result.stdout, /nexus pi\s*$/m);
     assert.match(result.stdout, /nexus claude-desktop\s*$/m);
     assert.match(result.stdout, /nexus deepseek\s*$/m);
-    assert.match(result.stdout, /Not yet supported on Cursor IDE/);
-    assert.match(result.stdout, /nothing to re-run/);
-    assert.doesNotMatch(result.stdout, /nexus cursor/);
+    assert.match(result.stdout, /nexus cursor\s*$/m);
+    assert.doesNotMatch(result.stdout, /Not yet supported/);
 
     const shown = await runFireconnect(["auto"], { HOME: home });
-    assert.match(shown.stdout, /not yet supported by Cursor IDE/);
-    assert.doesNotMatch(shown.stdout, /DeepSeek, or Claude Desktop/);
+    assert.doesNotMatch(shown.stdout, /not yet supported/i);
   });
 
   it("--providers stores fireworks; --reset restores the default", async () => {
@@ -241,6 +234,11 @@ describe("nexus auto (CLI)", () => {
 
     assert.throws(
       () => parseCli(["auto", "--fireworks-only"]),
+      /Unknown argument: --fireworks-only\. Use --providers fireworks instead\./,
+    );
+    // Fireworks-only is `nexus auto`'s scope everywhere, Grok Build included.
+    assert.throws(
+      () => parseCli(["grok", "--fireworks-only"]),
       /Unknown argument: --fireworks-only\. Use --providers fireworks instead\./,
     );
 
@@ -343,7 +341,7 @@ describe("x-nexus-providers on harness on", () => {
     });
   });
 
-  it("engine on warns when a stored scope can't apply in the harness", async (t) => {
+  it("engine on hands the stored scope to the harness and no longer says it can't apply", async (t) => {
     stubGateway(t);
     await withTempHome("auto-engine-unsupported-", async (home) => {
       const profile = {
@@ -355,20 +353,23 @@ describe("x-nexus-providers on harness on", () => {
         firerouter: null,
         restartHint: () => {},
         resolveOnKey: async () => ({ apiKeyRef: "fw_test_key", effectiveKey: "fw_test_key" }),
-        enable: async () => ({ model: "nexus/auto", modelsAdded: ["nexus/auto"] }),
+        enable: async ({ autoProviders }) => {
+          seen.push(autoProviders);
+          return { model: "kimi-example", modelsAdded: ["kimi-example"] };
+        },
       };
+      const seen = [];
       const lines = [];
       const original = console.log;
       console.log = (...args) => lines.push(args.join(" "));
       try {
         await writeGlobalConfig(home, { auto: { providers: ["fireworks"] } });
         await engineOn(profile, { home, main: "auto" });
-        assert.ok(lines.some((line) => /provider scope doesn't apply in Cursor IDE/.test(line)), lines.join("\n"));
+        assert.ok(!lines.some((line) => /provider scope doesn't apply/.test(line)), lines.join("\n"));
 
-        lines.length = 0;
         await writeGlobalConfig(home, { auto: { providers: null } });
         await engineOn(profile, { home, main: "auto" });
-        assert.ok(!lines.some((line) => /provider scope doesn't apply/.test(line)), lines.join("\n"));
+        assert.deepEqual(seen, [["fireworks"], null]);
       } finally {
         console.log = original;
       }

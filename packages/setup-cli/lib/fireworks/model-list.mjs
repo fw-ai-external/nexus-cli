@@ -14,7 +14,7 @@ import { stripViaFireworksSuffix } from "./label-suffix.mjs";
 import { isFlexEntry, isUltrafastEntry } from "./model-specs.mjs";
 import { isThirdPartyCatalogEntry } from "./third-party-models.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
-import { KNOWN_AUTO_MODEL_IDS, isRetiredModelId } from "./model-id.mjs";
+import { KNOWN_AUTO_MODEL_IDS, isRetiredModelId, shortFireworksModelName } from "./model-id.mjs";
 import { autoTagline, firerouterTagline } from "../firerouter/core.mjs";
 import { bold, dim, warn, withSpinner } from "../ui.mjs";
 
@@ -140,9 +140,14 @@ export function organizeCatalogForDisplay(catalog) {
   ].filter((section) => section.entries.length > 0);
 }
 
+/** The table prints the short id; a LoRA add-on's row id is its full resource name. */
+function tableId(entry) {
+  return shortFireworksModelName(entry.shortId);
+}
+
 function tableWidths(catalog) {
   return {
-    id: Math.max(8, ...catalog.map((entry) => entry.shortId.length)),
+    id: Math.max(8, ...catalog.map((entry) => tableId(entry).length)),
     name: Math.max(12, ...catalog.map((entry) => displayName(entry).length)),
     input: Math.max(5, ...catalog.map((entry) => formatUsd(entry.pricing?.inputPerMillion).length)),
     cached: Math.max(6, ...catalog.map((entry) => formatUsd(entry.pricing?.cachedInputPerMillion).length)),
@@ -161,7 +166,7 @@ function formatTable(catalog, widths, showPricing) {
       : ""),
   );
   const lines = catalog.map((entry) => {
-    const base = `${bold(entry.shortId.padEnd(widths.id))}  `
+    const base = `${bold(tableId(entry).padEnd(widths.id))}  `
       + `${displayName(entry).padEnd(widths.name)}`;
     if (!showPricing) {
       return base;
