@@ -155,6 +155,13 @@ async function completeMintedSignIn(home, {
       const cleanup = revoked.ok ? "" : ` Revoke the unused key ${accent(keyName)} at ${link(keysUrlFor(accountType))}`;
       return { failure: `The Fireworks API rejected the key that was just created for you. Try again in a moment.${cleanup}`, code: "key_rejected" };
     }
+    if (!verify.ok && verify.reason === "blocked") {
+      // The request never reached the gateway, so the key may be fine. Keep
+      // it on the account (do not revoke) and store it anyway: the user can
+      // use it once the network path is fixed, and `nexus status` will flag
+      // it. Revoking here would delete a key that was never rejected.
+      console.log(`  Warning: couldn't verify the new key with the Fireworks API (${verify.detail})`);
+    }
     return { mint, verify };
   });
   if (outcome.failure) {

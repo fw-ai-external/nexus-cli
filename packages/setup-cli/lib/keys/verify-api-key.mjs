@@ -6,17 +6,33 @@ import { warnInsecureUrlOverride } from "../system/url-override-warning.mjs";
 /**
  * @typedef {Object} VerifyResult
  * @property {boolean} ok
- * @property {"rejected"|"network"|"http"|""} reason  Why verification failed ("" when ok).
+ * @property {"rejected"|"network"|"http"|"blocked"|""} reason  Why verification failed ("" when ok).
  * @property {string} email      Developer email from x-fireworks-developer-email (may be "").
  * @property {string} accountId  Account id from x-fireworks-account-id (may be "").
  * @property {number} status     HTTP status (0 on network failure).
  * @property {string} detail     Underlying error message for network failures.
  */
+/**
+ * A 403 from the edge (AWS ELB / CloudFront, HTML error page) never reaches
+ * the gateway's key check, so it says nothing about the key. Treating it as
+ * `rejected` makes login revoke a brand-new, valid key. Only a 401, or a
+ * 403 answered by the gateway itself, means the key is bad.
+ * @param {Response} response
+ * @returns {boolean}
+ */
+function edgeBlocked(response) {
+  if (response.status !== 403) return false;
+  const server = String(response.headers?.get?.("server") ?? "").toLowerCase();
+  const contentType = String(response.headers?.get?.("content-type") ?? "").toLowerCase();
+  return server.startsWith("awselb") || server.includes("cloudfront") || contentType.includes("text/html");
+}
 
 /**
  * Validate an API key against the gateway's lightweight identity endpoint.
  * GET /verifyApiKey returns 200 with the caller's account id and developer
- * email in response headers (empty body), 401/403 for a bad key.
+ * email in response headers (empty body), 401/403 from the gateway for a
+ * bad key. A 403 from the edge (ELB / CloudFront HTML page) is `blocked`,
+ * not a rejection: the request never reached the key check.
  *
  * Never throws — callers map the result to one-line recovery copy.
  *
@@ -62,6 +78,16 @@ export async function verifyFireworksApiKey(
 
   if (response.ok) {
     return { ok: true, reason: "", email, accountId, status: response.status, detail: "" };
+  }
+  if (edgeBlocked(response)) {
+    return {
+      ok: false,
+      reason: "blocked",
+      email: "",
+      accountId: "",
+      status: response.status,
+      detail: "The request was stopped before reaching the Fireworks API (edge 403). Check your network or proxy and try again.",
+    };
   }
   return {
     ok: false,
