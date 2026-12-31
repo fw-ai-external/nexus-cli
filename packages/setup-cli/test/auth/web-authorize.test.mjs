@@ -2375,6 +2375,37 @@ describe("web-app sign-in (redeem → key)", () => {
       }
     });
 
+    it("retries a transient timeout once, and does not retry a definite answer", async () => {
+      // First hit hangs past the timeout, second answers: the slow route
+      // still signs in instead of reporting browser sign-in unavailable.
+      let hits = 0;
+      const slow = await startServer((_req, res) => {
+        hits += 1;
+        if (hits === 1) return; // hang, so the attempt times out
+        json(res, 200, { version: 3 });
+      });
+      try {
+        assert.equal(await probeWebAuthorizeVersion({ baseUrl: slow.url, timeoutMs: 100 }), 3);
+        assert.equal(hits, 2);
+      } finally {
+        slow.server.closeAllConnections();
+        slow.server.close();
+      }
+
+      let definiteHits = 0;
+      const definite = await startServer((_req, res) => {
+        definiteHits += 1;
+        json(res, 404, {});
+      });
+      try {
+        assert.equal(await probeWebAuthorizeVersion({ baseUrl: definite.url, timeoutMs: 100 }), 0);
+        assert.equal(definiteHits, 1, "a definite 404 is not retried");
+      } finally {
+        definite.server.closeAllConnections();
+        definite.server.close();
+      }
+    });
+
     it("auto mode uses the web flow only when the web app speaks version 2", async () => {
       probeBody = { version: 1 };
       assert.equal(await webAuthorizeVersion({ env: {}, probe: () => probeWebAuthorizeVersion({ baseUrl: web.url }) }), 0);

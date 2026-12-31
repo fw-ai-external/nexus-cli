@@ -69,6 +69,50 @@ describe("verifyFireworksApiKey", () => {
     }
   });
 
+  it("403 from an AWS ELB edge -> blocked, not rejected", async () => {
+    const g = await startMock({ status: 403, headers: { server: "awselb/2.0", "content-type": "text/html" } });
+    try {
+      const r = await verifyFireworksApiKey("fw_any", { gatewayUrl: g.url });
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, "blocked");
+      assert.equal(r.status, 403);
+      assert.match(r.detail, /edge 403/);
+    } finally {
+      g.server.close();
+    }
+  });
+
+  it("403 from CloudFront -> blocked", async () => {
+    const g = await startMock({ status: 403, headers: { server: "CloudFront", "content-type": "text/html" } });
+    try {
+      const r = await verifyFireworksApiKey("fw_any", { gatewayUrl: g.url });
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, "blocked");
+    } finally {
+      g.server.close();
+    }
+  });
+
+  it("403 with an HTML body but no edge server header -> blocked", async () => {
+    const g = await startMock({ status: 403, headers: { "content-type": "text/html" } });
+    try {
+      const r = await verifyFireworksApiKey("fw_any", { gatewayUrl: g.url });
+      assert.equal(r.reason, "blocked");
+    } finally {
+      g.server.close();
+    }
+  });
+
+  it("403 from the gateway itself (no edge headers) stays rejected", async () => {
+    const g = await startMock({ status: 403, headers: { server: "nginx", "content-type": "application/json" } });
+    try {
+      const r = await verifyFireworksApiKey("fw_bad", { gatewayUrl: g.url });
+      assert.equal(r.reason, "rejected");
+    } finally {
+      g.server.close();
+    }
+  });
+
   it("500 -> http (not rejected)", async () => {
     const g = await startMock({ status: 500 });
     try {

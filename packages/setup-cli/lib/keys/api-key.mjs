@@ -95,6 +95,9 @@ export function verifyFailureLine(result, { keysUrl = NEXUS_KEYS_URL } = {}) {
   if (result.reason === "rejected") {
     return `That key didn't work. Check it at ${keysUrl}`;
   }
+  if (result.reason === "blocked") {
+    return `The Fireworks API couldn't be reached from this network (${result.detail ?? "edge 403"}). Check your network or proxy, then try again.`;
+  }
   if (result.reason === "network") {
     return `Couldn't reach the Fireworks API (${result.detail}). Check your connection and try again.`;
   }

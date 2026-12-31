@@ -127,7 +127,11 @@ const MIN_PROTOCOL_VERSION = 2;
 /** The version that has refresh/revoke actions and the oob redirect. */
 export const KEY_ACTIONS_VERSION = 3;
 /** @typedef {"signin" | "refresh" | "revoke"} WebAction */
-const PROBE_TIMEOUT_MS = 2_000;
+// The probe is the only thing between the user and sign-in, and it runs over
+// the public web app: a cold connection from a slow route (measured 3.5s to
+// app.fireworks.ai) must not read as "sign-in unavailable". Keep it well under
+// the 15s exchange budget so a genuinely down web app still fails fast.
+const PROBE_TIMEOUT_MS = 8_000;
 const EXCHANGE_TIMEOUT_MS = 15_000;
 // The whole answer to the browser, exchange and storing included. Storing can
 // wait on a keychain prompt, so this is generous; past it the browser and the
@@ -249,22 +253,31 @@ export function webAuthMode(env = process.env) {
  * The CLI token endpoint's contract version (2 or more), or 0 when the web
  * app doesn't serve it. Bounded by a short timeout; any failure (offline,
  * 404, unexpected body) means 0.
- * @param {{ baseUrl?: string, timeoutMs?: number }} [options]
+ * @param {{ baseUrl?: string, timeoutMs?: number, attempts?: number }} [options]
  * @returns {Promise<number>}
  */
-export async function probeWebAuthorizeVersion({ baseUrl = WEB_APP_URL, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
-  try {
-    const response = await fetch(`${baseUrl}${TOKEN_PATH}`, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) {
+export async function probeWebAuthorizeVersion({ baseUrl = WEB_APP_URL, timeoutMs = PROBE_TIMEOUT_MS, attempts = 2 } = {}) {
+  for (let attempt = 1; attempt <= Math.max(1, attempts); attempt += 1) {
+    try {
+      const response = await fetch(`${baseUrl}${TOKEN_PATH}`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!response.ok) {
+        return 0;
+      }
+      const body = await response.json().catch(() => null);
+      const version = body?.version;
+      // Only versions this CLI speaks: a newer, incompatible contract falls back like a missing probe.
+      if (Number.isInteger(version) && version >= MIN_PROTOCOL_VERSION && version <= PROTOCOL_VERSION) {
+        return version;
+      }
       return 0;
+    } catch {
+      // A timeout or network error is transient, not "no web app": retry once
+      // before declaring browser sign-in unavailable. A definite answer
+      // (non-200 or a bad body) returns above without retrying.
+      if (attempt >= attempts) return 0;
     }
-    const body = await response.json().catch(() => null);
-    const version = body?.version;
-    // Only versions this CLI speaks: a newer, incompatible contract falls back like a missing probe.
-    return Number.isInteger(version) && version >= MIN_PROTOCOL_VERSION && version <= PROTOCOL_VERSION ? version : 0;
-  } catch {
-    return 0;
   }
+  return 0;
 }
 
 /**
